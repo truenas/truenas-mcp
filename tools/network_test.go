@@ -134,28 +134,36 @@ func copyIfaces(m map[string]simIface) map[string]simIface {
 	return out
 }
 
+// appliedStatic is what the middleware applies of an interface's static
+// aliases: the first one is saved as the interface's own address and is
+// not applied while DHCP is on.
+func (i simIface) appliedStatic() []string {
+	if i.ipv4DHCP && len(i.static) > 0 {
+		return i.static[1:]
+	}
+	return i.static
+}
+
+// visibleStatic is what interface.query reports as aliases: the first one
+// is left out while both DHCP and SLAAC are on.
+func (i simIface) visibleStatic() []string {
+	if i.ipv4DHCP && i.ipv6Auto && len(i.static) > 0 {
+		return i.static[1:]
+	}
+	return i.static
+}
+
 func (s *netSim) iface(name string) map[string]interface{} {
 	db, applied := s.db[name], s.applied[name]
-	var extra []string
-	for _, a := range applied.static {
-		if !containsString(db.static, a) {
-			extra = append(extra, a)
-		}
+	on := append([]string{}, applied.appliedStatic()...)
+	if applied.ipv4DHCP && applied.dhcpAddr != "" && !containsString(on, applied.dhcpAddr) {
+		on = append(on, applied.dhcpAddr)
 	}
-	if applied.ipv4DHCP && applied.dhcpAddr != "" && !containsString(db.static, applied.dhcpAddr) && !containsString(extra, applied.dhcpAddr) {
-		extra = append(extra, applied.dhcpAddr)
-	}
-	appliedStatic := []string{}
-	for _, a := range db.static {
-		if containsString(applied.static, a) {
-			appliedStatic = append(appliedStatic, a)
-		}
-	}
-	f := netIfaceFixture(name, applied.ipv6Auto, appliedStatic, extra)
+	f := netIfaceFixture(name, applied.ipv6Auto, on, nil)
 	f["ipv4_dhcp"] = db.ipv4DHCP
 	f["ipv6_auto"] = db.ipv6Auto
 	configured := []interface{}{}
-	for _, a := range db.static {
+	for _, a := range db.visibleStatic() {
 		configured = append(configured, aliasEntry(a))
 	}
 	f["aliases"] = configured
@@ -236,7 +244,9 @@ func (s *netSim) handle(method string, raw json.RawMessage) (interface{}, map[st
 			s.saved = copyIfaces(s.db)
 		}
 		cur := s.db[name]
-		cur.static = append([]string{}, cur.static...)
+		// Like the middleware, the saved addresses are rewritten from the
+		// aliases interface.query reports when none are sent.
+		cur.static = append([]string{}, cur.visibleStatic()...)
 		if list, ok := data["aliases"].([]interface{}); ok {
 			cur.static = nil
 			for _, a := range list {
@@ -1370,7 +1380,7 @@ func TestNetworkInterfaceDHCPTransitions(t *testing.T) {
 				"interface": "ens2",
 				"ipv4_dhcp": false,
 			},
-			wantBlocked: "no static aliases left",
+			wantBlocked: "no static IPv4 alias left",
 		},
 		{
 			name:    "DHCP off while removing last static alias is refused",
@@ -1381,7 +1391,7 @@ func TestNetworkInterfaceDHCPTransitions(t *testing.T) {
 				"ipv4_dhcp":      false,
 				"remove_aliases": []interface{}{"192.0.2.32/24"},
 			},
-			wantBlocked: "no static aliases left",
+			wantBlocked: "no static IPv4 alias left",
 		},
 		{
 			name:    "DHCP off with existing static alias succeeds",
@@ -1637,6 +1647,268 @@ func TestNetworkInterfacePostCommitVerificationFailure(t *testing.T) {
 			}
 			if n := len(fake.called("interface.checkin")); n != 0 {
 				t.Errorf("interface.checkin called %d times after verification failure", n)
+			}
+		})
+	}
+}
+
+// setIface puts the same configuration in the saved and applied state.
+func (s *netSim) setIface(name string, i simIface) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.db[name] = i
+	s.applied[name] = i
+}
+
+func (s *netSim) setLocalIP(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.localIP = ip
+}
+
+func dryNet(t *testing.T, r *Registry, args map[string]interface{}) (string, error) {
+	t.Helper()
+	return r.CallTool(t.Context(), "update_network_interface", mergeArgs(args, map[string]interface{}{"dry_run": true}))
+}
+
+func wantNetBlocked(t *testing.T, r *Registry, fake *fakeMiddleware, args map[string]interface{}, want string) {
+	t.Helper()
+	_, err := dryNet(t, r, args)
+	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), want) {
+		t.Errorf("%v: blocked = %v, want substring %q", args, body, want)
+	}
+	if n := len(fake.called("interface.update")) + len(fake.called("interface.commit")); n != 0 {
+		t.Errorf("%v: refused call reached the middleware %d times", args, n)
+	}
+}
+
+// While DHCP is on TrueNAS does not apply the first static alias, so
+// turning DHCP on drops it.
+func TestNetworkInterfaceDHCPDropsFirstAlias(t *testing.T) {
+	t.Run("static to DHCP over the only static address is refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.20/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.20")
+		wantNetBlocked(t, r, fake, map[string]interface{}{"interface": "ens2", "ipv4_dhcp": true}, "the first static alias on ens2")
+	})
+	t.Run("static to DHCP over the first of two aliases is refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.20/24", "192.0.2.21/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.20")
+		wantNetBlocked(t, r, fake, map[string]interface{}{"interface": "ens2", "ipv4_dhcp": true}, "the first static alias on ens2")
+	})
+	t.Run("removing the first alias on a DHCP interface promotes the one in use", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, static: []string{"192.0.2.21/24", "192.0.2.20/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.20")
+		wantNetBlocked(t, r, fake, map[string]interface{}{"interface": "ens2", "remove_aliases": []interface{}{"192.0.2.21/24"}}, "the first static alias on ens2")
+	})
+	t.Run("removing a later alias in use on a DHCP interface is refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, static: []string{"192.0.2.21/24", "192.0.2.20/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.20")
+		wantNetBlocked(t, r, fake, map[string]interface{}{"interface": "ens2", "remove_aliases": []interface{}{"192.0.2.20/24"}}, "which this change removes")
+	})
+	t.Run("static to DHCP over a second alias is allowed", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.21/24", "192.0.2.20/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.20")
+		args := map[string]interface{}{"interface": "ens2", "ipv4_dhcp": true}
+		out, err := dryNet(t, r, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "keeps 192.0.2.21/24 saved as the interface's first address but does not apply it") {
+			t.Errorf("no first-alias warning: %s", out)
+		}
+		out, err = r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := decode(t, out)
+		if m["status"] != "awaiting_checkin" {
+			t.Fatalf("reply: %s", out)
+		}
+		var applied []string
+		for _, a := range m["interface_now"].(map[string]interface{})["applied_addresses"].([]interface{}) {
+			applied = append(applied, a.(map[string]interface{})["address"].(string))
+		}
+		got := strings.Join(applied, " ")
+		if strings.Contains(got, "192.0.2.21/24") || !strings.Contains(got, "192.0.2.20/24") || !strings.Contains(got, "192.0.2.50/24") {
+			t.Errorf("applied addresses after DHCP on = %v, want the lease and 192.0.2.20/24 but not the first alias", applied)
+		}
+		if out, err := r.CallTool(t.Context(), "checkin_network_changes", nil); err != nil || decode(t, out)["status"] != "checked_in" {
+			t.Errorf("checkin: %v %s", err, out)
+		}
+	})
+}
+
+// While both DHCP and SLAAC are on, interface.query does not report the
+// first static alias and any update drops it.
+func TestNetworkInterfaceDHCPAndSLAACHideFirstAlias(t *testing.T) {
+	t.Run("interface with hidden first alias and visible aliases is refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, ipv6Auto: true, static: []string{"192.0.2.21/24", "192.0.2.22/24"}, dhcpAddr: "192.0.2.50/24"})
+		for _, args := range []map[string]interface{}{
+			{"interface": "ens2", "ipv6_auto": false},
+			{"interface": "ens2", "remove_aliases": []interface{}{"192.0.2.22/24"}},
+			{"interface": "ens2", "ipv4_dhcp": false},
+		} {
+			wantNetBlocked(t, r, fake, args, "does not report the first static address")
+		}
+	})
+	t.Run("ending with DHCP, SLAAC and static aliases is refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, static: []string{"192.0.2.21/24", "192.0.2.22/24"}, dhcpAddr: "192.0.2.50/24"})
+		wantNetBlocked(t, r, fake, map[string]interface{}{"interface": "ens2", "ipv6_auto": true}, "neither applies nor reports")
+		sim.setIface("ens3", simIface{ipv6Auto: true, static: []string{"192.0.2.31/24", "192.0.2.32/24"}, dhcpAddr: "192.0.2.51/24"})
+		wantNetBlocked(t, r, fake, map[string]interface{}{"interface": "ens3", "ipv4_dhcp": true}, "neither applies nor reports")
+	})
+	t.Run("DHCP and SLAAC with no visible aliases to static warns and verifies", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		// A first address saved earlier that interface.query does not show.
+		sim.setIface("ens2", simIface{ipv4DHCP: true, ipv6Auto: true, static: []string{"192.0.2.99/24"}, dhcpAddr: "192.0.2.50/24"})
+		args := map[string]interface{}{"interface": "ens2", "ipv4_dhcp": false, "add_aliases": []interface{}{"192.0.2.32/24"}}
+		out, err := dryNet(t, r, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "does not report a static address saved earlier") {
+			t.Errorf("no hidden-address warning: %s", out)
+		}
+		out, err = r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := decode(t, out); m["status"] != "awaiting_checkin" {
+			t.Fatalf("reply: %s", out)
+		}
+		if got := sim.dbAliases("ens2"); len(got) != 1 || got[0] != "192.0.2.32/24" {
+			t.Errorf("saved aliases = %v, want [192.0.2.32/24]", got)
+		}
+	})
+	t.Run("static to DHCP and SLAAC with no aliases left verifies", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.21/24"}, dhcpAddr: "192.0.2.50/24"})
+		args := map[string]interface{}{"interface": "ens2", "ipv4_dhcp": true, "ipv6_auto": true, "remove_aliases": []interface{}{"192.0.2.21/24"}}
+		out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := decode(t, out); m["status"] != "awaiting_checkin" {
+			t.Fatalf("reply: %s", out)
+		}
+	})
+}
+
+func TestNetworkInterfaceDHCPOffNeedsIPv4Alias(t *testing.T) {
+	r, sim, fake := netRegistry(t)
+	sim.setIface("ens2", simIface{ipv4DHCP: true, static: []string{"2001:db8::32/64"}, dhcpAddr: "192.0.2.50/24"})
+	wantNetBlocked(t, r, fake, map[string]interface{}{"interface": "ens2", "ipv4_dhcp": false}, "no static IPv4 alias left")
+}
+
+func TestNetworkInterfaceDHCPOffWarnsAboutLeaseRoutes(t *testing.T) {
+	r, sim, _ := netRegistry(t)
+	sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.50/24"})
+	args := map[string]interface{}{"interface": "ens2", "ipv4_dhcp": false, "add_aliases": []interface{}{"192.0.2.32/24"}}
+	const want = "the DHCP lease may be providing them"
+	out, err := dryNet(t, r, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, want) {
+		t.Errorf("warning with a saved gateway and nameserver: %s", out)
+	}
+	sim.mu.Lock()
+	sim.cfg["ipv4gateway"] = ""
+	sim.cfg["nameserver1"] = ""
+	sim.mu.Unlock()
+	out, err = dryNet(t, r, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, want) || !strings.Contains(out, "has no saved IPv4 default gateway and nameservers") {
+		t.Errorf("no lease route warning: %s", out)
+	}
+}
+
+func TestNetworkInterfaceUnknownConnectionAddress(t *testing.T) {
+	r, sim, fake := netRegistry(t)
+	sim.setIface("ens2", simIface{static: []string{"192.0.2.21/24", "192.0.2.22/24"}, dhcpAddr: "192.0.2.50/24"})
+	sim.setLocalIP("")
+	for _, args := range []map[string]interface{}{
+		{"interface": "ens2", "ipv4_dhcp": true},
+		{"interface": "ens2", "remove_aliases": []interface{}{"192.0.2.22/24"}},
+		{"interface": "eth0", "ipv6_auto": false},
+	} {
+		wantNetBlocked(t, r, fake, args, "could not tell which TrueNAS address")
+	}
+	out, err := dryNet(t, r, map[string]interface{}{"interface": "ens2", "add_aliases": []interface{}{"192.0.2.23/24"}})
+	if err != nil || !strings.Contains(out, "Could not tell which TrueNAS address this server is connected to") {
+		t.Errorf("adding with an unknown connection address: %v %s", err, out)
+	}
+}
+
+// A link-local connection address stays whatever the change does.
+func TestNetworkInterfaceLinkLocalConnectionRemains(t *testing.T) {
+	r, sim, _ := netRegistry(t)
+	sim.setIface("eth0", simIface{static: []string{netTestStatic4}})
+	sim.setLocalIP("fe80::a00:27ff:fe00:1")
+	out, err := dryNet(t, r, map[string]interface{}{"interface": "eth0", "remove_aliases": []interface{}{netTestStatic4}})
+	if err != nil {
+		t.Fatalf("link-local connection: %v", err)
+	}
+	if !strings.Contains(out, "This server's connection uses fe80::a00:27ff:fe00:1 on eth0") {
+		t.Errorf("no connection warning: %s", out)
+	}
+}
+
+// A change that sends no ipv4_dhcp is still bound to the DHCP state shown
+// in the preview.
+func TestNetworkInterfaceTokenBoundToPreviousDHCP(t *testing.T) {
+	r, sim, fake := netRegistry(t)
+	sim.setIface("ens2", simIface{static: []string{"192.0.2.21/24", "192.0.2.22/24"}, dhcpAddr: "192.0.2.50/24"})
+	args := map[string]interface{}{"interface": "ens2", "remove_aliases": []interface{}{"192.0.2.22/24"}}
+	call := approve(t, r, "update_network_interface", args)
+	sim.setIface("ens2", simIface{ipv4DHCP: true, static: []string{"192.0.2.21/24", "192.0.2.22/24"}, dhcpAddr: "192.0.2.50/24"})
+	if _, err := r.CallTool(t.Context(), "update_network_interface", call); err == nil {
+		t.Error("token accepted after ipv4_dhcp changed")
+	}
+	if n := len(fake.called("interface.update")); n != 0 {
+		t.Errorf("interface.update sent %d times", n)
+	}
+}
+
+func TestRollbackPendingResults(t *testing.T) {
+	failure := map[string]interface{}{"code": -32000, "message": "busy"}
+	for _, tc := range []struct {
+		name               string
+		staged             bool
+		pendingErr, rbErr  map[string]interface{}
+		wantOK             bool
+		wantNote           string
+		wantRollbackCalled int
+	}{
+		{name: "nothing pending", wantOK: true, wantNote: "no pending interface changes remained"},
+		{name: "pending rolled back", staged: true, wantOK: true, wantNote: "reverted with interface.rollback", wantRollbackCalled: 1},
+		{name: "rollback fails", staged: true, rbErr: failure, wantNote: "automatic rollback failed", wantRollbackCalled: 1},
+		{name: "pending unreadable, rollback works", pendingErr: failure, wantOK: true, wantNote: "reverted with interface.rollback", wantRollbackCalled: 1},
+		{name: "pending unreadable, rollback fails", pendingErr: failure, rbErr: failure, wantNote: "could not check for pending changes", wantRollbackCalled: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, sim, fake := netRegistry(t)
+			sim.mu.Lock()
+			if tc.staged {
+				sim.saved = copyIfaces(sim.db)
+			}
+			sim.pendingErr, sim.rollbackErr = tc.pendingErr, tc.rbErr
+			sim.mu.Unlock()
+			ok, note := rollbackPending(t.Context(), r.client)
+			if ok != tc.wantOK || !strings.Contains(note, tc.wantNote) {
+				t.Errorf("rollbackPending = %v, %q; want %v, %q", ok, note, tc.wantOK, tc.wantNote)
+			}
+			if n := len(fake.called("interface.rollback")); n != tc.wantRollbackCalled {
+				t.Errorf("interface.rollback calls = %d, want %d", n, tc.wantRollbackCalled)
 			}
 		})
 	}

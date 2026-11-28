@@ -477,8 +477,15 @@ refused: check it in where it was made, or revert it with
 The change is refused when interface changes are already pending (for
 example from the web UI), when that cannot be checked, when adding static
 aliases while `ipv4_dhcp` stays enabled, when turning `ipv4_dhcp` off with
-no static aliases left, and when it would remove the address this server is
-connected through. Only one `update_network_interface` call runs at a time.
+no static IPv4 alias left, when it would remove the address this server is
+connected through, and when that address is unknown and the change removes
+or replaces addresses. While DHCP is on, TrueNAS does not apply the first
+static alias (it is saved as the interface's own address), so turning DHCP
+on while connected through it is refused. While both `ipv4_dhcp` and
+`ipv6_auto` are on, TrueNAS does not report the first static alias at all,
+so an interface in that state with static aliases is not changed, and a
+change that would leave it in that state with static aliases is refused.
+Only one `update_network_interface` call runs at a time.
 If the commit fails, the staged change is discarded.
 
 `update_network_config` has no such window. TrueNAS applies gateways,

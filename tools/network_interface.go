@@ -443,8 +443,10 @@ func (r *Registry) registerNetworkInterfaceTools() {
 		Definition: mcp.Tool{
 			Name: "update_network_interface",
 			Description: "Add or remove static IPv4/IPv6 aliases on one interface and turn IPv4 DHCP (`ipv4_dhcp`) or IPv6 autoconfiguration (`ipv6_auto`, SLAAC) on or off. " +
-				"Static aliases are ignored while DHCP is on: adding aliases to a DHCP interface requires setting `ipv4_dhcp: false` in the same call, and turning `ipv4_dhcp` off " +
-				"with no static aliases left is refused. The change is staged (interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back " +
+				"TrueNAS saves the first static alias as the interface's own address and does not apply it while DHCP is on (the other aliases are applied). Adding aliases " +
+				"to a DHCP interface therefore requires `ipv4_dhcp: false` in the same call, turning `ipv4_dhcp` off with no static IPv4 alias left is refused, and " +
+				"turning DHCP on is refused when this server is connected through the first static alias. Static aliases cannot be changed while both `ipv4_dhcp` and " +
+				"`ipv6_auto` are on, because TrueNAS then does not report the first one. The change is staged (interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back " +
 				"automatically after checkin_timeout_seconds (default 60) unless it is checked in.** After commit the interface is re-read to verify that the requested configuration " +
 				"took effect before reporting `status` awaiting_checkin (with `remaining_seconds` and `rollback_at`); if it does not match, pending changes are rolled back and an " +
 				"error is returned instead. Within the check-in window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call " +
@@ -837,21 +839,58 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	}
 	if len(added) > 0 && newDHCP {
 		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
-			"cannot add static aliases to %s while ipv4_dhcp is enabled: static aliases are ignored while DHCP is on. Set ipv4_dhcp: false in the same call", name))
+			"cannot add static aliases to %s while ipv4_dhcp stays on: TrueNAS does not apply the first static alias while DHCP is on, so aliases are only added "+
+				"together with ipv4_dhcp: false. Set ipv4_dhcp: false in the same call", name))
 	}
-	if curDHCP && !newDHCP && len(next) == 0 {
+	if curDHCP && !newDHCP && !hasIPv4(next) {
 		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
-			"cannot turn ipv4_dhcp off on %s with no static aliases left: the interface would lose its IPv4 address. Pass add_aliases with a static address/prefix in the same call", name))
+			"cannot turn ipv4_dhcp off on %s with no static IPv4 alias left: the interface would lose its IPv4 address. Pass add_aliases with a static IPv4 address/prefix in the same call", name))
+	}
+	// While both DHCP and SLAAC are on, interface.query leaves the first
+	// static alias (saved as the interface's own address) out of
+	// aliases, and interface.update rewrites the saved addresses from that
+	// list, so any update drops it.
+	switch {
+	case curDHCP && curAuto && len(current) > 0:
+		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
+			"%s has both ipv4_dhcp and ipv6_auto on with static aliases: TrueNAS does not report the first static address in this state, and any update "+
+				"through the API would drop it from the saved configuration. This tool does not change such an interface; review it in the web UI", name))
+	case newDHCP && newAuto && len(next) > 0:
+		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
+			"cannot leave static aliases on %s with both ipv4_dhcp and ipv6_auto on: TrueNAS then neither applies nor reports the first static alias, so the "+
+				"change could not be verified. Remove the static aliases or keep ipv4_dhcp or ipv6_auto off", name))
+	case curDHCP && curAuto:
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+			"%s has both ipv4_dhcp and ipv6_auto on, so TrueNAS does not report a static address saved earlier as its first address. If one exists, this update "+
+				"removes it from the saved configuration (it is not in use while DHCP is on)", name))
+	}
+	if newDHCP && len(next) > 0 && !(curDHCP && len(current) > 0 && current[0].cidr() == next[0].cidr()) {
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+			"While DHCP is on, TrueNAS keeps %s saved as the interface's first address but does not apply it; the other static aliases are applied", next[0].cidr()))
+	}
+	if curDHCP && !newDHCP {
+		plan.Warnings = append(plan.Warnings, dhcpOffRouteWarnings(ctx, client, name)...)
 	}
 
 	localAddr, localParseErr := netip.ParseAddr(localIP)
 	localAddr = localAddr.Unmap().WithZone("")
 	if localErr != nil || localIP == "" || localParseErr != nil {
-		plan.Warnings = append(plan.Warnings, "Could not tell which TrueNAS address this server is connected to; if the change removes it, the connection drops and TrueNAS rolls back after the window")
+		if len(removed) > 0 || newDHCP != curDHCP || (curAuto && !newAuto) {
+			plan.Blocked = append(plan.Blocked, fmt.Sprintf("could not tell which TrueNAS address this server is connected to, and this change removes or replaces addresses on %s: "+
+				"if it removed that address the connection would drop and TrueNAS would roll back after %d seconds. Make this change in the web UI", name, timeout))
+		} else {
+			plan.Warnings = append(plan.Warnings, "Could not tell which TrueNAS address this server is connected to; if the change removes it, the connection drops and TrueNAS rolls back after the window")
+		}
 	} else if ip := localAddr; ifaceHasAddr(iface, ip) {
 		if !addrRemains(ip, next, applied, current, newAuto, newDHCP) {
-			plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s on %s, which this change removes: the connection would drop, "+
-				"this server could not check the change in, and TrueNAS would roll it back after %d seconds. Make this change in the web UI or connect through another address", ip, name, timeout))
+			if newDHCP && len(next) > 0 && sameIfaceAddr(next[0], ip) {
+				plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s, the first static alias on %s: TrueNAS saves it as the interface's "+
+					"own address and does not apply it while DHCP is on, so the connection would drop, this server could not check the change in, and TrueNAS would roll it "+
+					"back after %d seconds. Connect through another address first (for example a second static alias), or make this change in the web UI", ip, name, timeout))
+			} else {
+				plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s on %s, which this change removes: the connection would drop, "+
+					"this server could not check the change in, and TrueNAS would roll it back after %d seconds. Make this change in the web UI or connect through another address", ip, name, timeout))
+			}
 		} else {
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf("This server's connection uses %s on %s. The commit reconfigures the interface and the connection may drop briefly; "+
 				"if it does not come back, TrueNAS rolls back after %d seconds", ip, name, timeout))
@@ -903,11 +942,16 @@ func parseRemoveAlias(s string) (netip.Addr, int, error) {
 }
 
 // addrRemains reports whether ip is still expected on the interface after
-// the change: a static alias that stays, or an automatic address whose
-// source (SLAAC or DHCP) stays on.
+// the change: a static alias that stays and is applied, or an automatic
+// address whose source (SLAAC or DHCP) stays on. While DHCP is on TrueNAS
+// does not apply the first static alias, which it saves as the
+// interface's own address.
 func addrRemains(ip netip.Addr, next, applied, current []ifaceAlias, ipv6Auto, ipv4DHCP bool) bool {
-	for _, a := range next {
-		if addr, ok := a.addr(); ok && addr == ip {
+	for i, a := range next {
+		if i == 0 && ipv4DHCP {
+			continue
+		}
+		if sameIfaceAddr(a, ip) {
 			return true
 		}
 	}
@@ -928,6 +972,47 @@ func addrRemains(ip netip.Addr, next, applied, current []ifaceAlias, ipv6Auto, i
 		}
 	}
 	return false
+}
+
+func sameIfaceAddr(a ifaceAlias, ip netip.Addr) bool {
+	addr, ok := a.addr()
+	return ok && addr == ip
+}
+
+func hasIPv4(as []ifaceAlias) bool {
+	for _, a := range as {
+		if addr, ok := a.addr(); ok && addr.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+// dhcpOffRouteWarnings warns that without a saved IPv4 gateway (or
+// nameservers) the default route (or DNS servers) come from the DHCP
+// lease and go away when DHCP is turned off.
+func dhcpOffRouteWarnings(ctx context.Context, client *truenas.Client, name string) []string {
+	raw, err := client.Call(ctx, "network.configuration.config")
+	if err != nil {
+		return nil
+	}
+	var cfg map[string]interface{}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return nil
+	}
+	var missing []string
+	if gw, _ := cfg["ipv4gateway"].(string); strings.TrimSpace(gw) == "" {
+		missing = append(missing, "IPv4 default gateway")
+	}
+	if ns, _ := cfg["nameserver1"].(string); strings.TrimSpace(ns) == "" {
+		missing = append(missing, "nameservers")
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	what := strings.Join(missing, " and ")
+	return []string{fmt.Sprintf("The network configuration has no saved %s, so the DHCP lease may be providing them; turning ipv4_dhcp off on %s removes them, "+
+		"and clients on other subnets can lose the connection (the change then rolls back). Set them first with update_network_config if needed", what, name)}
 }
 
 func containsString(list []string, s string) bool {
