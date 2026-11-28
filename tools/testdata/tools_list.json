@@ -4164,7 +4164,7 @@
   },
   {
     "name": "update_network_interface",
-    "description": "Add or remove static IPv4/IPv6 aliases on one interface and turn IPv6 autoconfiguration (SLAAC) on or off. The change is staged (interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back automatically after checkin_timeout_seconds (default 60) unless it is checked in.** The reply has `status` awaiting_checkin, `remaining_seconds` and `rollback_at`. Within that window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. If this server's connection drops during the commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface changes are pending, and when the change would remove the address this server is connected through. Only one change can be pending at a time. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "description": "Add or remove static IPv4/IPv6 aliases on one interface and turn IPv4 DHCP (`ipv4_dhcp`) or IPv6 autoconfiguration (`ipv6_auto`, SLAAC) on or off. Static aliases are ignored while DHCP is on: adding aliases to a DHCP interface requires setting `ipv4_dhcp: false` in the same call, and turning `ipv4_dhcp` off with no static aliases left is refused. The change is staged (interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back automatically after checkin_timeout_seconds (default 60) unless it is checked in.** After commit the interface is re-read to verify that the requested configuration took effect before reporting `status` awaiting_checkin (with `remaining_seconds` and `rollback_at`); if it does not match, pending changes are rolled back and an error is returned instead. Within the check-in window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. If this server's connection drops during the commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface changes are pending, and when the change would remove the address this server is connected through. Only one change can be pending at a time. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "properties": {
         "add_aliases": {
@@ -4194,6 +4194,10 @@
         "interface": {
           "description": "Required: interface name, e.g. eth0 (from query_network_interfaces)",
           "type": "string"
+        },
+        "ipv4_dhcp": {
+          "description": "Optional: turn IPv4 DHCP on or off; omit to keep it as it is. Set to false in the same call when adding static aliases to a DHCP interface",
+          "type": "boolean"
         },
         "ipv6_auto": {
           "description": "Optional: turn IPv6 autoconfiguration (SLAAC) on or off; omit to keep it as it is",

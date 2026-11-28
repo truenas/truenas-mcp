@@ -443,14 +443,19 @@ change is approved it stages it (`interface.update`) and applies it
 the change back by itself if none arrives. The window starts after approval,
 so the confirmation prompt does not use it up.
 
-The reply says `status: "awaiting_checkin"` with `remaining_seconds`,
-`rollback_at` and the addresses now on the interface. Verify with
+After commit the server re-reads the interface to verify that the
+requested `ipv4_dhcp`, `ipv6_auto` and static aliases match what TrueNAS
+reports as configured. Only when they match does the reply report
+`status: "awaiting_checkin"` with `remaining_seconds`, `rollback_at` and
+the addresses now on the interface; on a mismatch, pending changes are
+rolled back and an error is returned instead. Verify with
 `query_network_interfaces` or `get_pending_network_changes`, then call
 `checkin_network_changes` to keep the change or `rollback_network_changes`
 to undo it. Those two need no token: they only end a change that was already
 approved, and a token round trip would eat into the window.
 `get_pending_network_changes` reports `outcome` for the last change:
-`checked_in`, `rolled_back`, `changed_elsewhere` or `unknown`.
+`checked_in`, `rolled_back`, `changed_elsewhere`, `verification_failed` or
+`unknown`.
 
 If the connection drops during the commit, the server reconnects for up to
 20 seconds. When the change is waiting for check-in, it reports
@@ -470,9 +475,11 @@ refused: check it in where it was made, or revert it with
 `rollback_network_changes`.
 
 The change is refused when interface changes are already pending (for
-example from the web UI), when that cannot be checked, and when it would
-remove the address this server is connected through. Only one
-`update_network_interface` call runs at a time. If the commit fails, the staged change is discarded.
+example from the web UI), when that cannot be checked, when adding static
+aliases while `ipv4_dhcp` stays enabled, when turning `ipv4_dhcp` off with
+no static aliases left, and when it would remove the address this server is
+connected through. Only one `update_network_interface` call runs at a time.
+If the commit fails, the staged change is discarded.
 
 `update_network_config` has no such window. TrueNAS applies gateways,
 nameservers and the hostname immediately and never rolls them back, so the

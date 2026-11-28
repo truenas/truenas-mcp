@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -166,23 +167,16 @@ func parseNewAlias(s string) (ifaceAlias, error) {
 // changes, used to tell whether a committed change was kept or rolled back.
 type ifaceSetting struct {
 	Aliases  []string `json:"aliases"`
+	IPv4DHCP bool     `json:"ipv4_dhcp"`
 	IPv6Auto bool     `json:"ipv6_auto"`
 }
 
 func (s ifaceSetting) equal(o ifaceSetting) bool {
-	if s.IPv6Auto != o.IPv6Auto || len(s.Aliases) != len(o.Aliases) {
-		return false
-	}
-	for i := range s.Aliases {
-		if s.Aliases[i] != o.Aliases[i] {
-			return false
-		}
-	}
-	return true
+	return s.IPv4DHCP == o.IPv4DHCP && s.IPv6Auto == o.IPv6Auto && slices.Equal(s.Aliases, o.Aliases)
 }
 
-func settingOf(aliases []ifaceAlias, ipv6Auto bool) ifaceSetting {
-	s := ifaceSetting{Aliases: []string{}, IPv6Auto: ipv6Auto}
+func settingOf(aliases []ifaceAlias, ipv4DHCP, ipv6Auto bool) ifaceSetting {
+	s := ifaceSetting{Aliases: []string{}, IPv4DHCP: ipv4DHCP, IPv6Auto: ipv6Auto}
 	for _, a := range aliases {
 		s.Aliases = append(s.Aliases, a.cidr())
 	}
@@ -191,8 +185,23 @@ func settingOf(aliases []ifaceAlias, ipv6Auto bool) ifaceSetting {
 }
 
 func ifaceSettingOf(iface map[string]interface{}) ifaceSetting {
+	dhcp, _ := iface["ipv4_dhcp"].(bool)
 	auto, _ := iface["ipv6_auto"].(bool)
-	return settingOf(parseAliases(iface["aliases"]), auto)
+	return settingOf(parseAliases(iface["aliases"]), dhcp, auto)
+}
+
+func settingDiffs(desired, actual ifaceSetting) []string {
+	var diffs []string
+	if desired.IPv4DHCP != actual.IPv4DHCP {
+		diffs = append(diffs, fmt.Sprintf("ipv4_dhcp: requested %t, configured %t", desired.IPv4DHCP, actual.IPv4DHCP))
+	}
+	if desired.IPv6Auto != actual.IPv6Auto {
+		diffs = append(diffs, fmt.Sprintf("ipv6_auto: requested %t, configured %t", desired.IPv6Auto, actual.IPv6Auto))
+	}
+	if !slices.Equal(desired.Aliases, actual.Aliases) {
+		diffs = append(diffs, fmt.Sprintf("aliases: requested %v, configured %v", desired.Aliases, actual.Aliases))
+	}
+	return diffs
 }
 
 // networkChange is the last interface change this server committed. It is
@@ -205,7 +214,7 @@ type networkChange struct {
 	Timeout     int
 	RollbackAt  time.Time
 	// Outcome is awaiting_checkin, connection_lost, checked_in,
-	// rolled_back, changed_elsewhere or unknown.
+	// rolled_back, changed_elsewhere, verification_failed or unknown.
 	Outcome string
 }
 
@@ -433,14 +442,15 @@ func (r *Registry) registerNetworkInterfaceTools() {
 	r.tools["update_network_interface"] = Tool{
 		Definition: mcp.Tool{
 			Name: "update_network_interface",
-			Description: "Add or remove static IPv4/IPv6 aliases on one interface and turn IPv6 autoconfiguration (SLAAC) on or off. The change is staged " +
-				"(interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back automatically after " +
-				"checkin_timeout_seconds (default 60) unless it is checked in.** The reply has `status` awaiting_checkin, `remaining_seconds` and " +
-				"`rollback_at`. Within that window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call " +
-				"checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. If this server's " +
-				"connection drops during the commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and " +
-				"TrueNAS rolls back on its own. Refused while other interface changes are pending, and when the change would remove the address this " +
-				"server is connected through. Only one change can be pending at a time.",
+			Description: "Add or remove static IPv4/IPv6 aliases on one interface and turn IPv4 DHCP (`ipv4_dhcp`) or IPv6 autoconfiguration (`ipv6_auto`, SLAAC) on or off. " +
+				"Static aliases are ignored while DHCP is on: adding aliases to a DHCP interface requires setting `ipv4_dhcp: false` in the same call, and turning `ipv4_dhcp` off " +
+				"with no static aliases left is refused. The change is staged (interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back " +
+				"automatically after checkin_timeout_seconds (default 60) unless it is checked in.** After commit the interface is re-read to verify that the requested configuration " +
+				"took effect before reporting `status` awaiting_checkin (with `remaining_seconds` and `rollback_at`); if it does not match, pending changes are rolled back and an " +
+				"error is returned instead. Within the check-in window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call " +
+				"checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. If this server's connection drops during the " +
+				"commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface " +
+				"changes are pending, and when the change would remove the address this server is connected through. Only one change can be pending at a time.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -459,6 +469,10 @@ func (r *Registry) registerNetworkInterfaceTools() {
 						"description": "Optional: static aliases to remove, as address/prefix or address",
 						"items":       map[string]interface{}{"type": "string"},
 						"maxItems":    maxAliasChanges,
+					},
+					"ipv4_dhcp": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Optional: turn IPv4 DHCP on or off; omit to keep it as it is. Set to false in the same call when adding static aliases to a DHCP interface",
 					},
 					"ipv6_auto": map[string]interface{}{
 						"type":        "boolean",
@@ -667,9 +681,10 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	}
 	adds := trimmedStrings(args["add_aliases"])
 	removes := trimmedStrings(args["remove_aliases"])
+	wantDHCP, hasDHCP := args["ipv4_dhcp"].(bool)
 	wantAuto, hasAuto := args["ipv6_auto"].(bool)
-	if len(adds) == 0 && len(removes) == 0 && !hasAuto {
-		return nil, fmt.Errorf("give add_aliases, remove_aliases or ipv6_auto")
+	if len(adds) == 0 && len(removes) == 0 && !hasDHCP && !hasAuto {
+		return nil, fmt.Errorf("give add_aliases, remove_aliases, ipv4_dhcp or ipv6_auto")
 	}
 
 	iface, err := queryInterface(ctx, client, name)
@@ -681,8 +696,8 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		id = name
 	}
 	current := parseAliases(iface["aliases"])
+	curDHCP, _ := iface["ipv4_dhcp"].(bool)
 	curAuto, _ := iface["ipv6_auto"].(bool)
-	ipv4DHCP, _ := iface["ipv4_dhcp"].(bool)
 	state, _ := iface["state"].(map[string]interface{})
 	applied := parseAliases(state["aliases"])
 
@@ -703,7 +718,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		if idx < 0 {
 			for _, a := range applied {
 				if addr, ok := a.addr(); ok && addr == target {
-					return nil, fmt.Errorf("%s is not a static alias on %s: it is assigned automatically (SLAAC, DHCP or temporary); turn off ipv6_auto or DHCP instead", s, name)
+					return nil, fmt.Errorf("%s is not a static alias on %s: it is assigned automatically (SLAAC, DHCP or temporary); turn off ipv6_auto or ipv4_dhcp instead", s, name)
 				}
 			}
 			return nil, fmt.Errorf("%s is not configured on %s", s, name)
@@ -731,15 +746,19 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		}
 		next = append(next, a)
 	}
+	newDHCP := curDHCP
+	if hasDHCP {
+		newDHCP = wantDHCP
+	}
 	newAuto := curAuto
 	if hasAuto {
 		newAuto = wantAuto
 	}
-	previous := settingOf(current, curAuto)
-	desired := settingOf(next, newAuto)
+	previous := settingOf(current, curDHCP, curAuto)
+	desired := settingOf(next, newDHCP, newAuto)
 
 	payload := map[string]interface{}{}
-	if !settingOf(next, false).equal(settingOf(current, false)) {
+	if !slices.Equal(previous.Aliases, desired.Aliases) {
 		// The alias list is replaced as a whole: an alias that could not be
 		// read would be dropped from it.
 		if bad := unreadableAliases(iface["aliases"]); len(bad) > 0 {
@@ -747,6 +766,9 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 				"nothing was changed. Fix the alias in the web UI first", strings.Join(bad, ", "), name)
 		}
 		payload["aliases"] = aliasPayload(next)
+	}
+	if newDHCP != curDHCP {
+		payload["ipv4_dhcp"] = newDHCP
 	}
 	if newAuto != curAuto {
 		payload["ipv6_auto"] = newAuto
@@ -762,6 +784,9 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	}
 	if len(removed) > 0 {
 		facts = append(facts, "remove: "+strings.Join(removed, ", "))
+	}
+	if newDHCP != curDHCP {
+		facts = append(facts, fmt.Sprintf("ipv4_dhcp: %t -> %t", curDHCP, newDHCP))
 	}
 	if newAuto != curAuto {
 		facts = append(facts, fmt.Sprintf("ipv6_auto: %t -> %t", curAuto, newAuto))
@@ -779,7 +804,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		CurrentState: map[string]interface{}{
 			"interface":           name,
 			"type":                iface["type"],
-			"ipv4_dhcp":           ipv4DHCP,
+			"ipv4_dhcp":           curDHCP,
 			"ipv6_auto":           curAuto,
 			"configured_aliases":  previous.Aliases,
 			"applied_addresses":   appliedAddresses(iface),
@@ -798,7 +823,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Change network interface %s and apply it with a %d-second automatic rollback window", name, timeout), facts...),
 	}
 	if previous.equal(desired) {
-		plan.Blocked = append(plan.Blocked, fmt.Sprintf("nothing to change on %s: the aliases and ipv6_auto already match", name))
+		plan.Blocked = append(plan.Blocked, fmt.Sprintf("nothing to change on %s: the aliases, ipv4_dhcp and ipv6_auto already match", name))
 		return plan, nil
 	}
 
@@ -810,13 +835,21 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		plan.Blocked = append(plan.Blocked, "interface changes are already pending (staged, or committed and waiting for check-in, possibly from the web UI); "+
 			"see get_pending_network_changes, then checkin_network_changes or rollback_network_changes first")
 	}
+	if len(added) > 0 && newDHCP {
+		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
+			"cannot add static aliases to %s while ipv4_dhcp is enabled: static aliases are ignored while DHCP is on. Set ipv4_dhcp: false in the same call", name))
+	}
+	if curDHCP && !newDHCP && len(next) == 0 {
+		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
+			"cannot turn ipv4_dhcp off on %s with no static aliases left: the interface would lose its IPv4 address. Pass add_aliases with a static address/prefix in the same call", name))
+	}
 
 	localAddr, localParseErr := netip.ParseAddr(localIP)
 	localAddr = localAddr.Unmap().WithZone("")
 	if localErr != nil || localIP == "" || localParseErr != nil {
 		plan.Warnings = append(plan.Warnings, "Could not tell which TrueNAS address this server is connected to; if the change removes it, the connection drops and TrueNAS rolls back after the window")
 	} else if ip := localAddr; ifaceHasAddr(iface, ip) {
-		if !addrRemains(ip, next, applied, current, newAuto, ipv4DHCP) {
+		if !addrRemains(ip, next, applied, current, newAuto, newDHCP) {
 			plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s on %s, which this change removes: the connection would drop, "+
 				"this server could not check the change in, and TrueNAS would roll it back after %d seconds. Make this change in the web UI or connect through another address", ip, name, timeout))
 		} else {
@@ -824,7 +857,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 				"if it does not come back, TrueNAS rolls back after %d seconds", ip, name, timeout))
 		}
 	}
-	if len(next) == 0 && !newAuto && !ipv4DHCP {
+	if len(next) == 0 && !newAuto && !newDHCP {
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf("%s is left with no static address, no DHCP and no IPv6 autoconfiguration", name))
 	}
 	for _, a := range next {
@@ -843,7 +876,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 
 	plan.Actions = []PlannedAction{
 		{Step: 1, Description: fmt.Sprintf("Stage the new configuration of %s (not applied yet)", name), Operation: "update", Target: interfaceUpdateMethod,
-			Details: map[string]interface{}{"interface": id, "aliases": desired.Aliases, "ipv6_auto": desired.IPv6Auto}},
+			Details: map[string]interface{}{"interface": id, "aliases": desired.Aliases, "ipv4_dhcp": desired.IPv4DHCP, "ipv6_auto": desired.IPv6Auto}},
 		{Step: 2, Description: fmt.Sprintf("Apply it; TrueNAS starts a %d-second check-in window", timeout), Operation: "commit", Target: "interface.commit",
 			Details: commitOpts},
 		{Step: 3, Description: "Verify, then keep it with checkin_network_changes or revert with rollback_network_changes; without a check-in TrueNAS rolls back by itself",
@@ -952,6 +985,25 @@ func discardStaged(ctx context.Context, client *truenas.Client) string {
 		return "the staged change could not be discarded (" + err.Error() + "); call rollback_network_changes"
 	}
 	return "the staged change was discarded with interface.rollback"
+}
+
+// rollbackPending reverts staged or awaiting-check-in interface changes
+// with interface.rollback and reports whether no pending changes remain.
+func rollbackPending(ctx context.Context, client *truenas.Client) (bool, string) {
+	pending, err := interfaceHasPendingChanges(ctx, client)
+	if err != nil {
+		if _, rbErr := client.Call(ctx, "interface.rollback"); rbErr == nil {
+			return true, "pending changes were reverted with interface.rollback"
+		}
+		return false, "could not check for pending changes (" + err.Error() + "); call rollback_network_changes if changes are still pending"
+	}
+	if !pending {
+		return true, "no pending interface changes remained"
+	}
+	if _, err := client.Call(ctx, "interface.rollback"); err != nil {
+		return false, "automatic rollback failed (" + err.Error() + "); call rollback_network_changes or wait for the check-in window to expire"
+	}
+	return true, "pending changes were reverted with interface.rollback"
 }
 
 func networkNextSteps(remaining int) []string {
@@ -1094,6 +1146,65 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		left = *remaining
 		change.RollbackAt = time.Now().UTC().Add(time.Duration(left) * time.Second)
 	}
+
+	localIP, _ := websocketLocalIP(ctx, client)
+	iface, readErr := queryInterface(ctx, client, name)
+	if readErr != nil {
+		rolledBack, rollbackNote := rollbackPending(ctx, client)
+		if rolledBack {
+			change.Outcome = "rolled_back"
+		} else {
+			change.Outcome = "verification_failed"
+		}
+		r.setNetChange(change)
+		reply := map[string]interface{}{
+			"status":      "verification_failed",
+			"executed":    false,
+			"interface":   name,
+			"requested":   desired,
+			"previous":    previous,
+			"error":       readErr.Error(),
+			"rollback":    rollbackNote,
+			"reconnected": reconnected,
+			"message": fmt.Sprintf("Could not re-read %s after interface.commit to verify the change (%v). %s. Do not check in this change.",
+				name, readErr, rollbackNote),
+		}
+		msg := fmt.Sprintf("could not verify %s after interface.commit: %v; %s", name, readErr, rollbackNote)
+		return "", replyError(msg, reply)
+	}
+	actual := ifaceSettingOf(iface)
+	if !actual.equal(desired) {
+		diffs := settingDiffs(desired, actual)
+		rolledBack, rollbackNote := rollbackPending(ctx, client)
+		if rolledBack {
+			change.Outcome = "rolled_back"
+		} else {
+			change.Outcome = "verification_failed"
+		}
+		r.setNetChange(change)
+		nowIface := iface
+		if refreshed, err := queryInterface(ctx, client, name); err == nil {
+			nowIface = refreshed
+		}
+		reply := map[string]interface{}{
+			"status":        "verification_failed",
+			"executed":      false,
+			"interface":     name,
+			"requested":     desired,
+			"configured":    actual,
+			"previous":      previous,
+			"differences":   diffs,
+			"rollback":      rollbackNote,
+			"reconnected":   reconnected,
+			"interface_now": interfaceView(nowIface, localIP),
+			"message": fmt.Sprintf("Post-commit verification failed on %s: configured state does not match requested change (%s). %s. Do not check in this change.",
+				name, strings.Join(diffs, "; "), rollbackNote),
+		}
+		msg := fmt.Sprintf("interface %s did not match the requested configuration after interface.commit (%s); %s",
+			name, strings.Join(diffs, "; "), rollbackNote)
+		return "", replyError(msg, reply)
+	}
+
 	r.setNetChange(change)
 
 	reply := map[string]interface{}{
@@ -1107,15 +1218,12 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		"desired":                 desired,
 		"reconnected":             reconnected,
 		"next_steps":              networkNextSteps(left),
+		"interface_now":           interfaceView(iface, localIP),
 		"message": fmt.Sprintf("Applied to %s. TrueNAS rolls it back automatically in %d seconds unless checkin_network_changes is called.", name, left) +
 			ifThen(reconnected, " The connection to TrueNAS dropped during the commit and was re-established."),
 	}
 	if remaining == nil {
 		reply["remaining_seconds_note"] = "interface.checkin_waiting could not be read; the window is counted from the commit on this server's clock"
-	}
-	localIP, _ := websocketLocalIP(ctx, client)
-	if iface, err := queryInterface(ctx, client, name); err == nil {
-		reply["interface_now"] = interfaceView(iface, localIP)
 	}
 	return marshalJSON(reply)
 }
