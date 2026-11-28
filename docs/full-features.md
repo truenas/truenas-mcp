@@ -764,10 +764,12 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - An empty string clears a gateway or nameserver. A link-local IPv6 gateway is given without a zone, e.g. `fe80::1`; the `%<interface>` form is refused because TrueNAS rejects it. After the update the reply says per changed gateway whether it is applied or only saved (`status: saved_not_applied`)
   - Warns when the gateway is outside every prefix on the system, when SLAAC is on (the static gateway replaces the router-advertised route), and when the change affects this server's own connection
   - Refused while interface changes are pending
-- **update_network_interface** - Add or remove static IPv4/IPv6 aliases and turn `ipv6_auto` on or off (**destructive**)
-  - **Requires a `confirmation_token`**. Aliases are CIDR (`2001:db8:1::10/64`); link-local and multicast addresses are refused, and SLAAC or DHCP addresses cannot be removed
-  - Stages and commits the change with a check-in window (`checkin_timeout_seconds`, default 60). Without `checkin_network_changes` in time, TrueNAS rolls it back
-  - Returns `awaiting_checkin`, `remaining_seconds`, `rollback_at` and the addresses now on the interface
+- **update_network_interface** - Add or remove static IPv4/IPv6 aliases and turn `ipv4_dhcp` or `ipv6_auto` on or off (**destructive**)
+  - **Requires a `confirmation_token`**. Aliases are CIDR (`2001:db8:1::10/64` or `192.0.2.10/24`); link-local and multicast addresses are refused, and SLAAC or DHCP addresses cannot be removed
+  - To switch a DHCP interface to a static address, pass `ipv4_dhcp: false` together with `add_aliases`. TrueNAS saves the first static alias as the interface's own address and does not apply it while DHCP is on (the others are applied), so adding aliases while `ipv4_dhcp` stays enabled is refused, turning `ipv4_dhcp` off with no static IPv4 alias left is refused, and turning DHCP on is refused when this server is connected through the first static alias. Turning DHCP off warns when no IPv4 gateway or nameserver is saved, since those may come from the lease
+  - While both `ipv4_dhcp` and `ipv6_auto` are on, TrueNAS does not report the first static alias and an update drops it, so changes to such an interface with static aliases, and changes that would end in that state with static aliases, are refused
+  - Stages and commits the change with a check-in window (`checkin_timeout_seconds`, default 60). After commit, the interface is re-read to verify the requested `ipv4_dhcp`, `ipv6_auto` and aliases took effect before returning `awaiting_checkin`; if they do not match, pending changes are rolled back and an error is returned
+  - Returns `awaiting_checkin`, `remaining_seconds`, `rollback_at` and the addresses now on the interface. Without `checkin_network_changes` in time, TrueNAS rolls it back
   - Refused when changes are already pending or when it would remove this server's connection address. See [Network check-in window](safety.md#network-check-in-window)
 - **checkin_network_changes** - Keep a committed interface change before the window ends; refused when nothing is waiting or the waiting change was not made by this server
 - **rollback_network_changes** - Revert pending interface changes now, committed or only staged
