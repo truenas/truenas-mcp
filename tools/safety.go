@@ -101,7 +101,10 @@ var toolSafety = map[string]Safety{
 	"leave_directory_service":      {Access: Destructive, Idempotent: true},
 
 	// Storage and shares
-	"query_pools":       {Access: Read},
+	"query_pools": {Access: Read},
+	// Creating a pool wipes and reformats every selected disk; it executes
+	// only after confirmation bound to the pool name, topology and disk state.
+	"create_pool":       {Access: Destructive},
 	"query_datasets":    {Access: Read},
 	"query_snapshots":   {Access: Read},
 	"create_snapshot":   {Access: Write},
