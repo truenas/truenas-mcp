@@ -24,6 +24,8 @@ func (r *Registry) registerPoolTools() {
 		},
 		Handler: handleQueryPools,
 	}
+
+	r.registerPoolCreateTool()
 }
 
 func handleQueryPools(ctx context.Context, client *truenas.Client, args map[string]interface{}) (string, error) {

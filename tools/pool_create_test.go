@@ -1,0 +1,1143 @@
+package tools
+
+import (
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/truenas/truenas-mcp/mcp"
+	"github.com/truenas/truenas-mcp/tasks"
+)
+
+type poolCreateFake struct {
+	mu      sync.Mutex
+	pools   map[string]map[string]interface{}
+	boot    map[string]interface{}
+	disks   map[string]map[string]interface{}
+	unused  map[string]map[string]interface{}
+	used    map[string]map[string]interface{}
+	jobs    []map[string]interface{}
+	failGet map[string]bool
+
+	nextPoolID int
+	nextJobID  int
+	// jobSequence, if non-empty, supplies the job state on each successive
+	// core.get_jobs poll for the created pool job. The last entry repeats.
+	jobSequence []string
+	jobPolls    int
+	jobError    string
+	jobGone     bool
+	jobMethod   string
+	// skipCreatePool skips inserting the pool into f.pools on SUCCESS.
+	skipCreatePool bool
+	// poolOnFailure inserts the pool into f.pools when the job FAILS, as a
+	// failure after the middleware's rollback step can leave it in place.
+	poolOnFailure bool
+	// failPoolQueryAfterCreate makes pool.query fail once pool.create ran.
+	failPoolQueryAfterCreate bool
+	// version, if set, is the system.info version.
+	version string
+	// vmDevices are the vm.device.query rows.
+	vmDevices []interface{}
+}
+
+func newPoolCreateFake() *poolCreateFake {
+	f := &poolCreateFake{
+		pools:      map[string]map[string]interface{}{},
+		boot:       diskActionBootState(),
+		disks:      map[string]map[string]interface{}{},
+		unused:     map[string]map[string]interface{}{},
+		used:       map[string]map[string]interface{}{},
+		failGet:    map[string]bool{},
+		nextPoolID: 1,
+		nextJobID:  70,
+		jobMethod:  poolCreateMethod,
+	}
+
+	// Boot disk
+	f.disks["nvme0n1"] = diskRow("nvme0n1", "FAKE-SERIAL-BOOT", 2.5e11, nil)
+	f.used["nvme0n1"] = map[string]interface{}{
+		"name": "nvme0n1", "size": 2.5e11, "serial": "FAKE-SERIAL-BOOT",
+		"identifier": "{serial_lunid}FAKE-SERIAL-BOOT", "imported_zpool": "boot-pool",
+	}
+
+	// Four clean 4 TB unused disks for RAIDZ1 tests
+	for _, d := range []string{"sda", "sdb", "sdc", "sdd"} {
+		ser := "FAKE-SERIAL-" + strings.ToUpper(d)
+		f.disks[d] = diskRow(d, ser, tb4, nil)
+		f.unused[d] = map[string]interface{}{
+			"name": d, "size": tb4, "serial": ser,
+			"identifier": "{serial_lunid}" + ser, "model": "FAKE DISK",
+		}
+	}
+
+	// Extra unused 8 TB disk for multi-vdev / mismatch tests
+	f.disks["sde"] = diskRow("sde", "FAKE-SERIAL-SDE", tb8, nil)
+	f.unused["sde"] = map[string]interface{}{
+		"name": "sde", "size": tb8, "serial": "FAKE-SERIAL-SDE",
+		"identifier": "{serial_lunid}FAKE-SERIAL-SDE", "model": "FAKE DISK",
+	}
+
+	// Disk belonging to an existing imported pool ("existing")
+	f.pools["existing"] = map[string]interface{}{
+		"id": 9.0, "name": "existing", "status": "ONLINE", "healthy": true,
+		"topology": map[string]interface{}{
+			"data": []interface{}{leaf("sdf", "901", "ONLINE", 0, 0, 0)},
+		},
+	}
+	f.disks["sdf"] = diskRow("sdf", "FAKE-SERIAL-SDF", tb4, "existing")
+	f.used["sdf"] = map[string]interface{}{
+		"name": "sdf", "size": tb4, "serial": "FAKE-SERIAL-SDF",
+		"identifier": "{serial_lunid}FAKE-SERIAL-SDF", "imported_zpool": "existing",
+	}
+
+	// Two disks carrying labels from an exported (not-imported) pool "oldtank"
+	for _, d := range []string{"sdg", "sdh"} {
+		ser := "FAKE-SERIAL-" + strings.ToUpper(d)
+		f.disks[d] = diskRow(d, ser, tb4, nil)
+		f.used[d] = map[string]interface{}{
+			"name": d, "size": tb4, "serial": ser,
+			"identifier": "{serial_lunid}" + ser, "model": "FAKE DISK",
+			"exported_zpool": "oldtank", "imported_zpool": nil,
+		}
+	}
+
+	// Disk with a duplicate serial
+	f.disks["sdi"] = diskRow("sdi", "FAKE-SERIAL-DUP", tb4, nil)
+	f.unused["sdi"] = map[string]interface{}{
+		"name": "sdi", "size": tb4, "serial": "FAKE-SERIAL-DUP",
+		"identifier": "{serial_lunid}FAKE-SERIAL-DUP", "duplicate_serial": []interface{}{"sdz"},
+	}
+
+	return f
+}
+
+func (f *poolCreateFake) buildCreatedPoolRow(payload map[string]interface{}) map[string]interface{} {
+	name, _ := payload["name"].(string)
+	topo, _ := payload["topology"].(map[string]interface{})
+	rawData, _ := topo["data"].([]interface{})
+	dataVdevs := make([]interface{}, 0, len(rawData))
+	var totalSize float64
+	for i, item := range rawData {
+		m, _ := item.(map[string]interface{})
+		vType, _ := m["type"].(string)
+		rawDisks, _ := m["disks"].([]interface{})
+		if vType == "STRIPE" {
+			for j, d := range rawDisks {
+				dn, _ := d.(string)
+				dataVdevs = append(dataVdevs, leaf(dn, "500"+string(rune('0'+i))+string(rune('0'+j)), "ONLINE", 0, 0, 0))
+				if r, ok := f.disks[dn]; ok {
+					if sz, ok := r["size"].(float64); ok {
+						totalSize += sz
+					}
+				}
+			}
+			continue
+		}
+		kids := make([]map[string]interface{}, 0, len(rawDisks))
+		for j, d := range rawDisks {
+			dn, _ := d.(string)
+			kids = append(kids, leaf(dn, "600"+string(rune('0'+i))+string(rune('0'+j)), "ONLINE", 0, 0, 0))
+			if r, ok := f.disks[dn]; ok {
+				if sz, ok := r["size"].(float64); ok {
+					totalSize += sz
+				}
+			}
+		}
+		vName := strings.ToLower(vType) + "-" + string(rune('0'+i))
+		dataVdevs = append(dataVdevs, diskVdev(vType, vName, "700"+string(rune('0'+i)), kids...))
+	}
+	id := float64(f.nextPoolID)
+	f.nextPoolID++
+	return map[string]interface{}{
+		"id":        id,
+		"name":      name,
+		"status":    "ONLINE",
+		"healthy":   true,
+		"size":      totalSize,
+		"allocated": 1e6,
+		"free":      totalSize - 1e6,
+		"scan":      map[string]interface{}{"function": nil, "state": nil},
+		"topology": map[string]interface{}{
+			"data":    dataVdevs,
+			"log":     []interface{}{},
+			"cache":   []interface{}{},
+			"spare":   []interface{}{},
+			"special": []interface{}{},
+			"dedup":   []interface{}{},
+		},
+	}
+}
+
+func (f *poolCreateFake) handle(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failGet[method] {
+		return nil, map[string]interface{}{"code": -32001, "message": "fake " + method + " failure"}, true
+	}
+	var p []interface{}
+	_ = json.Unmarshal(params, &p)
+	switch method {
+	case "boot.get_state":
+		return f.boot, nil, true
+	case "system.info":
+		if f.version == "" {
+			return nil, nil, false
+		}
+		return map[string]interface{}{"hostname": "nas", "version": f.version, "uptime_seconds": 100}, nil, true
+	case "vm.device.query":
+		out := append([]interface{}{}, f.vmDevices...)
+		return out, nil, true
+	case "pool.query":
+		if f.failPoolQueryAfterCreate && len(f.jobs) > 0 {
+			return nil, map[string]interface{}{"code": -32001, "message": "fake pool.query failure"}, true
+		}
+		var filters []interface{}
+		if len(p) > 0 {
+			filters, _ = p[0].([]interface{})
+		}
+		out := []interface{}{}
+		for _, row := range f.pools {
+			if jobMatchesFilters(row, filters) {
+				out = append(out, row)
+			}
+		}
+		return out, nil, true
+	case "disk.query":
+		out := []interface{}{}
+		for _, row := range f.disks {
+			out = append(out, row)
+		}
+		return out, nil, true
+	case "disk.details":
+		used := make([]interface{}, 0, len(f.used))
+		for _, row := range f.used {
+			used = append(used, row)
+		}
+		unused := make([]interface{}, 0, len(f.unused))
+		for _, row := range f.unused {
+			unused = append(unused, row)
+		}
+		return map[string]interface{}{"used": used, "unused": unused}, nil, true
+	case "pool.create":
+		payload, _ := p[0].(map[string]interface{})
+		jobID := f.nextJobID
+		f.nextJobID++
+		initialState := "SUCCESS"
+		if len(f.jobSequence) > 0 {
+			initialState = f.jobSequence[0]
+		}
+		job := map[string]interface{}{
+			"id":           float64(jobID),
+			"method":       f.jobMethod,
+			"state":        initialState,
+			"arguments":    p,
+			"time_started": map[string]interface{}{"$date": 1767225600000.0},
+			"progress":     map[string]interface{}{"percent": 100.0, "description": "", "extra": nil},
+		}
+		if f.jobError != "" {
+			job["error"] = f.jobError
+		}
+		f.jobs = append(f.jobs, job)
+		if initialState == "SUCCESS" && !f.skipCreatePool {
+			name, _ := payload["name"].(string)
+			f.pools[name] = f.buildCreatedPoolRow(payload)
+			job["result"] = f.pools[name]
+		}
+		return jobID, nil, true
+	case "core.get_jobs":
+		if f.jobGone {
+			return []interface{}{}, nil, true
+		}
+		var filters []interface{}
+		if len(p) > 0 {
+			filters, _ = p[0].([]interface{})
+		}
+		out := []interface{}{}
+		for _, j := range f.jobs {
+			if !jobMatchesFilters(j, filters) {
+				continue
+			}
+			if len(f.jobSequence) > 0 {
+				idx := f.jobPolls
+				if idx >= len(f.jobSequence) {
+					idx = len(f.jobSequence) - 1
+				}
+				f.jobPolls++
+				st := f.jobSequence[idx]
+				j["state"] = st
+				if (st == "SUCCESS" && !f.skipCreatePool) || (st == "FAILED" && f.poolOnFailure) {
+					if args, ok := j["arguments"].([]interface{}); ok && len(args) > 0 {
+						if payload, ok := args[0].(map[string]interface{}); ok {
+							name, _ := payload["name"].(string)
+							if _, exists := f.pools[name]; !exists {
+								f.pools[name] = f.buildCreatedPoolRow(payload)
+							}
+							if st == "SUCCESS" {
+								j["result"] = f.pools[name]
+							}
+						}
+					}
+				}
+			}
+			out = append(out, j)
+		}
+		return out, nil, true
+	}
+	return nil, nil, false
+}
+
+func (f *poolCreateFake) registry(t *testing.T) (*Registry, *fakeMiddleware) {
+	t.Helper()
+	fake := &fakeMiddleware{handle: f.handle}
+	client, _ := newFakeClientFrom(t, fake)
+	return NewRegistry(client, nil), fake
+}
+
+func (f *poolCreateFake) registryWithTasks(t *testing.T) (*Registry, *fakeMiddleware, *tasks.Manager) {
+	t.Helper()
+	fake := &fakeMiddleware{handle: f.handle}
+	client, _ := newFakeClientFrom(t, fake)
+	mgr := tasks.NewManager(client, tasks.PollerConfig{PollInterval: 5 * time.Second, CleanupInterval: time.Minute})
+	t.Cleanup(mgr.Shutdown)
+	return NewRegistry(client, mgr), fake, mgr
+}
+
+func withFastPoolCreatePoll(t *testing.T, wait, poll time.Duration) {
+	t.Helper()
+	oldWait, oldPoll := poolCreateJobWait, poolCreateJobPoll
+	poolCreateJobWait, poolCreateJobPoll = wait, poll
+	t.Cleanup(func() {
+		poolCreateJobWait, poolCreateJobPoll = oldWait, oldPoll
+	})
+}
+
+func raidz1TankArgs(disks ...string) map[string]interface{} {
+	list := make([]interface{}, len(disks))
+	for i, d := range disks {
+		list[i] = d
+	}
+	return map[string]interface{}{
+		"name": "tank",
+		"topology": map[string]interface{}{
+			"data": []interface{}{
+				map[string]interface{}{
+					"type":  "RAIDZ1",
+					"disks": list,
+				},
+			},
+		},
+	}
+}
+
+func TestCreatePoolSafetyAndReadOnly(t *testing.T) {
+	r := NewRegistry(nil, nil)
+	if got := safetyOf("create_pool"); got != (Safety{Access: Destructive}) {
+		t.Errorf("create_pool safety = %+v, want Destructive, not idempotent", got)
+	}
+	tool := r.tools["create_pool"]
+	if tool.Plan == nil || tool.Execute == nil {
+		t.Fatal("create_pool must register Plan and Execute")
+	}
+	if !hasParam(tool, "confirmation_token") || !hasParam(tool, "dry_run") || !hasParam(tool, "allow_wipe_exported_pool_disks") {
+		t.Error("create_pool schema missing expected parameters")
+	}
+	if a := tool.Definition.Annotations; a == nil || !a.DestructiveHint || a.IdempotentHint || a.ReadOnlyHint {
+		t.Errorf("create_pool annotations = %+v", a)
+	}
+	if readOnlyDryRunTools["create_pool"] {
+		t.Error("create_pool must not be listed in readOnlyDryRunTools")
+	}
+
+	f := newPoolCreateFake()
+	ro, fake := f.registry(t)
+	if err := ro.SetPolicy(Policy{ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if listed(ro)["create_pool"] {
+		t.Error("read-only mode lists create_pool")
+	}
+	args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+	for _, extra := range []map[string]interface{}{{}, {"dry_run": true}, {"confirmation_token": "x"}} {
+		if _, err := ro.CallTool(t.Context(), "create_pool", mergeArgs(args, extra)); err == nil || !strings.Contains(err.Error(), "read-only mode") {
+			t.Errorf("read-only create_pool %v: err = %v", extra, err)
+		}
+	}
+	if n := len(fake.called("pool.create")); n != 0 {
+		t.Errorf("read-only sent pool.create %d time(s)", n)
+	}
+}
+
+func TestCreatePoolRAIDZ1Success(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+	f := newPoolCreateFake()
+	f.jobSequence = []string{"RUNNING", "SUCCESS"}
+	r, fake := f.registry(t)
+
+	args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+	preview, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", args)
+
+	// Verify preview contents: pool name, layout per vdev, each disk's name/size/serial/identifier,
+	// usable capacity estimate, and erasure warning.
+	previewTextBody := previewBody(t, preview)
+	assertContainsAll(t, "preview", previewTextBody,
+		"tank",
+		"RAIDZ1 (4 disk(s)): sda, sdb, sdc, sdd",
+		"FAKE-SERIAL-SDA",
+		"FAKE-SERIAL-SDB",
+		"FAKE-SERIAL-SDC",
+		"FAKE-SERIAL-SDD",
+		"{serial_lunid}FAKE-SERIAL-SDA",
+		"3.64 TiB",
+		"10.91 TiB",
+		"permanently erased",
+	)
+
+	// Assert exact middleware pool.create payload.
+	p := snapActionParams(t, fake, "pool.create")
+	wantPayload := `[{"name":"tank","topology":{"data":[{"disks":["sda","sdb","sdc","sdd"],"type":"RAIDZ1"}]}}]`
+	if got := previewText(t, p); got != wantPayload {
+		t.Errorf("pool.create params =\n  %s\nwant:\n  %s", got, wantPayload)
+	}
+
+	// Verify execution waited for job and returned pool name, status, health, and topology summary.
+	if n := len(fake.called("core.get_jobs")); n < 2 {
+		t.Errorf("core.get_jobs polled %d time(s), want >= 2", n)
+	}
+	resp := decodeObj(t, out)
+	if resp["created"] != true || resp["name"] != "tank" || resp["pool"] != "tank" {
+		t.Errorf("unexpected response identity: %v", resp)
+	}
+	if resp["status"] != "ONLINE" || resp["healthy"] != true {
+		t.Errorf("unexpected status/health: %v", resp)
+	}
+	topo, ok := resp["topology"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing topology summary in response: %v", resp)
+	}
+	layoutJSON := previewText(t, topo)
+	assertContainsAll(t, "topology", layoutJSON, "raidz1-0", "RAIDZ1", "sda ONLINE", "sdd ONLINE")
+}
+
+func TestCreatePoolDryRunMakesNoWrite(t *testing.T) {
+	f := newPoolCreateFake()
+	r, fake := f.registry(t)
+
+	args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+	dry := dryRunOf(t, r, "create_pool", args)
+	if dry["dry_run"] != true || dry["executed"] != false {
+		t.Errorf("dry_run flags = (%v, %v)", dry["dry_run"], dry["executed"])
+	}
+	if n := len(fake.called("pool.create")); n != 0 {
+		t.Errorf("dry_run sent pool.create %d time(s)", n)
+	}
+	details := plannedDetails(t, dry)
+	if details["name"] != "tank" || details["all_data_erased"] != true {
+		t.Errorf("planned details = %v", details)
+	}
+}
+
+func TestCreatePoolConfirmationRequiredAndPlanBound(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+	f := newPoolCreateFake()
+	r, fake := f.registry(t)
+	args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+
+	// Calling without a token previews and does not call pool.create.
+	first, err := r.CallTool(t.Context(), "create_pool", args)
+	if err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	tok := replyToken(t, first)
+	if tok == "" {
+		t.Fatalf("expected confirmation_token, got:\n%s", first)
+	}
+	if n := len(fake.called("pool.create")); n != 0 {
+		t.Fatalf("pool.create called without confirmation: %d", n)
+	}
+
+	// Changing state between preview and confirmation (disk sdd disappears into a pool)
+	// must reject the token without calling pool.create.
+	f.mu.Lock()
+	delete(f.unused, "sdd")
+	f.used["sdd"] = map[string]interface{}{
+		"name": "sdd", "size": tb4, "serial": "FAKE-SERIAL-SDD", "imported_zpool": "other",
+	}
+	f.mu.Unlock()
+
+	_, err = r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+	if err == nil {
+		t.Fatal("expected confirmation to be rejected after disk state changed")
+	}
+	if n := len(fake.called("pool.create")); n != 0 {
+		t.Fatalf("pool.create called after state drift: %d", n)
+	}
+}
+
+func TestCreatePoolElicitationFlow(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+	f := newPoolCreateFake()
+	r, fake := f.registry(t)
+	args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+
+	// Initial call prompts for elicitation and makes no write.
+	_, prompt, err := r.CallToolElicit(t.Context(), "create_pool", args, mcp.Elicitation{SupportsForm: true})
+	if err != nil {
+		t.Fatalf("start elicit: %v", err)
+	}
+	if prompt == nil || prompt.State == "" {
+		t.Fatalf("expected elicitation prompt, got %+v", prompt)
+	}
+	assertContainsAll(t, "elicit message", prompt.Message,
+		"Target: tank", "RAIDZ1", "FAKE-SERIAL-SDA", "permanently erased",
+	)
+	if n := len(fake.called("pool.create")); n != 0 {
+		t.Fatalf("pool.create called before acceptance: %d", n)
+	}
+
+	// Declining executes nothing.
+	_, _, err = r.CallToolElicit(t.Context(), "create_pool", args, mcp.Elicitation{
+		SupportsForm: true,
+		HasResponse:  true,
+		RequestState: prompt.State,
+		Action:       "decline",
+	})
+	if err == nil || !strings.Contains(err.Error(), "declined") {
+		t.Errorf("decline err = %v", err)
+	}
+	if n := len(fake.called("pool.create")); n != 0 {
+		t.Fatalf("pool.create called after decline: %d", n)
+	}
+
+	// Fresh prompt + accept executes pool.create.
+	_, prompt2, err := r.CallToolElicit(t.Context(), "create_pool", args, mcp.Elicitation{SupportsForm: true})
+	if err != nil || prompt2 == nil {
+		t.Fatalf("second prompt: %v %+v", err, prompt2)
+	}
+	out, _, err := r.CallToolElicit(t.Context(), "create_pool", args, mcp.Elicitation{
+		SupportsForm: true,
+		HasResponse:  true,
+		RequestState: prompt2.State,
+		Action:       "accept",
+		Approved:     true,
+	})
+	if err != nil {
+		t.Fatalf("accept elicit: %v", err)
+	}
+	if n := len(fake.called("pool.create")); n != 1 {
+		t.Errorf("pool.create calls = %d, want 1", n)
+	}
+	if decodeObj(t, out)["created"] != true {
+		t.Errorf("unexpected output: %s", out)
+	}
+}
+
+func TestCreatePoolRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		args map[string]interface{}
+		want string
+	}{
+		{
+			name: "unknown disk",
+			args: raidz1TankArgs("sda", "sdb", "sdx"),
+			want: "disk 'sdx' was not found",
+		},
+		{
+			name: "boot disk",
+			args: raidz1TankArgs("sda", "sdb", "nvme0n1"),
+			want: "disk 'nvme0n1' is in the boot pool 'boot-pool'",
+		},
+		{
+			name: "boot disk still refused with allow_wipe_exported_pool_disks",
+			args: mergeArgs(raidz1TankArgs("sda", "sdb", "nvme0n1"), map[string]interface{}{"allow_wipe_exported_pool_disks": true}),
+			want: "disk 'nvme0n1' is in the boot pool 'boot-pool'",
+		},
+		{
+			name: "in-use imported pool disk",
+			args: raidz1TankArgs("sda", "sdb", "sdf"),
+			want: "disk 'sdf' is already in imported pool 'existing'",
+		},
+		{
+			name: "in-use imported pool disk still refused with allow_wipe_exported_pool_disks",
+			args: mergeArgs(raidz1TankArgs("sda", "sdb", "sdf"), map[string]interface{}{"allow_wipe_exported_pool_disks": true}),
+			want: "disk 'sdf' is already in imported pool 'existing'",
+		},
+		{
+			name: "duplicate disk in same vdev",
+			args: raidz1TankArgs("sda", "sdb", "sda"),
+			want: "disk 'sda' is listed more than once",
+		},
+		{
+			name: "duplicate disk across vdevs",
+			args: map[string]interface{}{
+				"name": "tank",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "MIRROR", "disks": []interface{}{"sda", "sdb"}},
+						map[string]interface{}{"type": "MIRROR", "disks": []interface{}{"sdb", "sdc"}},
+					},
+				},
+			},
+			want: "disk 'sdb' is listed more than once",
+		},
+		{
+			name: "too few disks for RAIDZ1",
+			args: raidz1TankArgs("sda", "sdb"),
+			want: "RAIDZ1 requires at least 3 disk(s)",
+		},
+		{
+			name: "too few disks for MIRROR",
+			args: map[string]interface{}{
+				"name": "tank",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "MIRROR", "disks": []interface{}{"sda"}},
+					},
+				},
+			},
+			want: "MIRROR requires at least 2 disk(s)",
+		},
+		{
+			name: "too few disks for RAIDZ2",
+			args: map[string]interface{}{
+				"name": "tank",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "RAIDZ2", "disks": []interface{}{"sda", "sdb", "sdc"}},
+					},
+				},
+			},
+			want: "RAIDZ2 requires at least 4 disk(s)",
+		},
+		{
+			name: "too few disks for RAIDZ3",
+			args: map[string]interface{}{
+				"name": "tank",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "RAIDZ3", "disks": []interface{}{"sda", "sdb", "sdc", "sdd"}},
+					},
+				},
+			},
+			want: "RAIDZ3 requires at least 5 disk(s)",
+		},
+		{
+			name: "too few disks for STRIPE",
+			args: map[string]interface{}{
+				"name": "tank",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "STRIPE", "disks": []interface{}{}},
+					},
+				},
+			},
+			want: "STRIPE requires at least 1 disk(s)",
+		},
+		{
+			name: "existing pool name",
+			args: map[string]interface{}{
+				"name": "existing",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "RAIDZ1", "disks": []interface{}{"sda", "sdb", "sdc"}},
+					},
+				},
+			},
+			want: "pool 'existing' already exists",
+		},
+		{
+			name: "boot pool name",
+			args: map[string]interface{}{
+				"name": "boot-pool",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "RAIDZ1", "disks": []interface{}{"sda", "sdb", "sdc"}},
+					},
+				},
+			},
+			want: "boot pool",
+		},
+		{
+			name: "invalid pool name with slash",
+			args: map[string]interface{}{
+				"name": "tank/sub",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "STRIPE", "disks": []interface{}{"sda"}},
+					},
+				},
+			},
+			want: "invalid",
+		},
+		{
+			name: "reserved pool name raidz1",
+			args: map[string]interface{}{
+				"name": "raidz1",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "STRIPE", "disks": []interface{}{"sda"}},
+					},
+				},
+			},
+			want: "reserved by ZFS",
+		},
+		{
+			name: "mixed data vdev types",
+			args: map[string]interface{}{
+				"name": "tank",
+				"topology": map[string]interface{}{
+					"data": []interface{}{
+						map[string]interface{}{"type": "MIRROR", "disks": []interface{}{"sda", "sdb"}},
+						map[string]interface{}{"type": "STRIPE", "disks": []interface{}{"sdc"}},
+					},
+				},
+			},
+			want: "all data vdevs must have the same type",
+		},
+		{
+			name: "duplicate serial disk",
+			args: raidz1TankArgs("sda", "sdb", "sdi"),
+			want: "shares its serial",
+		},
+		{
+			name: "unsupported cache vdev rejected by schema",
+			args: map[string]interface{}{
+				"name": "tank",
+				"topology": map[string]interface{}{
+					"data":  []interface{}{map[string]interface{}{"type": "STRIPE", "disks": []interface{}{"sda"}}},
+					"cache": []interface{}{map[string]interface{}{"type": "STRIPE", "disks": []interface{}{"sdb"}}},
+				},
+			},
+			want: "topology.cache is not an allowed field",
+		},
+		{
+			name: "empty topology.data",
+			args: map[string]interface{}{
+				"name":     "tank",
+				"topology": map[string]interface{}{"data": []interface{}{}},
+			},
+			want: "at least one data vdev",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPoolCreateFake()
+			r, fake := f.registry(t)
+			assertRefused(t, r, fake, "create_pool", "pool.create", tc.args, tc.want)
+		})
+	}
+}
+
+func TestCreatePoolExportedPoolDisksDefaultRefusedAndOptIn(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+
+	args := map[string]interface{}{
+		"name": "tank",
+		"topology": map[string]interface{}{
+			"data": []interface{}{
+				map[string]interface{}{
+					"type":  "MIRROR",
+					"disks": []interface{}{"sdg", "sdh"},
+				},
+			},
+		},
+	}
+
+	// Default (allow_wipe_exported_pool_disks omitted): refused, naming the old pool.
+	t.Run("refused by default naming old pool", func(t *testing.T) {
+		f := newPoolCreateFake()
+		r, fake := f.registry(t)
+		assertRefused(t, r, fake, "create_pool", "pool.create", args, "exported pool 'oldtank'")
+		assertRefused(t, r, fake, "create_pool", "pool.create", args, "allow_wipe_exported_pool_disks")
+	})
+
+	// Explicit opt-in: preview names the old pool and warns its data will be destroyed;
+	// confirmation sends the standard pool.create payload (no allow_duplicate_serials).
+	t.Run("allowed with allow_wipe_exported_pool_disks", func(t *testing.T) {
+		f := newPoolCreateFake()
+		r, fake := f.registry(t)
+
+		optInArgs := mergeArgs(args, map[string]interface{}{"allow_wipe_exported_pool_disks": true})
+		preview, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", optInArgs)
+
+		body := previewBody(t, preview)
+		assertContainsAll(t, "preview", body,
+			"oldtank",
+			"EXPORTED POOL DATA DESTROYED",
+			"permanently destroy 'oldtank'",
+			"exported_pools_wiped",
+			"FAKE-SERIAL-SDG",
+			"FAKE-SERIAL-SDH",
+		)
+
+		p := snapActionParams(t, fake, "pool.create")
+		wantPayload := `[{"name":"tank","topology":{"data":[{"disks":["sdg","sdh"],"type":"MIRROR"}]}}]`
+		if got := previewText(t, p); got != wantPayload {
+			t.Errorf("pool.create params =\n  %s\nwant:\n  %s", got, wantPayload)
+		}
+
+		resp := decodeObj(t, out)
+		if resp["created"] != true || resp["name"] != "tank" || resp["status"] != "ONLINE" || resp["healthy"] != true {
+			t.Errorf("unexpected response: %v", resp)
+		}
+	})
+}
+
+func TestCreatePoolJobFailureReported(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+
+	t.Run("job FAILED", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.jobSequence = []string{"RUNNING", "FAILED"}
+		f.jobError = "cannot create 'tank': I/O error formatting disk sda"
+		r, fake := f.registry(t)
+
+		args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+		tok := destroyPreviewToken(t, r, "create_pool", args)
+		_, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+		if err == nil {
+			t.Fatal("expected error for failed pool.create job")
+		}
+		assertContainsAll(t, "error", err.Error(),
+			"failed to create pool 'tank'",
+			"job 70 failed",
+			"I/O error formatting disk sda",
+			"Pool 'tank' does not exist",
+			"sda, sdb, sdc, sdd may already have been reformatted",
+			"Check query_pools and query_disks before retrying",
+		)
+		if strings.Contains(err.Error(), "EXISTS") || strings.Contains(err.Error(), "exported pool") {
+			t.Errorf("error claims the pool exists or names an exported pool: %v", err)
+		}
+		if n := len(fake.called("pool.create")); n != 1 {
+			t.Errorf("pool.create calls = %d, want 1", n)
+		}
+	})
+
+	t.Run("pool present after FAILED", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.jobSequence = []string{"RUNNING", "FAILED"}
+		f.jobError = "post-create hook failed"
+		f.poolOnFailure = true
+		r, _ := f.registry(t)
+
+		args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+		tok := destroyPreviewToken(t, r, "create_pool", args)
+		_, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+		if err == nil {
+			t.Fatal("expected error for failed pool.create job")
+		}
+		assertContainsAll(t, "error", err.Error(),
+			"job 70 failed: post-create hook failed",
+			"Pool 'tank' EXISTS despite the failed job (status ONLINE)",
+			"may already have been reformatted",
+		)
+		if strings.Contains(err.Error(), "does not exist") {
+			t.Errorf("error says the pool is absent: %v", err)
+		}
+	})
+
+	t.Run("ABORTED with unreadable pool and opted-in exported pool", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.jobSequence = []string{"RUNNING", "ABORTED"}
+		f.failPoolQueryAfterCreate = true
+		r, _ := f.registry(t)
+
+		args := mergeArgs(map[string]interface{}{
+			"name": "tank",
+			"topology": map[string]interface{}{
+				"data": []interface{}{
+					map[string]interface{}{"type": "MIRROR", "disks": []interface{}{"sdg", "sdh"}},
+				},
+			},
+		}, map[string]interface{}{"allow_wipe_exported_pool_disks": true})
+		tok := destroyPreviewToken(t, r, "create_pool", args)
+		_, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+		if err == nil {
+			t.Fatal("expected error for aborted pool.create job")
+		}
+		assertContainsAll(t, "error", err.Error(),
+			"job 70 aborted: no error text was recorded",
+			"Whether pool 'tank' exists is unknown",
+			"fake pool.query failure",
+			"including exported pool(s) 'oldtank' (disk(s) sdg, sdh)",
+		)
+	})
+
+	t.Run("job running another method is reported as lost", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.jobMethod = "pool.export"
+		r, _ := f.registry(t)
+
+		args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+		tok := destroyPreviewToken(t, r, "create_pool", args)
+		out, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+		if err != nil {
+			t.Fatalf("unexpected error on lost job: %v", err)
+		}
+		resp := decodeObj(t, out)
+		if resp["created"] != false || resp["status"] != "unknown" {
+			t.Errorf("unexpected response: %v", resp)
+		}
+		assertContainsAll(t, "message", resp["message"].(string), "is not a pool.create job")
+	})
+
+	t.Run("job still running past timeout returns task", func(t *testing.T) {
+		withFastPoolCreatePoll(t, 25*time.Millisecond, 5*time.Millisecond)
+		f := newPoolCreateFake()
+		f.jobSequence = []string{"RUNNING"}
+		r, _, _ := f.registryWithTasks(t)
+
+		args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+		tok := destroyPreviewToken(t, r, "create_pool", args)
+		out, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+		if err != nil {
+			t.Fatalf("unexpected error on slow job: %v", err)
+		}
+		resp := decodeObj(t, out)
+		if resp["created"] != false || resp["status"] != "running" || resp["task_id"] == nil {
+			t.Errorf("unexpected running response: %v", resp)
+		}
+	})
+
+	t.Run("job gone reports unknown status", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.jobGone = true
+		r, _ := f.registry(t)
+
+		args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+		tok := destroyPreviewToken(t, r, "create_pool", args)
+		out, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+		if err != nil {
+			t.Fatalf("unexpected error on lost job: %v", err)
+		}
+		resp := decodeObj(t, out)
+		if resp["created"] != false || resp["status"] != "unknown" {
+			t.Errorf("unexpected unknown response: %v", resp)
+		}
+	})
+}
+
+func TestCreatePoolPreflightErrorsAndWarnings(t *testing.T) {
+	t.Run("boot.get_state failure fails closed", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.failGet["boot.get_state"] = true
+		r, fake := f.registry(t)
+		assertRefused(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc"), "boot.get_state failed")
+	})
+
+	t.Run("disk.details failure fails closed", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.failGet["disk.details"] = true
+		r, fake := f.registry(t)
+		assertRefused(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc"), "disk.details failed")
+	})
+
+	t.Run("stripe warns about no redundancy", func(t *testing.T) {
+		f := newPoolCreateFake()
+		r, _ := f.registry(t)
+		args := map[string]interface{}{
+			"name": "tank",
+			"topology": map[string]interface{}{
+				"data": []interface{}{
+					map[string]interface{}{"type": "STRIPE", "disks": []interface{}{"sda"}},
+				},
+			},
+		}
+		dry := dryRunOf(t, r, "create_pool", args)
+		assertContainsAll(t, "stripe dry run", previewText(t, dry), "No redundancy", "tolerates 0 failed disks")
+	})
+
+	t.Run("mismatched disk sizes warn and use smallest disk for usable estimate", func(t *testing.T) {
+		f := newPoolCreateFake()
+		r, _ := f.registry(t)
+		args := map[string]interface{}{
+			"name": "tank",
+			"topology": map[string]interface{}{
+				"data": []interface{}{
+					map[string]interface{}{"type": "MIRROR", "disks": []interface{}{"sda", "sde"}},
+				},
+			},
+		}
+		dry := dryRunOf(t, r, "create_pool", args)
+		assertContainsAll(t, "mismatch dry run", previewText(t, dry), "Disk sizes differ", "3.64 TiB")
+	})
+
+	t.Run("read-back missing pool still reports creation with note", func(t *testing.T) {
+		withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+		f := newPoolCreateFake()
+		f.skipCreatePool = true
+		r, fake := f.registry(t)
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		resp := decodeObj(t, out)
+		if resp["created"] != true || resp["note"] == nil {
+			t.Errorf("expected created=true with note, got: %v", resp)
+		}
+		note, _ := resp["note"].(string)
+		assertContainsAll(t, "note", note, "was not found when read back")
+		if resp["status"] != nil {
+			t.Errorf("status reported without a pool row: %v", resp)
+		}
+	})
+
+	t.Run("read-back failure falls back to the job result", func(t *testing.T) {
+		withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+		f := newPoolCreateFake()
+		f.failPoolQueryAfterCreate = true
+		r, fake := f.registry(t)
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		resp := decodeObj(t, out)
+		if resp["created"] != true || resp["status"] != "ONLINE" || resp["healthy"] != true || resp["topology"] == nil {
+			t.Errorf("expected status and topology from the job result, got: %v", resp)
+		}
+		note, _ := resp["note"].(string)
+		assertContainsAll(t, "note", note, "could not be read back", "pool.create job result")
+	})
+}
+
+func TestCreatePoolDiskIdentityBoundToToken(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+	f := newPoolCreateFake()
+	r, fake := f.registry(t)
+	args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+
+	tok := destroyPreviewToken(t, r, "create_pool", args)
+
+	// Same name, same plan, still unused, but a different physical disk.
+	f.mu.Lock()
+	f.disks["sdd"] = diskRow("sdd", "FAKE-SERIAL-SWAP", tb4, nil)
+	f.unused["sdd"] = map[string]interface{}{
+		"name": "sdd", "size": tb4, "serial": "FAKE-SERIAL-SWAP",
+		"identifier": "{serial_lunid}FAKE-SERIAL-SWAP", "model": "FAKE DISK",
+	}
+	f.mu.Unlock()
+
+	if _, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok})); err == nil {
+		t.Fatal("expected the token to be rejected after sdd's serial changed")
+	}
+	if n := len(fake.called("pool.create")); n != 0 {
+		t.Fatalf("pool.create called after a disk swap: %d", n)
+	}
+}
+
+func TestCreatePoolDefenseInDepthRefusals(t *testing.T) {
+	t.Run("disk used for something else", func(t *testing.T) {
+		f := newPoolCreateFake()
+		delete(f.unused, "sdd")
+		f.used["sdd"] = map[string]interface{}{"name": "sdd", "size": tb4, "serial": "FAKE-SERIAL-SDD"}
+		r, fake := f.registry(t)
+		assertRefused(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"), "disk 'sdd' is reported in use by TrueNAS")
+	})
+
+	t.Run("disk in neither used nor unused", func(t *testing.T) {
+		f := newPoolCreateFake()
+		delete(f.unused, "sdd")
+		r, fake := f.registry(t)
+		assertRefused(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"), "disk 'sdd' is not reported as an unused disk")
+	})
+
+	t.Run("disk only in an imported pool's topology", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.pools["other"] = map[string]interface{}{
+			"id": 10.0, "name": "other", "status": "ONLINE", "healthy": true,
+			"topology": map[string]interface{}{
+				"data": []interface{}{leaf("sdd", "902", "ONLINE", 0, 0, 0)},
+			},
+		}
+		r, fake := f.registry(t)
+		assertRefused(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"), "disk 'sdd' is already in imported pool 'other'")
+	})
+}
+
+func TestCreatePoolVMRawDevices(t *testing.T) {
+	vmDev := func(vm float64, dtype, path string) map[string]interface{} {
+		return map[string]interface{}{
+			"id": 1.0, "vm": vm,
+			"attributes": map[string]interface{}{"dtype": dtype, "path": path},
+		}
+	}
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"raw device by name", "/dev/sdd", "disk 'sdd' is attached to VM 3 as device /dev/sdd"},
+		{"raw partition", "/dev/sdd1", "disk 'sdd' is attached to VM 3 as device /dev/sdd1"},
+		{"by-id path with serial", "/dev/disk/by-id/ata-FAKE_DISK_FAKE-SERIAL-SDD", "disk 'sdd' is attached to VM 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPoolCreateFake()
+			f.vmDevices = []interface{}{vmDev(3, "RAW", tc.path)}
+			r, fake := f.registry(t)
+			assertRefused(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"), tc.want)
+		})
+	}
+
+	t.Run("unrelated devices are ignored", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.vmDevices = []interface{}{
+			vmDev(3, "DISK", "/dev/zvol/tank/vm-disk"),
+			vmDev(3, "RAW", "/dev/sdda"),
+			vmDev(3, "RAW", "/dev/sde"),
+		}
+		r, _ := f.registry(t)
+		dry := dryRunOf(t, r, "create_pool", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		if text := previewText(t, dry); strings.Contains(text, "attached to VM") {
+			t.Errorf("unexpected VM refusal: %s", text)
+		}
+	})
+
+	t.Run("vm.device.query failure warns", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.failGet["vm.device.query"] = true
+		r, _ := f.registry(t)
+		dry := dryRunOf(t, r, "create_pool", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		assertContainsAll(t, "dry run", previewText(t, dry), "Could not check whether any selected disk is attached to a VM")
+	})
+}
+
+func TestCreatePoolStrictVdevWidths(t *testing.T) {
+	vdevs := func(vType string, groups ...[]interface{}) map[string]interface{} {
+		data := make([]interface{}, len(groups))
+		for i, g := range groups {
+			data[i] = map[string]interface{}{"type": vType, "disks": g}
+		}
+		return map[string]interface{}{"name": "tank", "topology": map[string]interface{}{"data": data}}
+	}
+	mirror5 := vdevs("MIRROR", []interface{}{"sda", "sdb", "sdc", "sdd", "sde"})
+	mixed := vdevs("MIRROR", []interface{}{"sda", "sdb"}, []interface{}{"sdc", "sdd", "sde"})
+
+	for _, ver := range []string{"27.0.0", "26.0.0-MASTER-20261101"} {
+		t.Run("refused on "+ver, func(t *testing.T) {
+			f := newPoolCreateFake()
+			f.version = ver
+			r, fake := f.registry(t)
+			assertRefused(t, r, fake, "create_pool", "pool.create", mirror5, "allows at most 4 disks per MIRROR vdev")
+			assertRefused(t, r, fake, "create_pool", "pool.create", mixed, "different widths (2 and 3 disks)")
+		})
+	}
+
+	t.Run("allowed with a warning on 25.10", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.version = "25.10.1"
+		r, _ := f.registry(t)
+		dry := dryRunOf(t, r, "create_pool", mirror5)
+		if text := previewText(t, dry); strings.Contains(text, "at most") {
+			t.Errorf("unexpected width refusal on 25.10: %s", text)
+		}
+		dry = dryRunOf(t, r, "create_pool", mixed)
+		assertContainsAll(t, "mixed dry run", previewText(t, dry), "different disk counts")
+	})
+
+	t.Run("RAIDZ width cap", func(t *testing.T) {
+		reasons := createPoolStrictWidthReasons([]createPoolVdevSpec{{Type: "RAIDZ2", Disks: make([]string, 16)}}, "27.0")
+		if len(reasons) != 1 || !strings.Contains(reasons[0], "at most 15 disks per RAIDZ2 vdev") {
+			t.Errorf("reasons = %v", reasons)
+		}
+		if r := createPoolStrictWidthReasons([]createPoolVdevSpec{{Type: "STRIPE", Disks: make([]string, 20)}, {Type: "STRIPE", Disks: make([]string, 1)}}, "27.0"); len(r) != 0 {
+			t.Errorf("STRIPE refused: %v", r)
+		}
+	})
+}

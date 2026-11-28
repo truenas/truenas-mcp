@@ -86,6 +86,7 @@ var middlewareMethodContract = map[string]string{
 	"network.configuration.config":    "25.10",
 	"network.configuration.update":    "25.10",
 	"nvmet.namespace.query":           "25.10",
+	"pool.create":                     "25.10",
 	"pool.dataset.create":             "25.10",
 	"pool.dataset.query":              "25.10",
 	"pool.offline":                    "25.10",

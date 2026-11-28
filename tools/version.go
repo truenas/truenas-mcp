@@ -61,6 +61,7 @@ var toolVersion = map[string]VersionRange{
 	"leave_directory_service":      {Min: truenas.MinSupported},
 	// Storage and shares
 	"query_pools":               {Min: truenas.MinSupported},
+	"create_pool":               {Min: truenas.MinSupported},
 	"query_datasets":            {Min: truenas.MinSupported},
 	"query_snapshots":           {Min: truenas.MinSupported},
 	"query_shares":              {Min: truenas.MinSupported},

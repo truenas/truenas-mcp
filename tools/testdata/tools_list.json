@@ -736,6 +736,88 @@
     }
   },
   {
+    "name": "create_pool",
+    "description": "Create a new ZFS storage pool with pool.create, wiping and reformatting every selected disk. Takes a pool name and topology.data as a list of data vdevs ({type: STRIPE|MIRROR|RAIDZ1|RAIDZ2|RAIDZ3, disks: [disk names]}). All data vdevs must have the same type; minimum disk counts are STRIPE \u003e= 1, MIRROR \u003e= 2, RAIDZ1 \u003e= 3, RAIDZ2 \u003e= 4 and RAIDZ3 \u003e= 5. Cache, log, spare and special vdevs are not accepted. Validates before any write that the pool name is valid and unused, every disk exists on the system, no disk is listed twice, and no disk belongs to the boot pool or any imported pool (always refused, no override) or has a duplicate serial, and that no disk is attached to a VM as a DISK/RAW device. On TrueNAS 27.0 and later, MIRROR vdevs are limited to 4 disks, RAIDZ vdevs to 15, and redundant data vdevs must all have the same width. Disks carrying labels from an exported (not-imported) pool are refused by default with a message naming that pool; set allow_wipe_exported_pool_disks=true to allow wiping and reusing them. The preview shows the pool name, each vdev's layout, every disk's name, size and serial/identifier, an approximate usable capacity estimate, and explicit erasure warnings. Waits for the pool.create job to complete, then queries the pool and returns its status, health and topology summary. If the job fails, the error says whether the pool exists and warns that the selected disks may already have been reformatted. Use dry_run to preview. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "inputSchema": {
+      "properties": {
+        "allow_wipe_exported_pool_disks": {
+          "default": false,
+          "description": "Optional: Allow wiping and reusing disks that belong to an exported (not-imported) pool (default: false). When false, disks carrying labels from an exported pool are refused with the exported pool's name. Disks in the boot pool or any imported pool are always refused, even when this is true.",
+          "type": "boolean"
+        },
+        "confirmation_token": {
+          "description": "Required to execute. Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
+          "type": "string"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "Optional: Preview the pool layout, disks and erasure warnings without creating the pool (default: false).",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Required: Name for the new ZFS pool (e.g. 'tank'). Must start with a letter, use only letters, digits, '_', '.', ':' or '-', be at most 50 characters, and not be a reserved ZFS keyword or an existing pool name.",
+          "maxLength": 50,
+          "minLength": 1,
+          "type": "string"
+        },
+        "topology": {
+          "additionalProperties": false,
+          "description": "Required: Pool topology. Only data vdevs are supported by this tool (cache, log, spare and special vdevs are not accepted).",
+          "properties": {
+            "data": {
+              "description": "Required: Non-empty list of data vdevs. All data vdevs must have the same type.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "disks": {
+                    "description": "Required: Disk names for this vdev as query_disks lists them (e.g. ['sda', 'sdb', 'sdc', 'sdd']). All data on these disks will be permanently erased.",
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "type": {
+                    "description": "Required: Data vdev type. Minimum disks: STRIPE \u003e= 1, MIRROR \u003e= 2, RAIDZ1 \u003e= 3, RAIDZ2 \u003e= 4, RAIDZ3 \u003e= 5.",
+                    "enum": [
+                      "STRIPE",
+                      "MIRROR",
+                      "RAIDZ1",
+                      "RAIDZ2",
+                      "RAIDZ3"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "disks"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "data"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "name",
+        "topology"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "create_scrub_schedule",
     "description": "Create automated scrub schedule for a pool. **Best practices**: Schedule weekly for production, monthly for home use. Run during off-peak hours (2-4am typical). Scrubs can take hours/days on large pools but are essential for data integrity.",
     "inputSchema": {

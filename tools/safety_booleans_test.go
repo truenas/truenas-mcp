@@ -45,10 +45,18 @@ func toolArgsForSafetyFlagTest(name string) map[string]interface{} {
 			"credential":    map[string]interface{}{"credential_type": "KERBEROS_USER", "username": "admin", "password": "pw"},
 			"configuration": map[string]interface{}{"domain": "example.com", "hostname": "nas"},
 		},
-		"delete_scrub_schedule":    {"id": 1.0},
-		"create_scrub_schedule":    {"pool": "tank", "schedule": map[string]interface{}{"minute": "00", "hour": "00", "dom": "*", "dow": "7", "month": "*"}},
-		"run_scrub":                {"pool": "tank"},
-		"create_dataset":           {"name": "tank/x"},
+		"delete_scrub_schedule": {"id": 1.0},
+		"create_scrub_schedule": {"pool": "tank", "schedule": map[string]interface{}{"minute": "00", "hour": "00", "dom": "*", "dow": "7", "month": "*"}},
+		"run_scrub":             {"pool": "tank"},
+		"create_dataset":        {"name": "tank/x"},
+		"create_pool": {
+			"name": "newpool",
+			"topology": map[string]interface{}{
+				"data": []interface{}{
+					map[string]interface{}{"type": "RAIDZ1", "disks": []interface{}{"sdk", "sdl", "sdv"}},
+				},
+			},
+		},
 		"create_smb_share":         {"name": "share", "path": "/mnt/tank/share"},
 		"create_nfs_share":         {"path": "/mnt/tank/share"},
 		"download_update":          {},

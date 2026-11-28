@@ -56,6 +56,12 @@
     "plan": "planCreateNFSShare"
   },
   {
+    "name": "create_pool",
+    "handler": "(*Registry).handleCreatePool",
+    "plan": "planCreatePool",
+    "execute": "(*Registry).executeCreatePool"
+  },
+  {
     "name": "create_scrub_schedule",
     "handler": "(*Registry).handleCreateScrubScheduleWithDryRun",
     "plan": "planCreateScrubSchedule"
