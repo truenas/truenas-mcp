@@ -40,6 +40,19 @@ var (
 	poolNameReserved = []string{"mirror", "raidz", "draid", "spare", "log"}
 )
 
+// createPoolVdevMaxDisks is the per-vdev width cap TrueNAS 27.0 and later
+// (and development builds) enforce for new data vdevs.
+var createPoolVdevMaxDisks = map[string]int{
+	"MIRROR": 4,
+	"RAIDZ1": 15,
+	"RAIDZ2": 15,
+	"RAIDZ3": 15,
+}
+
+// createPoolStrictWidthsFrom is the first release that caps data vdev
+// widths and refuses redundant data vdevs of different widths.
+var createPoolStrictWidthsFrom = truenas.MustParseVersion("27.0")
+
 var createPoolVdevMinDisks = map[string]int{
 	"STRIPE": 1,
 	"MIRROR": 2,
@@ -52,7 +65,7 @@ func (r *Registry) registerPoolCreateTool() {
 	r.tools["create_pool"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "create_pool",
-			Description: "Create a new ZFS storage pool with pool.create, wiping and reformatting every selected disk. Takes a pool name and topology.data as a list of data vdevs ({type: STRIPE|MIRROR|RAIDZ1|RAIDZ2|RAIDZ3, disks: [disk names]}). All data vdevs must have the same type; minimum disk counts are STRIPE >= 1, MIRROR >= 2, RAIDZ1 >= 3, RAIDZ2 >= 4 and RAIDZ3 >= 5. Cache, log, spare and special vdevs are not accepted. Validates before any write that the pool name is valid and unused, every disk exists on the system, no disk is listed twice, and no disk belongs to the boot pool or any imported pool (always refused, no override) or has a duplicate serial. Disks carrying labels from an exported (not-imported) pool are refused by default with a message naming that pool; set allow_wipe_exported_pool_disks=true to allow wiping and reusing them. The preview shows the pool name, each vdev's layout, every disk's name, size and serial/identifier, an approximate usable capacity estimate, and explicit erasure warnings. Waits for the pool.create job to complete, then queries the pool and returns its status, health and topology summary. Use dry_run to preview.",
+			Description: "Create a new ZFS storage pool with pool.create, wiping and reformatting every selected disk. Takes a pool name and topology.data as a list of data vdevs ({type: STRIPE|MIRROR|RAIDZ1|RAIDZ2|RAIDZ3, disks: [disk names]}). All data vdevs must have the same type; minimum disk counts are STRIPE >= 1, MIRROR >= 2, RAIDZ1 >= 3, RAIDZ2 >= 4 and RAIDZ3 >= 5. Cache, log, spare and special vdevs are not accepted. Validates before any write that the pool name is valid and unused, every disk exists on the system, no disk is listed twice, and no disk belongs to the boot pool or any imported pool (always refused, no override) or has a duplicate serial, and that no disk is attached to a VM as a DISK/RAW device. On TrueNAS 27.0 and later, MIRROR vdevs are limited to 4 disks, RAIDZ vdevs to 15, and redundant data vdevs must all have the same width. Disks carrying labels from an exported (not-imported) pool are refused by default with a message naming that pool; set allow_wipe_exported_pool_disks=true to allow wiping and reusing them. The preview shows the pool name, each vdev's layout, every disk's name, size and serial/identifier, an approximate usable capacity estimate, and explicit erasure warnings. Waits for the pool.create job to complete, then queries the pool and returns its status, health and topology summary. If the job fails, the error says whether the pool exists and warns that the selected disks may already have been reformatted. Use dry_run to preview.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -132,6 +145,7 @@ type createPoolDisk struct {
 	Boot        bool
 	DupSerial   []string
 	InDiskQuery bool
+	VMDevice    string
 }
 
 func (d createPoolDisk) view() map[string]interface{} {
@@ -166,6 +180,7 @@ func (d createPoolDisk) bind() map[string]interface{} {
 		"name": d.Name, "serial": d.Serial, "identifier": d.Identifier, "size": d.Size,
 		"unused": d.Unused, "used": d.Used, "pool": d.Pool, "exported_pool": d.Exported,
 		"boot": d.Boot, "duplicate_serial": d.DupSerial, "known": d.InDiskQuery,
+		"vm_device": d.VMDevice,
 	}
 }
 
@@ -325,6 +340,87 @@ func createPoolVdevUsable(vdevType string, sizes []int64) (raw, usable int64, kn
 	return raw, usable, true, mismatched
 }
 
+// createPoolVMDevices lists the paths of VM DISK and RAW devices, keyed by
+// path, with the owning VM id as the value.
+func createPoolVMDevices(ctx context.Context, client *truenas.Client) (map[string]string, error) {
+	raw, err := client.Call(ctx, "vm.device.query",
+		[]interface{}{[]interface{}{"attributes.dtype", "in", []interface{}{"DISK", "RAW"}}},
+	)
+	if err != nil {
+		return nil, err
+	}
+	var rows []map[string]interface{}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, fmt.Errorf("unexpected vm.device.query result")
+	}
+	out := map[string]string{}
+	for _, row := range rows {
+		attrs, _ := row["attributes"].(map[string]interface{})
+		path, _ := attrs["path"].(string)
+		if path == "" {
+			continue
+		}
+		vm := "unknown"
+		if id, ok := extractZFSInt64(row["vm"]); ok {
+			vm = fmt.Sprintf("%d", id)
+		}
+		out[path] = vm
+	}
+	return out, nil
+}
+
+// createPoolVMDeviceFor returns the VM device path that refers to disk d:
+// /dev/<name>, a partition of it, or a /dev/disk/by-* path carrying its
+// serial.
+func createPoolVMDeviceFor(d createPoolDisk, vmDevices map[string]string) (string, string) {
+	paths := make([]string, 0, len(vmDevices))
+	for p := range vmDevices {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	devPrefix := "/dev/" + d.Name
+	for _, p := range paths {
+		if p == devPrefix {
+			return p, vmDevices[p]
+		}
+		if rest, ok := strings.CutPrefix(p, devPrefix); ok && isPartitionSuffix(rest) {
+			return p, vmDevices[p]
+		}
+		if strings.HasPrefix(p, "/dev/disk/by-") && len(d.Serial) >= 4 && strings.Contains(p, d.Serial) {
+			return p, vmDevices[p]
+		}
+	}
+	return "", ""
+}
+
+func isPartitionSuffix(s string) bool {
+	s = strings.TrimPrefix(s, "p")
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// createPoolStrictWidthReasons returns the width refusals TrueNAS 27.0+
+// applies to new data vdevs, so the plan can refuse them with a clear error.
+func createPoolStrictWidthReasons(specs []createPoolVdevSpec, ver string) []string {
+	var reasons []string
+	for i, spec := range specs {
+		if max, ok := createPoolVdevMaxDisks[spec.Type]; ok && len(spec.Disks) > max {
+			reasons = append(reasons, fmt.Sprintf("data vdev %d (%s) has %d disks, but TrueNAS %s allows at most %d disks per %s vdev; split the disks into more vdevs", i, spec.Type, len(spec.Disks), ver, max, spec.Type))
+		}
+		if i > 0 && spec.Type != "STRIPE" && len(spec.Disks) != len(specs[i-1].Disks) {
+			reasons = append(reasons, fmt.Sprintf("data vdevs %d and %d have different widths (%d and %d disks); TrueNAS %s requires every %s data vdev to have the same number of disks", i-1, i, len(specs[i-1].Disks), len(spec.Disks), ver, spec.Type))
+		}
+	}
+	return reasons
+}
+
 func planCreatePool(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
 	poolName, _ := args["name"].(string)
 	if err := validatePoolName(poolName); err != nil {
@@ -382,6 +478,15 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 	if err != nil {
 		return nil, fmt.Errorf("could not check disk availability (disk.details failed: %w); nothing was changed", err)
 	}
+	vmDevices, vmErr := createPoolVMDevices(ctx, client)
+
+	// Unknown versions get the stricter 27.0+ width rules.
+	ver, verErr := client.ServerVersion(ctx)
+	strictWidths := verErr != nil || ver.IsMaster() || ver.AtLeast(createPoolStrictWidthsFrom)
+	verText := ver.String()
+	if verErr != nil {
+		verText = "27.0 and later"
+	}
 
 	var (
 		allDisks          []createPoolDisk
@@ -394,6 +499,9 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 
 	if existingPools[poolName] {
 		reasons = append(reasons, fmt.Sprintf("pool '%s' already exists (query_pools lists existing pools)", poolName))
+	}
+	if strictWidths {
+		reasons = append(reasons, createPoolStrictWidthReasons(vdevSpecs, verText)...)
 	}
 
 	payloadData := make([]interface{}, 0, len(vdevSpecs))
@@ -441,6 +549,8 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 			}
 			d.Exported, _ = firstString("exported_zpool", detail)
 			d.DupSerial = stringList(detail["duplicate_serial"])
+			vmPath, vmID := createPoolVMDeviceFor(d, vmDevices)
+			d.VMDevice = vmPath
 
 			switch {
 			case d.Boot:
@@ -459,6 +569,9 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 				reasons = append(reasons, fmt.Sprintf("disk '%s' is reported in use by TrueNAS (disk.details) and cannot be used", name))
 			case !d.Unused:
 				reasons = append(reasons, fmt.Sprintf("disk '%s' is not reported as an unused disk by TrueNAS (query_disks with unused_only lists available disks)", name))
+			}
+			if d.VMDevice != "" {
+				reasons = append(reasons, fmt.Sprintf("disk '%s' is attached to VM %s as device %s; remove it from the VM before using it in a pool", name, vmID, d.VMDevice))
 			}
 			if len(d.DupSerial) > 0 {
 				reasons = append(reasons, fmt.Sprintf("disk '%s' shares its serial with %s; TrueNAS refuses duplicate serials by default", name, strings.Join(d.DupSerial, ", ")))
@@ -586,7 +699,10 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 	for _, mv := range mismatchedVdevs {
 		warnings = append(warnings, fmt.Sprintf("Disk sizes differ in %s; ZFS limits each vdev's usable space to its smallest disk.", mv))
 	}
-	if len(widthSet) > 1 && vdevSpecs[0].Type != "STRIPE" {
+	if vmErr != nil {
+		warnings = append(warnings, "Could not check whether any selected disk is attached to a VM (vm.device.query failed: "+boundedErr(vmErr)+"); make sure no VM uses these disks as raw devices.")
+	}
+	if len(widthSet) > 1 && vdevSpecs[0].Type != "STRIPE" && !strictWidths {
 		warnings = append(warnings, fmt.Sprintf("Data vdevs have different disk counts (%v); newer TrueNAS releases refuse mismatched redundant vdev widths by default.", vdevWidths))
 	}
 	if allSizesKnown && totalRaw > 0 {
@@ -690,40 +806,24 @@ func (r *Registry) executeCreatePool(ctx context.Context, client *truenas.Client
 
 	state, _ := job["state"].(string)
 	if state != "SUCCESS" {
-		text, _ := job["error"].(string)
-		text, _ = tasks.BoundText(strings.TrimSpace(text), tasks.MaxJobTextBytes)
-		if text == "" {
-			text = "no error text was recorded"
-		}
-		return "", fmt.Errorf("failed to create pool '%s': job %d %s: %s", poolName, jobID, strings.ToLower(state), text)
+		return "", createPoolJobFailure(ctx, client, plan, job, jobID, state)
 	}
 
 	response["created"] = true
 
-	poolRaw, readErr := client.Call(ctx, "pool.query",
-		[]interface{}{[]interface{}{"name", "=", poolName}},
-		map[string]interface{}{"select": []interface{}{"id", "name", "status", "healthy", "size", "allocated", "free", "scan", "topology"}},
-	)
-	if readErr != nil {
-		response["note"] = "Pool creation job succeeded, but the pool could not be read back: " + boundedErr(readErr)
-		response["message"] = fmt.Sprintf("Pool '%s' created (job %d); check query_pools for its status", poolName, jobID)
-		return marshalJSON(response)
-	}
-	var rows []map[string]interface{}
-	if err := json.Unmarshal(poolRaw, &rows); err != nil {
-		response["note"] = "Pool creation job succeeded, but pool.query returned an unexpected result"
-		response["message"] = fmt.Sprintf("Pool '%s' created (job %d); check query_pools for its status", poolName, jobID)
-		return marshalJSON(response)
-	}
-	var row map[string]interface{}
-	for _, candidate := range rows {
-		if n, _ := candidate["name"].(string); n == poolName {
-			row = candidate
-			break
+	row, readNote := readCreatedPool(ctx, client, poolName)
+	if row == nil {
+		if res, ok := job["result"].(map[string]interface{}); ok {
+			if n, _ := res["name"].(string); n == poolName {
+				row = res
+				readNote += "; status and topology below come from the pool.create job result"
+			}
 		}
 	}
+	if readNote != "" {
+		response["note"] = readNote
+	}
 	if row == nil {
-		response["note"] = fmt.Sprintf("Pool creation job succeeded, but pool '%s' was not found when read back", poolName)
 		response["message"] = fmt.Sprintf("Pool '%s' created (job %d), but could not be verified immediately; check query_pools", poolName, jobID)
 		return marshalJSON(response)
 	}
@@ -734,7 +834,11 @@ func (r *Registry) executeCreatePool(ctx context.Context, client *truenas.Client
 		statusStr, _ := row["status"].(string)
 		response["status"] = statusStr
 		response["healthy"], _ = row["healthy"].(bool)
-		response["note"] = "Pool creation job succeeded, but topology could not be parsed: " + boundedErr(parseErr)
+		note := "Pool creation job succeeded, but topology could not be parsed: " + boundedErr(parseErr)
+		if readNote != "" {
+			note = readNote + "; " + note
+		}
+		response["note"] = note
 		response["message"] = fmt.Sprintf("Pool '%s' created (job %d, status %s)", poolName, jobID, orUnknown(statusStr))
 		return marshalJSON(response)
 	}
@@ -762,6 +866,105 @@ func (r *Registry) executeCreatePool(ctx context.Context, client *truenas.Client
 	}
 	response["message"] = fmt.Sprintf("Pool '%s' created (%s, healthy=%v)", poolName, orUnknown(poolState.Status), poolState.Healthy)
 	return marshalJSON(response)
+}
+
+// readCreatedPool reads pool poolName back with pool.query. It returns the
+// row, or nil with a note saying why it could not be read.
+func readCreatedPool(ctx context.Context, client *truenas.Client, poolName string) (map[string]interface{}, string) {
+	poolRaw, readErr := client.Call(ctx, "pool.query",
+		[]interface{}{[]interface{}{"name", "=", poolName}},
+		map[string]interface{}{"select": []interface{}{"id", "name", "status", "healthy", "size", "allocated", "free", "scan", "topology"}},
+	)
+	if readErr != nil {
+		return nil, "Pool creation job succeeded, but the pool could not be read back: " + boundedErr(readErr)
+	}
+	var rows []map[string]interface{}
+	if err := json.Unmarshal(poolRaw, &rows); err != nil {
+		return nil, "Pool creation job succeeded, but pool.query returned an unexpected result"
+	}
+	for _, candidate := range rows {
+		if n, _ := candidate["name"].(string); n == poolName {
+			return candidate, ""
+		}
+	}
+	return nil, fmt.Sprintf("Pool creation job succeeded, but pool '%s' was not found when read back", poolName)
+}
+
+// createPoolJobFailure builds the error for a FAILED or ABORTED pool.create
+// job. pool.create formats the disks before it creates the pool, and a
+// failure after its rollback step can leave the pool in place, so the error
+// reads the pool back and warns that the disks may already be wiped.
+func createPoolJobFailure(ctx context.Context, client *truenas.Client, plan *writePlan, job map[string]interface{}, jobID int, state string) error {
+	poolName := plan.TargetName
+	text, _ := job["error"].(string)
+	text, _ = tasks.BoundText(strings.TrimSpace(text), tasks.MaxJobTextBytes)
+	if text == "" {
+		text = "no error text was recorded"
+	}
+	if state == "" {
+		state = "ended"
+	}
+	msg := fmt.Sprintf("failed to create pool '%s': job %d %s: %s.", poolName, jobID, strings.ToLower(state), text)
+
+	raw, err := client.Call(ctx, "pool.query",
+		[]interface{}{[]interface{}{"name", "=", poolName}},
+		map[string]interface{}{"select": []interface{}{"id", "name", "status", "healthy"}},
+	)
+	var rows []map[string]interface{}
+	if err == nil {
+		if uerr := json.Unmarshal(raw, &rows); uerr != nil {
+			err = fmt.Errorf("unexpected pool.query result")
+		}
+	}
+	var row map[string]interface{}
+	for _, candidate := range rows {
+		if n, _ := candidate["name"].(string); n == poolName {
+			row = candidate
+			break
+		}
+	}
+	switch {
+	case err != nil:
+		msg += fmt.Sprintf(" Whether pool '%s' exists is unknown: it could not be read back (%s).", poolName, boundedErr(err))
+	case row != nil:
+		status, _ := row["status"].(string)
+		msg += fmt.Sprintf(" Pool '%s' EXISTS despite the failed job (status %s); inspect it with query_pools before retrying or using it.", poolName, orUnknown(status))
+	default:
+		msg += fmt.Sprintf(" Pool '%s' does not exist (read back with pool.query).", poolName)
+	}
+
+	disks, exported := createPoolPlanDisks(plan)
+	msg += fmt.Sprintf(" TrueNAS formats the disks before creating the pool, so the selected disk(s) %s may already have been reformatted and their previous contents lost", strings.Join(disks, ", "))
+	if len(exported) > 0 {
+		parts := make([]string, 0, len(exported))
+		for _, p := range sortedKeys(exported) {
+			parts = append(parts, fmt.Sprintf("'%s' (disk(s) %s)", p, strings.Join(exported[p], ", ")))
+		}
+		msg += ", including exported pool(s) " + strings.Join(parts, ", ")
+	}
+	msg += ". Check query_pools and query_disks before retrying."
+	return errors.New(msg)
+}
+
+// createPoolPlanDisks returns the plan's disk names and, for each opted-in
+// exported pool, the selected disks that carried it.
+func createPoolPlanDisks(plan *writePlan) ([]string, map[string][]string) {
+	var names []string
+	exported := map[string][]string{}
+	current, _ := plan.CurrentState.(map[string]interface{})
+	views, _ := current["disks"].([]interface{})
+	for _, v := range views {
+		m, _ := v.(map[string]interface{})
+		n, _ := m["name"].(string)
+		if n == "" {
+			continue
+		}
+		names = append(names, n)
+		if p, _ := m["exported_pool"].(string); p != "" {
+			exported[p] = append(exported[p], n)
+		}
+	}
+	return names, exported
 }
 
 // waitForPoolCreateJob polls core.get_jobs for jobID until it ends, wait
