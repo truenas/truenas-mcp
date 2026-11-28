@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -65,7 +66,7 @@ func (r *Registry) registerPoolCreateTool() {
 	r.tools["create_pool"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "create_pool",
-			Description: "Create a new ZFS storage pool with pool.create, wiping and reformatting every selected disk. Takes a pool name and topology.data as a list of data vdevs ({type: STRIPE|MIRROR|RAIDZ1|RAIDZ2|RAIDZ3, disks: [disk names]}). All data vdevs must have the same type; minimum disk counts are STRIPE >= 1, MIRROR >= 2, RAIDZ1 >= 3, RAIDZ2 >= 4 and RAIDZ3 >= 5. Cache, log, spare and special vdevs are not accepted. Validates before any write that the pool name is valid and unused, every disk exists on the system, no disk is listed twice, and no disk belongs to the boot pool or any imported pool (always refused, no override) or has a duplicate serial, and that no disk is attached to a VM as a DISK/RAW device. On TrueNAS 27.0 and later, MIRROR vdevs are limited to 4 disks, RAIDZ vdevs to 15, and redundant data vdevs must all have the same width. Disks carrying labels from an exported (not-imported) pool are refused by default with a message naming that pool; set allow_wipe_exported_pool_disks=true to allow wiping and reusing them. The preview shows the pool name, each vdev's layout, every disk's name, size and serial/identifier, an approximate usable capacity estimate, and explicit erasure warnings. Waits for the pool.create job to complete, then queries the pool and returns its status, health and topology summary. If the job fails, the error says whether the pool exists and warns that the selected disks may already have been reformatted. Use dry_run to preview.",
+			Description: "Create a new ZFS storage pool with pool.create, wiping and reformatting every selected disk. Takes a pool name and topology.data as a list of data vdevs ({type: STRIPE|MIRROR|RAIDZ1|RAIDZ2|RAIDZ3, disks: [disk names]}). All data vdevs must have the same type; minimum disk counts are STRIPE >= 1, MIRROR >= 2, RAIDZ1 >= 3, RAIDZ2 >= 4 and RAIDZ3 >= 5. Cache, log, spare and special vdevs are not accepted. Validates before any write that the pool name is valid and unused, every disk exists on the system, no disk is listed twice, and no disk belongs to the boot pool or any imported pool (always refused, no override) or has a duplicate serial, and that no disk is attached to a VM as a DISK/RAW device. On TrueNAS 27.0 and later, MIRROR vdevs are limited to 4 disks, RAIDZ vdevs to 15, and redundant data vdevs must all have the same width. Disks carrying labels from an exported (not-imported) pool are refused by default with a message naming that pool; set allow_wipe_exported_pool_disks=true to allow wiping and reusing them. The preview shows the pool name, each vdev's layout, every disk's name, size and serial/identifier, raw size and an approximate usable capacity estimate, and explicit erasure warnings. Waits for the pool.create job to complete, then queries the pool and its root dataset and returns its status, health, raw and usable capacity, and topology summary. If the job fails, the error says whether the pool exists and warns that the selected disks may already have been reformatted. Use dry_run to preview.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -288,6 +289,10 @@ func parseCreatePoolTopology(args map[string]interface{}) ([]createPoolVdevSpec,
 		specs = append(specs, createPoolVdevSpec{Type: vType, Disks: disks})
 	}
 	return specs, nil
+}
+
+func isRAIDZVdevType(vdevType string) bool {
+	return strings.HasPrefix(strings.ToUpper(vdevType), "RAIDZ")
 }
 
 func createPoolVdevParity(vdevType string, width int) int {
@@ -599,8 +604,8 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 		if known {
 			totalRaw += raw
 			totalUsable += usable
-			vdevView["raw_capacity_bytes"] = raw
-			vdevView["raw_capacity"] = formatBytes(raw)
+			vdevView["raw_size_bytes"] = raw
+			vdevView["raw_size"] = formatBytes(raw)
 			vdevView["estimated_usable_bytes"] = usable
 			vdevView["estimated_usable"] = formatBytes(usable)
 			if mismatched && spec.Type != "STRIPE" {
@@ -651,7 +656,11 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 		facts = append(facts, confirmFact("disk "+d.Name, d.fact()))
 	}
 	if allSizesKnown && totalRaw > 0 {
-		facts = append(facts, confirmFact("estimated usable capacity", fmt.Sprintf("~%s usable (%s raw, before ZFS overhead)", formatBytes(totalUsable), formatBytes(totalRaw))))
+		rawLabel := fmt.Sprintf("%s raw", formatBytes(totalRaw))
+		if isRAIDZVdevType(vdevSpecs[0].Type) {
+			rawLabel += " including parity"
+		}
+		facts = append(facts, confirmFact("capacity", fmt.Sprintf("~%s estimated usable (%s, before ZFS overhead)", formatBytes(totalUsable), rawLabel)))
 	}
 	if len(exportedPoolNames) > 0 {
 		facts = append(facts, confirmFact("exported pools destroyed", strings.Join(exportedPoolNames, ", ")))
@@ -706,7 +715,11 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 		warnings = append(warnings, fmt.Sprintf("Data vdevs have different disk counts (%v); newer TrueNAS releases refuse mismatched redundant vdev widths by default.", vdevWidths))
 	}
 	if allSizesKnown && totalRaw > 0 {
-		warnings = append(warnings, "Estimated usable capacity is approximate before ZFS metadata, parity padding and slop-space overhead.")
+		if isRAIDZVdevType(vdevSpecs[0].Type) {
+			warnings = append(warnings, "raw_size is total disk capacity (including RAIDZ parity); estimated_usable is approximate before ZFS metadata, parity padding and slop-space overhead.")
+		} else {
+			warnings = append(warnings, "Estimated usable capacity is approximate before ZFS metadata, parity padding and slop-space overhead.")
+		}
 	}
 
 	details := map[string]interface{}{
@@ -716,8 +729,8 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 		"all_data_erased": true,
 	}
 	if allSizesKnown && totalRaw > 0 {
-		details["raw_capacity_bytes"] = totalRaw
-		details["raw_capacity"] = formatBytes(totalRaw)
+		details["raw_size_bytes"] = totalRaw
+		details["raw_size"] = formatBytes(totalRaw)
 		details["estimated_usable_bytes"] = totalUsable
 		details["estimated_usable"] = formatBytes(totalUsable)
 	}
@@ -737,6 +750,10 @@ func planCreatePool(ctx context.Context, client *truenas.Client, args map[string
 		"name":        poolName,
 		"layout":      layoutSummary,
 		"total_disks": len(allDisks),
+		"vdev_type":   vdevSpecs[0].Type,
+	}
+	if allSizesKnown && totalRaw > 0 {
+		plan.Result["estimated_usable_bytes"] = totalUsable
 	}
 	return plan, nil
 }
@@ -852,20 +869,134 @@ func (r *Registry) executeCreatePool(ctx context.Context, client *truenas.Client
 	response["id"] = poolState.ID
 	response["status"] = poolState.Status
 	response["healthy"] = poolState.Healthy
-	if sz, ok := firstNumber("size", row); ok {
-		response["size_bytes"] = int64(sz)
-		response["size"] = formatBytes(int64(sz))
-	}
-	if fr, ok := firstNumber("free", row); ok {
-		response["free_bytes"] = int64(fr)
-		response["free"] = formatBytes(int64(fr))
-	}
+	addCreatedPoolCapacity(ctx, client, poolName, row, plan, poolState, response)
 	response["topology"] = map[string]interface{}{
 		"vdevs":  vdevSummaries,
 		"layout": layoutLines,
 	}
 	response["message"] = fmt.Sprintf("Pool '%s' created (%s, healthy=%v)", poolName, orUnknown(poolState.Status), poolState.Healthy)
 	return marshalJSON(response)
+}
+
+func addCreatedPoolCapacity(ctx context.Context, client *truenas.Client, poolName string, row map[string]interface{}, plan *writePlan, poolState poolDiskState, response map[string]interface{}) {
+	hasRaw := false
+	if sz, ok := firstNumber("size", row); ok {
+		response["raw_size_bytes"] = int64(sz)
+		response["raw_size"] = formatBytes(int64(sz))
+		hasRaw = true
+	}
+	if fr, ok := firstNumber("free", row); ok {
+		response["raw_free_bytes"] = int64(fr)
+		response["raw_free"] = formatBytes(int64(fr))
+		hasRaw = true
+	}
+
+	hasUsable := false
+	hasEstimate := false
+	if usableSize, usableFree, ok := readCreatedPoolUsable(ctx, client, poolName); ok {
+		response["usable_size_bytes"] = usableSize
+		response["usable_size"] = formatBytes(usableSize)
+		response["usable_free_bytes"] = usableFree
+		response["usable_free"] = formatBytes(usableFree)
+		hasUsable = true
+	} else if estUsable, ok := createPoolEstimatedUsable(plan); ok {
+		response["estimated_usable_bytes"] = estUsable
+		response["estimated_usable"] = formatBytes(estUsable)
+		hasEstimate = true
+	}
+
+	if note := createdPoolCapacityNote(createPoolHasRAIDZ(plan, poolState), hasRaw, hasUsable, hasEstimate); note != "" {
+		response["capacity_note"] = note
+	}
+}
+
+func createPoolHasRAIDZ(plan *writePlan, poolState poolDiskState) bool {
+	if plan != nil {
+		if vt, _ := plan.Result["vdev_type"].(string); isRAIDZVdevType(vt) {
+			return true
+		}
+	}
+	for _, v := range poolState.Vdevs {
+		if isRAIDZVdevType(v.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+func createPoolEstimatedUsable(plan *writePlan) (int64, bool) {
+	if plan == nil {
+		return 0, false
+	}
+	if v, ok := plan.Result["estimated_usable_bytes"].(int64); ok && v > 0 {
+		return v, true
+	}
+	return 0, false
+}
+
+func createdPoolCapacityNote(isRAIDZ, hasRaw, hasUsable, hasEstimate bool) string {
+	var parts []string
+	if hasRaw {
+		if isRAIDZ {
+			parts = append(parts, "raw_size and raw_free are ZFS pool-level figures from pool.query and include RAIDZ parity")
+		} else {
+			parts = append(parts, "raw_size and raw_free are ZFS pool-level figures from pool.query")
+		}
+	}
+	switch {
+	case hasUsable:
+		if isRAIDZ {
+			parts = append(parts, "usable_size and usable_free come from the root dataset (used + available) after parity and ZFS overhead")
+		} else {
+			parts = append(parts, "usable_size and usable_free come from the root dataset (used + available) after ZFS overhead")
+		}
+	case hasEstimate:
+		parts = append(parts, "root dataset capacity could not be read, so estimated_usable is the approximate pre-overhead estimate from the preview")
+	case hasRaw:
+		parts = append(parts, "root dataset usable capacity could not be read")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "; ") + "."
+}
+
+// readCreatedPoolUsable reads the new pool's root dataset with
+// pool.dataset.query and returns its usable capacity (used + available)
+// and usable free space (available).
+func readCreatedPoolUsable(ctx context.Context, client *truenas.Client, poolName string) (usableSize, usableFree int64, ok bool) {
+	raw, err := client.Call(ctx, "pool.dataset.query",
+		[]interface{}{[]interface{}{"id", "=", poolName}},
+		map[string]interface{}{
+			"select": []interface{}{"id", "name", "used", "available"},
+			"extra": map[string]interface{}{
+				"retrieve_children":   false,
+				"properties":          []interface{}{"used", "available"},
+				"retrieve_user_props": false,
+			},
+		},
+	)
+	if err != nil {
+		return 0, 0, false
+	}
+	var rows []map[string]interface{}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return 0, 0, false
+	}
+	for _, ds := range rows {
+		id, _ := ds["id"].(string)
+		name, _ := ds["name"].(string)
+		if id != poolName && name != poolName {
+			continue
+		}
+		used, usedOK := extractZFSInt64(ds["used"])
+		avail, availOK := extractZFSInt64(ds["available"])
+		if !usedOK || !availOK || used < 0 || avail < 0 || used > math.MaxInt64-avail || used+avail <= 0 {
+			return 0, 0, false
+		}
+		return used + avail, avail, true
+	}
+	return 0, 0, false
 }
 
 // readCreatedPool reads pool poolName back with pool.query. It returns the
