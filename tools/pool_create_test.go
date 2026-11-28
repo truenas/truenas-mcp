@@ -12,14 +12,15 @@ import (
 )
 
 type poolCreateFake struct {
-	mu      sync.Mutex
-	pools   map[string]map[string]interface{}
-	boot    map[string]interface{}
-	disks   map[string]map[string]interface{}
-	unused  map[string]map[string]interface{}
-	used    map[string]map[string]interface{}
-	jobs    []map[string]interface{}
-	failGet map[string]bool
+	mu       sync.Mutex
+	pools    map[string]map[string]interface{}
+	datasets map[string]map[string]interface{}
+	boot     map[string]interface{}
+	disks    map[string]map[string]interface{}
+	unused   map[string]map[string]interface{}
+	used     map[string]map[string]interface{}
+	jobs     []map[string]interface{}
+	failGet  map[string]bool
 
 	nextPoolID int
 	nextJobID  int
@@ -32,6 +33,14 @@ type poolCreateFake struct {
 	jobMethod   string
 	// skipCreatePool skips inserting the pool into f.pools on SUCCESS.
 	skipCreatePool bool
+	// skipCreateDataset skips inserting the root dataset into f.datasets on SUCCESS.
+	skipCreateDataset bool
+	// createdPoolRawSize, if > 0, overrides the pool.query size/free on created pools.
+	createdPoolRawSize float64
+	// createdDatasetUsed / createdDatasetAvail, if createdDatasetAvail > 0,
+	// override the root dataset used/available properties on created pools.
+	createdDatasetUsed  float64
+	createdDatasetAvail float64
 	// poolOnFailure inserts the pool into f.pools when the job FAILS, as a
 	// failure after the middleware's rollback step can leave it in place.
 	poolOnFailure bool
@@ -46,6 +55,7 @@ type poolCreateFake struct {
 func newPoolCreateFake() *poolCreateFake {
 	f := &poolCreateFake{
 		pools:      map[string]map[string]interface{}{},
+		datasets:   map[string]map[string]interface{}{},
 		boot:       diskActionBootState(),
 		disks:      map[string]map[string]interface{}{},
 		unused:     map[string]map[string]interface{}{},
@@ -114,16 +124,18 @@ func newPoolCreateFake() *poolCreateFake {
 	return f
 }
 
-func (f *poolCreateFake) buildCreatedPoolRow(payload map[string]interface{}) map[string]interface{} {
+func (f *poolCreateFake) buildCreatedPoolRow(payload map[string]interface{}) (map[string]interface{}, map[string]interface{}) {
 	name, _ := payload["name"].(string)
 	topo, _ := payload["topology"].(map[string]interface{})
 	rawData, _ := topo["data"].([]interface{})
 	dataVdevs := make([]interface{}, 0, len(rawData))
 	var totalSize float64
+	var totalUsable int64
 	for i, item := range rawData {
 		m, _ := item.(map[string]interface{})
 		vType, _ := m["type"].(string)
 		rawDisks, _ := m["disks"].([]interface{})
+		vdevSizes := make([]int64, 0, len(rawDisks))
 		if vType == "STRIPE" {
 			for j, d := range rawDisks {
 				dn, _ := d.(string)
@@ -131,8 +143,12 @@ func (f *poolCreateFake) buildCreatedPoolRow(payload map[string]interface{}) map
 				if r, ok := f.disks[dn]; ok {
 					if sz, ok := r["size"].(float64); ok {
 						totalSize += sz
+						vdevSizes = append(vdevSizes, int64(sz))
 					}
 				}
+			}
+			if _, usable, ok, _ := createPoolVdevUsable(vType, vdevSizes); ok {
+				totalUsable += usable
 			}
 			continue
 		}
@@ -143,15 +159,22 @@ func (f *poolCreateFake) buildCreatedPoolRow(payload map[string]interface{}) map
 			if r, ok := f.disks[dn]; ok {
 				if sz, ok := r["size"].(float64); ok {
 					totalSize += sz
+					vdevSizes = append(vdevSizes, int64(sz))
 				}
 			}
+		}
+		if _, usable, ok, _ := createPoolVdevUsable(vType, vdevSizes); ok {
+			totalUsable += usable
 		}
 		vName := strings.ToLower(vType) + "-" + string(rune('0'+i))
 		dataVdevs = append(dataVdevs, diskVdev(vType, vName, "700"+string(rune('0'+i)), kids...))
 	}
+	if f.createdPoolRawSize > 0 {
+		totalSize = f.createdPoolRawSize
+	}
 	id := float64(f.nextPoolID)
 	f.nextPoolID++
-	return map[string]interface{}{
+	poolRow := map[string]interface{}{
 		"id":        id,
 		"name":      name,
 		"status":    "ONLINE",
@@ -169,6 +192,22 @@ func (f *poolCreateFake) buildCreatedPoolRow(payload map[string]interface{}) map
 			"dedup":   []interface{}{},
 		},
 	}
+	used := 200_000.0
+	avail := float64(totalUsable) - used
+	if avail < 0 {
+		avail = 0
+	}
+	if f.createdDatasetAvail > 0 {
+		used = f.createdDatasetUsed
+		avail = f.createdDatasetAvail
+	}
+	dsRow := map[string]interface{}{
+		"id":        name,
+		"name":      name,
+		"used":      map[string]interface{}{"parsed": used, "value": formatBytes(int64(used))},
+		"available": map[string]interface{}{"parsed": avail, "value": formatBytes(int64(avail))},
+	}
+	return poolRow, dsRow
 }
 
 func (f *poolCreateFake) handle(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
@@ -200,6 +239,18 @@ func (f *poolCreateFake) handle(method string, params json.RawMessage) (interfac
 		}
 		out := []interface{}{}
 		for _, row := range f.pools {
+			if jobMatchesFilters(row, filters) {
+				out = append(out, row)
+			}
+		}
+		return out, nil, true
+	case "pool.dataset.query":
+		var filters []interface{}
+		if len(p) > 0 {
+			filters, _ = p[0].([]interface{})
+		}
+		out := []interface{}{}
+		for _, row := range f.datasets {
 			if jobMatchesFilters(row, filters) {
 				out = append(out, row)
 			}
@@ -243,7 +294,11 @@ func (f *poolCreateFake) handle(method string, params json.RawMessage) (interfac
 		f.jobs = append(f.jobs, job)
 		if initialState == "SUCCESS" && !f.skipCreatePool {
 			name, _ := payload["name"].(string)
-			f.pools[name] = f.buildCreatedPoolRow(payload)
+			poolRow, dsRow := f.buildCreatedPoolRow(payload)
+			f.pools[name] = poolRow
+			if !f.skipCreateDataset {
+				f.datasets[name] = dsRow
+			}
 			job["result"] = f.pools[name]
 		}
 		return jobID, nil, true
@@ -273,7 +328,11 @@ func (f *poolCreateFake) handle(method string, params json.RawMessage) (interfac
 						if payload, ok := args[0].(map[string]interface{}); ok {
 							name, _ := payload["name"].(string)
 							if _, exists := f.pools[name]; !exists {
-								f.pools[name] = f.buildCreatedPoolRow(payload)
+								poolRow, dsRow := f.buildCreatedPoolRow(payload)
+								f.pools[name] = poolRow
+								if st == "SUCCESS" && !f.skipCreateDataset {
+									f.datasets[name] = dsRow
+								}
 							}
 							if st == "SUCCESS" {
 								j["result"] = f.pools[name]
@@ -1139,5 +1198,169 @@ func TestCreatePoolStrictVdevWidths(t *testing.T) {
 		if r := createPoolStrictWidthReasons([]createPoolVdevSpec{{Type: "STRIPE", Disks: make([]string, 20)}, {Type: "STRIPE", Disks: make([]string, 1)}}, "27.0"); len(r) != 0 {
 			t.Errorf("STRIPE refused: %v", r)
 		}
+	})
+}
+
+func TestCreatePoolRAIDZCapacityLabels(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+
+	const (
+		gib       = int64(1 << 30)
+		disk25GiB = 25 * gib
+		// Realistic ZFS RAIDZ1 4x25 GiB figures: raw pool size includes parity (~98.50 GiB),
+		// while root dataset used + available reflects usable space after parity & overhead.
+		rawPoolBytes    = 105763569664 // 98.50 GiB
+		rootUsedBytes   = 200_000
+		rootAvailBytes  = 79_850_000_000
+		rootUsableBytes = rootUsedBytes + rootAvailBytes
+	)
+
+	new25GiBFake := func() *poolCreateFake {
+		f := newPoolCreateFake()
+		for _, d := range []string{"sda", "sdb", "sdc", "sdd"} {
+			ser := "FAKE-SERIAL-" + strings.ToUpper(d)
+			f.disks[d] = diskRow(d, ser, float64(disk25GiB), nil)
+			f.unused[d] = map[string]interface{}{
+				"name": d, "size": float64(disk25GiB), "serial": ser,
+				"identifier": "{serial_lunid}" + ser, "model": "FAKE DISK",
+			}
+		}
+		f.createdPoolRawSize = float64(rawPoolBytes)
+		f.createdDatasetUsed = float64(rootUsedBytes)
+		f.createdDatasetAvail = float64(rootAvailBytes)
+		return f
+	}
+
+	t.Run("RAIDZ1 preview and result label raw vs usable from root dataset", func(t *testing.T) {
+		f := new25GiBFake()
+		r, fake := f.registry(t)
+		args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+
+		dry := dryRunOf(t, r, "create_pool", args)
+		details := plannedDetails(t, dry)
+		if details["raw_size"] != "100.00 GiB" || details["raw_size_bytes"] != float64(4*disk25GiB) {
+			t.Errorf("preview details raw_size = %v (%v), want 100.00 GiB (%d)", details["raw_size"], details["raw_size_bytes"], 4*disk25GiB)
+		}
+		if details["estimated_usable"] != "75.00 GiB" || details["estimated_usable_bytes"] != float64(3*disk25GiB) {
+			t.Errorf("preview details estimated_usable = %v (%v), want 75.00 GiB (%d)", details["estimated_usable"], details["estimated_usable_bytes"], 3*disk25GiB)
+		}
+		assertContainsAll(t, "preview", previewText(t, dry),
+			"~75.00 GiB estimated usable (100.00 GiB raw including parity, before ZFS overhead)",
+			"raw_size is total disk capacity (including RAIDZ parity)",
+		)
+
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", args)
+		resp := decodeObj(t, out)
+
+		// Unlabelled size/free keys must not appear.
+		for _, legacy := range []string{"size", "size_bytes", "free", "free_bytes", "estimated_usable", "estimated_usable_bytes"} {
+			if _, exists := resp[legacy]; exists {
+				t.Errorf("unexpected field %q in result: %v", legacy, resp)
+			}
+		}
+		if resp["raw_size"] != "98.50 GiB" || resp["raw_size_bytes"] != float64(rawPoolBytes) {
+			t.Errorf("raw_size = %v (%v), want 98.50 GiB (%d)", resp["raw_size"], resp["raw_size_bytes"], rawPoolBytes)
+		}
+		if resp["raw_free"] != formatBytes(rawPoolBytes-1_000_000) || resp["raw_free_bytes"] != float64(rawPoolBytes-1_000_000) {
+			t.Errorf("raw_free = %v (%v), want %s (%d)", resp["raw_free"], resp["raw_free_bytes"], formatBytes(rawPoolBytes-1_000_000), rawPoolBytes-1_000_000)
+		}
+		if resp["usable_size"] != formatBytes(rootUsableBytes) || resp["usable_size_bytes"] != float64(rootUsableBytes) {
+			t.Errorf("usable_size = %v (%v), want %s (%d)", resp["usable_size"], resp["usable_size_bytes"], formatBytes(rootUsableBytes), rootUsableBytes)
+		}
+		if resp["usable_free"] != formatBytes(rootAvailBytes) || resp["usable_free_bytes"] != float64(rootAvailBytes) {
+			t.Errorf("usable_free = %v (%v), want %s (%d)", resp["usable_free"], resp["usable_free_bytes"], formatBytes(rootAvailBytes), rootAvailBytes)
+		}
+		note, _ := resp["capacity_note"].(string)
+		assertContainsAll(t, "capacity_note", note,
+			"raw_size and raw_free",
+			"include RAIDZ parity",
+			"usable_size and usable_free",
+			"root dataset (used + available)",
+		)
+
+		// Verify the root dataset query is cheap and scoped to the new pool root.
+		dsCalls := fake.called("pool.dataset.query")
+		if len(dsCalls) != 1 {
+			t.Fatalf("pool.dataset.query calls = %d, want 1", len(dsCalls))
+		}
+		filters, opts := parseQueryParams(t, dsCalls[0].Params)
+		if !hasFilter(filters, "id", "=", "tank") {
+			t.Errorf("pool.dataset.query filters = %v, want [id = tank]", filters)
+		}
+		extra, _ := opts["extra"].(map[string]interface{})
+		if extra["retrieve_children"] != false || extra["retrieve_user_props"] != false {
+			t.Errorf("pool.dataset.query extra = %v, want retrieve_children=false and retrieve_user_props=false", extra)
+		}
+	})
+
+	t.Run("RAIDZ1 falls back to preview estimated_usable when root dataset query fails", func(t *testing.T) {
+		f := new25GiBFake()
+		f.failGet["pool.dataset.query"] = true
+		r, fake := f.registry(t)
+
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		resp := decodeObj(t, out)
+
+		for _, absent := range []string{"size", "size_bytes", "free", "free_bytes", "usable_size", "usable_size_bytes", "usable_free", "usable_free_bytes"} {
+			if _, exists := resp[absent]; exists {
+				t.Errorf("unexpected field %q in fallback result: %v", absent, resp)
+			}
+		}
+		if resp["raw_size"] != "98.50 GiB" || resp["raw_size_bytes"] != float64(rawPoolBytes) {
+			t.Errorf("raw_size = %v (%v), want 98.50 GiB (%d)", resp["raw_size"], resp["raw_size_bytes"], rawPoolBytes)
+		}
+		if resp["estimated_usable"] != "75.00 GiB" || resp["estimated_usable_bytes"] != float64(3*disk25GiB) {
+			t.Errorf("estimated_usable = %v (%v), want 75.00 GiB (%d)", resp["estimated_usable"], resp["estimated_usable_bytes"], 3*disk25GiB)
+		}
+		note, _ := resp["capacity_note"].(string)
+		assertContainsAll(t, "capacity_note", note,
+			"raw_size and raw_free",
+			"include RAIDZ parity",
+			"root dataset capacity could not be read",
+			"estimated_usable",
+		)
+	})
+
+	t.Run("RAIDZ1 falls back to estimated_usable when root dataset row is absent", func(t *testing.T) {
+		f := new25GiBFake()
+		f.skipCreateDataset = true
+		r, fake := f.registry(t)
+
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		resp := decodeObj(t, out)
+		if resp["estimated_usable"] != "75.00 GiB" || resp["raw_size"] != "98.50 GiB" {
+			t.Errorf("fallback response = %v", resp)
+		}
+	})
+
+	t.Run("non-RAIDZ pool labels raw and usable without claiming RAIDZ parity", func(t *testing.T) {
+		f := new25GiBFake()
+		f.createdPoolRawSize = 0
+		f.createdDatasetAvail = 0
+		r, fake := f.registry(t)
+		args := map[string]interface{}{
+			"name": "tank",
+			"topology": map[string]interface{}{
+				"data": []interface{}{
+					map[string]interface{}{"type": "STRIPE", "disks": []interface{}{"sda", "sdb"}},
+				},
+			},
+		}
+
+		dry := dryRunOf(t, r, "create_pool", args)
+		if text := previewText(t, dry); strings.Contains(text, "including parity") || strings.Contains(text, "RAIDZ parity") {
+			t.Errorf("STRIPE preview mentions RAIDZ parity: %s", text)
+		}
+
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", args)
+		resp := decodeObj(t, out)
+		if resp["raw_size"] != "50.00 GiB" || resp["usable_size"] != "50.00 GiB" {
+			t.Errorf("STRIPE capacity = raw_size=%v usable_size=%v", resp["raw_size"], resp["usable_size"])
+		}
+		note, _ := resp["capacity_note"].(string)
+		if strings.Contains(note, "RAIDZ parity") {
+			t.Errorf("STRIPE capacity_note mentions RAIDZ parity: %s", note)
+		}
+		assertContainsAll(t, "capacity_note", note, "raw_size and raw_free", "usable_size and usable_free")
 	})
 }
