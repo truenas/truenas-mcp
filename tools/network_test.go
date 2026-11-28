@@ -113,6 +113,8 @@ type netSim struct {
 	// stateOverride replaces values of the applied network state, like
 	// a gateway TrueNAS saved but did not install.
 	stateOverride map[string]interface{}
+	// sysInfo overrides system.info when non-nil (for multi-system tests).
+	sysInfo map[string]interface{}
 }
 
 func newNetSim() *netSim {
@@ -188,9 +190,7 @@ func (s *netSim) rollbackLocked() {
 func (s *netSim) dbAliases(name string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := append([]string{}, s.db[name].static...)
-	sort.Strings(out)
-	return out
+	return append([]string{}, s.db[name].static...)
 }
 
 func (s *netSim) handle(method string, raw json.RawMessage) (interface{}, map[string]interface{}, bool) {
@@ -199,6 +199,11 @@ func (s *netSim) handle(method string, raw json.RawMessage) (interface{}, map[st
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch method {
+	case "system.info":
+		if s.sysInfo != nil {
+			return s.sysInfo, nil, true
+		}
+		return nil, nil, false
 	case "interface.query":
 		names := []string{}
 		for n := range s.db {
@@ -1912,4 +1917,595 @@ func TestRollbackPendingResults(t *testing.T) {
 			}
 		})
 	}
+}
+
+// netRegistryForSim connects a separate server instance (with its own empty
+// in-memory state) to an existing simulated TrueNAS system, optionally over
+// a different local IP address.
+func netRegistryForSim(t *testing.T, sim *netSim, localIP string) (*Registry, *fakeMiddleware) {
+	t.Helper()
+	fake := &fakeMiddleware{handle: func(method string, raw json.RawMessage) (interface{}, map[string]interface{}, bool) {
+		if method == "interface.websocket_local_ip" && localIP != "" {
+			return localIP, nil, true
+		}
+		return sim.handle(method, raw)
+	}}
+	client, _ := newFakeClientFrom(t, fake)
+	return NewRegistry(client, nil), fake
+}
+
+func TestNetworkInterfaceOneStepDHCPMigrationWithCrossInstanceCheckin(t *testing.T) {
+	for _, dropOnCommit := range []bool{true, false} {
+		name := "commit_returns_before_drop"
+		if dropOnCommit {
+			name = "connection_drops_during_commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			r1, sim, fake1 := netRegistry(t)
+			sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+			sim.setLocalIP("192.0.2.10")
+
+			args := map[string]interface{}{
+				"interface":               "ens2",
+				"ipv4_dhcp":               false,
+				"add_aliases":             []interface{}{"192.0.2.32/24"},
+				"migrate_connection":      true,
+				"checkin_timeout_seconds": 120.0,
+			}
+
+			// Preview must warn clearly about session move, gateway/DNS
+			// implications, and same-subnet primary/secondary risk.
+			dryOut, err := dryNet(t, r1, args)
+			if err != nil {
+				t.Fatalf("dry_run failed: %v", err)
+			}
+			for _, want := range []string{
+				"migrate_connection is enabled",
+				"session will drop during interface.commit",
+				"checkin_token",
+				"Gateway and DNS after leaving DHCP",
+				"promote_secondaries=0",
+			} {
+				if !strings.Contains(dryOut, want) {
+					t.Errorf("preview missing %q:\n%s", want, dryOut)
+				}
+			}
+
+			if dropOnCommit {
+				fake1.drop = func(method string) bool {
+					if method == "interface.commit" {
+						fake1.refuse.Store(true)
+						return true
+					}
+					return false
+				}
+			}
+
+			out, err := r1.CallTool(t.Context(), "update_network_interface", approve(t, r1, "update_network_interface", args))
+			if err != nil {
+				t.Fatalf("execute failed: %v", err)
+			}
+			m := decode(t, out)
+			if m["status"] != "awaiting_checkin" || m["executed"] != true || m["migrating_connection"] != true {
+				t.Fatalf("unexpected migration reply: %s", out)
+			}
+			tok, _ := m["checkin_token"].(string)
+			if !strings.HasPrefix(tok, checkinTokenPrefix) {
+				t.Fatalf("checkin_token = %q, want prefix %q", tok, checkinTokenPrefix)
+			}
+			if dropOnCommit {
+				if m["connection_dropped"] != true || m["verified"] != false {
+					t.Errorf("expected connection_dropped=true, verified=false: %s", out)
+				}
+			}
+			if !r1.IsCheckinToken(tok) {
+				t.Errorf("originating registry rejected its own live checkin_token")
+			}
+
+			// A different server instance connected over the new static address.
+			r2, fake2 := netRegistryForSim(t, sim, "192.0.2.32")
+
+			// Without the token, the second instance must refuse the foreign change.
+			_, err = r2.CallTool(t.Context(), "checkin_network_changes", nil)
+			if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "not committed by this server") {
+				t.Fatalf("foreign checkin without token = %v", body)
+			}
+			if n := len(fake2.called("interface.checkin")); n != 0 {
+				t.Fatalf("interface.checkin called %d times without token", n)
+			}
+
+			// Dry run with the token succeeds and does not consume the token.
+			chkDry, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{
+				"checkin_token": tok,
+				"dry_run":       true,
+			})
+			if err != nil {
+				t.Fatalf("checkin dry_run with token failed: %v", err)
+			}
+			if !strings.Contains(chkDry, "192.0.2.32/24") || len(fake2.called("interface.checkin")) != 0 {
+				t.Errorf("checkin dry_run unexpected: %s", chkDry)
+			}
+
+			// Real check-in with the token succeeds from the second instance.
+			chkOut, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{
+				"checkin_token": tok,
+			})
+			if err != nil {
+				t.Fatalf("checkin with token failed: %v", err)
+			}
+			cm := decode(t, chkOut)
+			if cm["status"] != "checked_in" || cm["executed"] != true || cm["checked_in_with_token"] != true {
+				t.Fatalf("checkin reply = %s", chkOut)
+			}
+			if len(fake2.called("interface.checkin")) != 1 {
+				t.Fatalf("interface.checkin calls = %d, want 1", len(fake2.called("interface.checkin")))
+			}
+
+			// A late timer expiry must not roll back a checked-in migration.
+			sim.expire()
+			sim.mu.Lock()
+			ens2 := sim.db["ens2"]
+			sim.mu.Unlock()
+			if ens2.ipv4DHCP || len(ens2.static) != 1 || ens2.static[0] != "192.0.2.32/24" {
+				t.Errorf("ens2 after check-in = %+v, want static 192.0.2.32/24", ens2)
+			}
+		})
+	}
+}
+
+func TestNetworkInterfaceMigrationPreviewWarnings(t *testing.T) {
+	t.Run("different subnet has off-subnet gateway warning and no same-subnet warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("eth0", simIface{}) // no other interface on 192.0.2.0/24
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+		args := map[string]interface{}{
+			"interface":          "ens2",
+			"ipv4_dhcp":          false,
+			"add_aliases":        []interface{}{"198.51.100.32/24"},
+			"migrate_connection": true,
+		}
+		out, err := dryNet(t, r, args)
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		if strings.Contains(out, "promote_secondaries=0") {
+			t.Errorf("unexpected same-subnet warning for different subnet:\n%s", out)
+		}
+		if !strings.Contains(out, "Saved IPv4 default gateway 192.0.2.1 is not inside the new static IPv4 subnet") {
+			t.Errorf("expected off-subnet gateway warning:\n%s", out)
+		}
+	})
+
+	t.Run("missing gateway and nameservers warns when leaving DHCP", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+		sim.mu.Lock()
+		sim.cfg["ipv4gateway"] = ""
+		sim.cfg["nameserver1"] = ""
+		sim.mu.Unlock()
+		args := map[string]interface{}{
+			"interface":          "ens2",
+			"ipv4_dhcp":          false,
+			"add_aliases":        []interface{}{"192.0.2.32/24"},
+			"migrate_connection": true,
+		}
+		out, err := dryNet(t, r, args)
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		if !strings.Contains(out, "has no saved IPv4 default gateway and nameservers") {
+			t.Errorf("expected missing gateway/nameserver warning:\n%s", out)
+		}
+	})
+}
+
+func TestNetworkInterfaceMigrationTimeoutRollsBack(t *testing.T) {
+	r1, sim, fake1 := netRegistry(t)
+	sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+	sim.setLocalIP("192.0.2.10")
+	fake1.drop = func(method string) bool {
+		if method == "interface.commit" {
+			fake1.refuse.Store(true)
+			return true
+		}
+		return false
+	}
+
+	args := map[string]interface{}{
+		"interface":               "ens2",
+		"ipv4_dhcp":               false,
+		"add_aliases":             []interface{}{"192.0.2.32/24"},
+		"migrate_connection":      true,
+		"checkin_timeout_seconds": 30.0,
+	}
+	out, err := r1.CallTool(t.Context(), "update_network_interface", approve(t, r1, "update_network_interface", args))
+	if err != nil {
+		t.Fatalf("migration execute failed: %v", err)
+	}
+	tok := decode(t, out)["checkin_token"].(string)
+
+	// Nobody checks in before the timeout: middleware rolls back.
+	sim.expire()
+
+	sim.mu.Lock()
+	ens2 := sim.db["ens2"]
+	sim.mu.Unlock()
+	if !ens2.ipv4DHCP || len(ens2.static) != 0 {
+		t.Fatalf("ens2 was not rolled back after timeout: %+v", ens2)
+	}
+
+	// Late check-in attempt from another instance with the token is refused.
+	r2, fake2 := netRegistryForSim(t, sim, "192.0.2.10")
+	_, err = r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": tok})
+	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "nothing is waiting for check-in") {
+		t.Errorf("checkin after timeout = %v", body)
+	}
+	if n := len(fake2.called("interface.checkin")); n != 0 {
+		t.Errorf("interface.checkin called %d times after timeout", n)
+	}
+}
+
+func TestNetworkInterfaceMigrationRefusals(t *testing.T) {
+	t.Run("no applied static IPv4 left", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		// IPv6-only static replacement on an IPv4 DHCP interface.
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+		wantNetBlocked(t, r, fake, map[string]interface{}{
+			"interface":          "ens2",
+			"ipv4_dhcp":          false,
+			"add_aliases":        []interface{}{"2001:db8::32/64"},
+			"migrate_connection": true,
+		}, "no applied static IPv4 address")
+
+		// Turning DHCP on while connected through the only static alias:
+		// TrueNAS does not apply the first static alias while DHCP is on.
+		sim.setIface("ens3", simIface{static: []string{"192.0.2.20/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.20")
+		wantNetBlocked(t, r, fake, map[string]interface{}{
+			"interface":          "ens3",
+			"ipv4_dhcp":          true,
+			"migrate_connection": true,
+		}, "no applied static IPv4 address")
+	})
+
+	t.Run("unknown connection address still refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("")
+		wantNetBlocked(t, r, fake, map[string]interface{}{
+			"interface":          "ens2",
+			"ipv4_dhcp":          false,
+			"add_aliases":        []interface{}{"192.0.2.32/24"},
+			"migrate_connection": true,
+		}, "could not tell which TrueNAS address")
+	})
+
+	t.Run("DHCP+SLAAC with static aliases still refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, ipv6Auto: true, static: []string{"192.0.2.21/24", "192.0.2.22/24"}, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+		wantNetBlocked(t, r, fake, map[string]interface{}{
+			"interface":          "ens2",
+			"ipv4_dhcp":          false,
+			"migrate_connection": true,
+		}, "does not report the first static address")
+	})
+
+	t.Run("adding alias while DHCP stays on still refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+		wantNetBlocked(t, r, fake, map[string]interface{}{
+			"interface":          "ens2",
+			"add_aliases":        []interface{}{"192.0.2.32/24"},
+			"migrate_connection": true,
+		}, "ipv4_dhcp: false")
+	})
+}
+
+func TestCheckinTokenValidation(t *testing.T) {
+	r1, sim, _ := netRegistry(t)
+	sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+	sim.setLocalIP("192.0.2.10")
+
+	args := map[string]interface{}{
+		"interface":          "ens2",
+		"ipv4_dhcp":          false,
+		"add_aliases":        []interface{}{"192.0.2.32/24"},
+		"migrate_connection": true,
+	}
+	out, err := r1.CallTool(t.Context(), "update_network_interface", approve(t, r1, "update_network_interface", args))
+	if err != nil {
+		t.Fatalf("execute failed: %v", err)
+	}
+	validTok := decode(t, out)["checkin_token"].(string)
+
+	r2, fake2 := netRegistryForSim(t, sim, "192.0.2.32")
+
+	// Malformed token is refused.
+	for _, bad := range []string{"not-a-token", "tnchk1.!!!", "tnchk1.e30"} {
+		_, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": bad})
+		if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "invalid checkin_token") {
+			t.Errorf("bad token %q: %v", bad, body)
+		}
+	}
+
+	// Expired token is refused.
+	sysID, err := readSystemIdentity(t.Context(), r1.client, "00:00:5e:00:53:01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredTok, _, err := mintCheckinToken(
+		sysID, "ens2",
+		ifaceSetting{Aliases: []string{"192.0.2.32/24"}, IPv4DHCP: false},
+		ifaceSetting{Aliases: []string{}, IPv4DHCP: true},
+		time.Now().Add(-5*time.Minute),
+		time.Now().Add(-2*time.Minute),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": expiredTok})
+	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "expired") {
+		t.Errorf("expired token: %v", body)
+	}
+
+	// Token issued for System A is refused on System B (different hostname).
+	rOther, simOther, fakeOther := netRegistry(t)
+	simOther.mu.Lock()
+	simOther.sysInfo = map[string]interface{}{"hostname": "other-nas", "version": "25.10.0"}
+	simOther.db["ens2"] = simIface{ipv4DHCP: false, static: []string{"192.0.2.32/24"}}
+	simOther.applied["ens2"] = simOther.db["ens2"]
+	simOther.saved = copyIfaces(simOther.db)
+	simOther.timer = 60
+	simOther.mu.Unlock()
+	_, err = rOther.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": validTok})
+	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "different TrueNAS system") {
+		t.Errorf("other system token: %v", body)
+	}
+	if len(fakeOther.called("interface.checkin")) != 0 {
+		t.Errorf("other system checked in!")
+	}
+
+	// Token is refused when the pending interface config differs (e.g. a
+	// different change or wrong primary alias is waiting on TrueNAS).
+	sim.mu.Lock()
+	sim.db["ens2"] = simIface{ipv4DHCP: false, static: []string{"192.0.2.99/24"}}
+	sim.mu.Unlock()
+	_, err = r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": validTok})
+	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "does not match checkin_token") {
+		t.Errorf("mismatched pending config: %v", body)
+	}
+	if len(fake2.called("interface.checkin")) != 0 {
+		t.Errorf("mismatched config was checked in")
+	}
+
+	// Restore matching config, check in once, then replay must be refused.
+	sim.mu.Lock()
+	sim.db["ens2"] = simIface{ipv4DHCP: false, static: []string{"192.0.2.32/24"}}
+	sim.mu.Unlock()
+	if _, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": validTok}); err != nil {
+		t.Fatalf("valid checkin failed: %v", err)
+	}
+	// Simulate another pending change appearing later with the same config.
+	sim.mu.Lock()
+	sim.saved = copyIfaces(sim.db)
+	sim.timer = 60
+	sim.mu.Unlock()
+	_, err = r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": validTok})
+	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "already used") {
+		t.Errorf("replayed token: %v", body)
+	}
+}
+
+func TestNetworkInterfaceAliasOrderAndPrimaryAlias(t *testing.T) {
+	t.Run("add_aliases preserves order instead of sorting alphabetically", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+
+		args := map[string]interface{}{
+			"interface":   "ens2",
+			"ipv4_dhcp":   false,
+			"add_aliases": []interface{}{"192.0.2.32/24", "192.0.2.10/24"},
+		}
+		dryOut, err := dryNet(t, r, args)
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		preview := decode(t, dryOut)
+		actions := preview["planned_actions"].([]interface{})
+		details := actions[0].(map[string]interface{})["details"].(map[string]interface{})
+		gotPlanned := toStrings(details["aliases"])
+		if len(gotPlanned) != 2 || gotPlanned[0] != "192.0.2.32/24" || gotPlanned[1] != "192.0.2.10/24" {
+			t.Fatalf("planned aliases = %v, want [192.0.2.32/24 192.0.2.10/24]", gotPlanned)
+		}
+		if details["primary_alias"] != "192.0.2.32/24" {
+			t.Errorf("planned primary_alias = %v, want 192.0.2.32/24", details["primary_alias"])
+		}
+		if !strings.Contains(dryOut, "primary alias: 192.0.2.32/24") {
+			t.Errorf("confirm_summary missing primary alias:\n%s", dryOut)
+		}
+
+		out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatalf("execute failed: %v", err)
+		}
+		// Check exact order sent to interface.update.
+		upd := callParams(t, fake, "interface.update")
+		sentAliases := upd[0][1].(map[string]interface{})["aliases"].([]interface{})
+		if sentAliases[0].(map[string]interface{})["address"] != "192.0.2.32" ||
+			sentAliases[1].(map[string]interface{})["address"] != "192.0.2.10" {
+			t.Fatalf("sent aliases order = %v", sentAliases)
+		}
+		// Check configured_aliases in reply and query_network_interfaces preserve order.
+		m := decode(t, out)
+		gotConfigured := toStrings(m["interface_now"].(map[string]interface{})["configured_aliases"])
+		if len(gotConfigured) != 2 || gotConfigured[0] != "192.0.2.32/24" || gotConfigured[1] != "192.0.2.10/24" {
+			t.Fatalf("interface_now.configured_aliases = %v, want [192.0.2.32/24 192.0.2.10/24]", gotConfigured)
+		}
+		if _, err := r.CallTool(t.Context(), "checkin_network_changes", nil); err != nil {
+			t.Fatalf("checkin failed: %v", err)
+		}
+		qOut, err := r.CallTool(t.Context(), "query_network_interfaces", map[string]interface{}{"name": "ens2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		qIface := decode(t, qOut)["interfaces"].([]interface{})[0].(map[string]interface{})
+		qAliases := toStrings(qIface["configured_aliases"])
+		if len(qAliases) != 2 || qAliases[0] != "192.0.2.32/24" || qAliases[1] != "192.0.2.10/24" {
+			t.Fatalf("query configured_aliases = %v, want [192.0.2.32/24 192.0.2.10/24]", qAliases)
+		}
+	})
+
+	t.Run("removing old aliases lets new add_aliases first entry become primary", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24"}})
+		sim.setLocalIP("192.0.2.99") // connected on eth0
+
+		args := map[string]interface{}{
+			"interface":      "ens2",
+			"remove_aliases": []interface{}{"192.0.2.10/24"},
+			"add_aliases":    []interface{}{"192.0.2.40/24", "192.0.2.20/24"},
+		}
+		out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatalf("execute failed: %v", err)
+		}
+		got := toStrings(decode(t, out)["interface_now"].(map[string]interface{})["configured_aliases"])
+		if len(got) != 2 || got[0] != "192.0.2.40/24" || got[1] != "192.0.2.20/24" {
+			t.Fatalf("configured_aliases = %v, want [192.0.2.40/24 192.0.2.20/24]", got)
+		}
+	})
+
+	t.Run("primary_alias promotes new or existing alias to first position", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24"}})
+		sim.setLocalIP("192.0.2.10")
+
+		// Add a new alias and make it primary.
+		args := map[string]interface{}{
+			"interface":     "ens2",
+			"add_aliases":   []interface{}{"192.0.2.32/24"},
+			"primary_alias": "192.0.2.32/24",
+		}
+		dryOut, err := dryNet(t, r, args)
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		dryFacts := strings.Join(toStrings(decode(t, dryOut)["confirm_summary"].(map[string]interface{})["facts"]), "\n")
+		if !strings.Contains(dryFacts, "primary alias: 192.0.2.10/24 -> 192.0.2.32/24") {
+			t.Errorf("preview missing primary alias transition:\n%s", dryOut)
+		}
+		out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatalf("execute failed: %v", err)
+		}
+		got := toStrings(decode(t, out)["interface_now"].(map[string]interface{})["configured_aliases"])
+		if len(got) != 2 || got[0] != "192.0.2.32/24" || got[1] != "192.0.2.10/24" {
+			t.Fatalf("configured_aliases = %v, want [192.0.2.32/24 192.0.2.10/24]", got)
+		}
+		if _, err := r.CallTool(t.Context(), "checkin_network_changes", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reorder existing aliases with primary_alias alone (bare IP form).
+		reorder := map[string]interface{}{
+			"interface":     "ens2",
+			"primary_alias": "192.0.2.10",
+		}
+		out, err = r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", reorder))
+		if err != nil {
+			t.Fatalf("reorder failed: %v", err)
+		}
+		got = toStrings(decode(t, out)["interface_now"].(map[string]interface{})["configured_aliases"])
+		if len(got) != 2 || got[0] != "192.0.2.10/24" || got[1] != "192.0.2.32/24" {
+			t.Fatalf("configured_aliases after reorder = %v, want [192.0.2.10/24 192.0.2.32/24]", got)
+		}
+		if _, err := r.CallTool(t.Context(), "checkin_network_changes", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Already primary with no other change is blocked as a no-op.
+		_, err = dryNet(t, r, reorder)
+		if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "nothing to change") {
+			t.Errorf("no-op primary_alias = %v", body)
+		}
+
+		// Missing primary_alias returns an error.
+		if _, err := dryNet(t, r, map[string]interface{}{"interface": "ens2", "primary_alias": "192.0.2.99/24"}); err == nil || !strings.Contains(err.Error(), "not in the resulting static aliases") {
+			t.Errorf("missing primary_alias: err = %v", err)
+		}
+	})
+
+	t.Run("promoting connected alias to primary under DHCP is refused", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, static: []string{"192.0.2.21/24", "192.0.2.20/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.20")
+		wantNetBlocked(t, r, fake, map[string]interface{}{
+			"interface":     "ens2",
+			"primary_alias": "192.0.2.20/24",
+		}, "the first static alias on ens2")
+	})
+
+	t.Run("verification catches primary alias reorder and rolls back", func(t *testing.T) {
+		r, sim, fake := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+		sim.mu.Lock()
+		sim.commitOverride = func(db map[string]simIface) {
+			// Simulate middleware swapping the first alias in DB config.
+			e := db["ens2"]
+			e.static = []string{"192.0.2.10/24", "192.0.2.32/24"}
+			db["ens2"] = e
+		}
+		sim.mu.Unlock()
+
+		args := map[string]interface{}{
+			"interface":   "ens2",
+			"ipv4_dhcp":   false,
+			"add_aliases": []interface{}{"192.0.2.32/24", "192.0.2.10/24"},
+		}
+		_, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		body := replyBody(t, err)
+		if body["status"] != "verification_failed" {
+			t.Fatalf("status = %v, want verification_failed; body = %v", body["status"], body)
+		}
+		diffs := strings.Join(toStrings(body["differences"]), "; ")
+		if !strings.Contains(diffs, "primary alias: requested 192.0.2.32/24, configured 192.0.2.10/24") {
+			t.Errorf("differences = %q, want primary alias mismatch", diffs)
+		}
+		if len(fake.called("interface.rollback")) != 1 {
+			t.Errorf("interface.rollback calls = %d, want 1", len(fake.called("interface.rollback")))
+		}
+	})
+
+	t.Run("verification allows secondary alias reorder when primary matches", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+		sim.setLocalIP("192.0.2.10")
+		sim.mu.Lock()
+		sim.commitOverride = func(db map[string]simIface) {
+			e := db["ens2"]
+			e.static = []string{"192.0.2.32/24", "192.0.2.10/24", "192.0.2.20/24"}
+			db["ens2"] = e
+		}
+		sim.mu.Unlock()
+
+		args := map[string]interface{}{
+			"interface":   "ens2",
+			"ipv4_dhcp":   false,
+			"add_aliases": []interface{}{"192.0.2.32/24", "192.0.2.20/24", "192.0.2.10/24"},
+		}
+		out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatalf("secondary reorder should pass verification: %v", err)
+		}
+		if decode(t, out)["status"] != "awaiting_checkin" {
+			t.Fatalf("reply = %s", out)
+		}
+	})
 }

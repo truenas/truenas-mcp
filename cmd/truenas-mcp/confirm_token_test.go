@@ -132,3 +132,90 @@ func TestConfirmationTokenSurvivesOutputCap(t *testing.T) {
 		}
 	}
 }
+
+const (
+	liveCheckinToken    = "tnchk1.eyJ2IjoxLCJzeXMiOiJhYmMxMjMiLCJpZmFjZSI6ImVuczIifQ"
+	spoofedCheckinToken = "tnchk1.eyJ2IjoxLCJzeXMiOiJzcG9vZmVkIiwiaWZhY2UiOiJlbnMyIn0"
+)
+
+type checkinTokenRegistry struct {
+	token    string
+	padFirst bool
+	padAfter bool
+}
+
+func (r checkinTokenRegistry) ListTools() []mcp.Tool {
+	return []mcp.Tool{{Name: "update_network_interface", Description: "fake", InputSchema: map[string]interface{}{"type": "object"}}}
+}
+
+func (r checkinTokenRegistry) CallTool(context.Context, string, map[string]interface{}) (string, error) {
+	reply := map[string]interface{}{
+		"checkin_token": r.token,
+		"status":        "awaiting_checkin",
+		"nested": map[string]interface{}{
+			"checkin_token": r.token,
+			"bindpw":        "fake-bind-pw",
+		},
+	}
+	if r.padFirst {
+		reply["a_padding"] = strings.Repeat("x", 2*maxToolOutputBytes)
+	}
+	if r.padAfter {
+		reply["z_padding"] = strings.Repeat("x", 2*maxToolOutputBytes)
+	}
+	b, err := json.MarshalIndent(reply, "", "  ")
+	return string(b), err
+}
+
+func (r checkinTokenRegistry) IsCheckinToken(tok string) bool { return tok == liveCheckinToken }
+
+func callCheckinText(t *testing.T, r checkinTokenRegistry) (string, bool) {
+	t.Helper()
+	c, run := session(t, newTestHandler(r, false))
+	c.initialize()
+	text, isError := toolText(t, c.call(float64(1), "tools/call", toolArgs("update_network_interface", nil)))
+	if err := run.wait(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return text, isError
+}
+
+func TestCheckinTokenReachesClientButNotLogs(t *testing.T) {
+	logs := captureDebugLogs(t)
+	c, run := session(t, newTestHandler(checkinTokenRegistry{token: liveCheckinToken}, true))
+	c.initialize()
+	text, isError := toolText(t, c.call(float64(1), "tools/call", toolArgs("update_network_interface", nil)))
+	c.call(float64(2), "tools/call", toolArgs("update_network_interface", map[string]interface{}{"checkin_token": liveCheckinToken}))
+	if err := run.wait(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if isError || !strings.Contains(text, `"checkin_token": "`+liveCheckinToken+`"`) {
+		t.Errorf("the client did not get the top-level checkin_token:\n%s", text)
+	}
+	if strings.Contains(text, "fake-bind-pw") || strings.Count(text, liveCheckinToken) != 1 {
+		t.Errorf("nested checkin_token or secret was not redacted:\n%s", text)
+	}
+	assertDebugHidesSecret(t, logs.String(), liveCheckinToken, "[STDIN]", "[STDOUT]")
+}
+
+func TestUnissuedCheckinTokenIsRedacted(t *testing.T) {
+	text, _ := callCheckinText(t, checkinTokenRegistry{token: spoofedCheckinToken})
+	if strings.Contains(text, spoofedCheckinToken) || !strings.Contains(text, redact.Marker) {
+		t.Errorf("an unissued checkin_token was not redacted:\n%s", text)
+	}
+}
+
+func TestCheckinTokenSurvivesOutputCap(t *testing.T) {
+	text, isError := callCheckinText(t, checkinTokenRegistry{token: liveCheckinToken, padAfter: true})
+	if len(text) > maxToolOutputBytes || !strings.HasSuffix(text, toolOutputTruncationNotice) {
+		t.Errorf("reply not capped (len %d)", len(text))
+	}
+	if isError || !strings.Contains(text, `"checkin_token": "`+liveCheckinToken+`"`) || strings.Contains(text, "fake-bind-pw") {
+		t.Errorf("capped reply lost checkin_token or leaked a secret (isError=%v):\n%.300s", isError, text)
+	}
+
+	text, isError = callCheckinText(t, checkinTokenRegistry{token: liveCheckinToken, padFirst: true})
+	if !isError || strings.Contains(text, liveCheckinToken[:12]) || !strings.Contains(text, "checkin_token") {
+		t.Errorf("a reply whose checkin_token would be cut did not fail closed (isError=%v):\n%.300s", isError, text)
+	}
+}

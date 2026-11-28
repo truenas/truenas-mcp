@@ -210,21 +210,27 @@ func (h *StdioHandler) interrupted(ctx context.Context, name string, started boo
 // redacted before it reaches the client: TrueNAS returns secrets
 // (passwords, keys, tokens) in many query results. The redacted text is
 // then cut to maxToolOutputBytes so a secret cannot survive as a fragment
-// at the cut. The one redaction exception is the top-level
-// confirmation_token of a destructive tool's reply, and only when the
-// registry confirms it issued that token (see redact.ToolOutputKeeping),
-// and the top-level generated_password of a successful result, only when
-// the registry confirms it generated that password and has not returned
-// it before (mcp.OneTimeSecrets). A *mcp.ReplyError is an error whose
-// content is its JSON reply.
+// at the cut. The redaction exceptions are the top-level
+// confirmation_token of a destructive tool's reply (only when the registry
+// confirms it issued that token; see redact.ToolOutputKeeping), the
+// top-level checkin_token of a pending network interface change (only when
+// the registry confirms it issued that token; mcp.CheckinTokens), and the
+// top-level generated_password of a successful result, only when the
+// registry confirms it generated that password and has not returned it
+// before (mcp.OneTimeSecrets). A *mcp.ReplyError is an error whose content
+// is its JSON reply.
 func (h *StdioHandler) callResult(result string, err error) *sdk.CallToolResult {
 	var keep func(string) bool
 	if tokens, ok := h.registry.(mcp.ConfirmationTokens); ok {
 		keep = tokens.IsConfirmationToken
 	}
+	var keepCheckin func(string) bool
+	if tokens, ok := h.registry.(mcp.CheckinTokens); ok {
+		keepCheckin = tokens.IsCheckinToken
+	}
 	var reply *mcp.ReplyError
 	if errors.As(err, &reply) {
-		return keptTokenResult(reply.Reply, keep, nil, true)
+		return keptTokenResult(reply.Reply, keep, keepCheckin, nil, true)
 	}
 	if err != nil {
 		return toolResult("", err)
@@ -233,21 +239,25 @@ func (h *StdioHandler) callResult(result string, err error) *sdk.CallToolResult 
 	if secrets, ok := h.registry.(mcp.OneTimeSecrets); ok {
 		take = secrets.TakeOneTimeSecret
 	}
-	return keptTokenResult(result, keep, take, false)
+	return keptTokenResult(result, keep, keepCheckin, take, false)
 }
 
 // keptTokenResult redacts s with the confirmation_token exemption (and,
-// when take accepts it, the generated_password exemption) and caps it. The
-// reply encodes its keys in sorted order, so confirmation_token comes first
-// and is never cut. Should the cut still remove any part of a kept token,
+// when keepCheckin or take accepts them, the checkin_token and
+// generated_password exemptions) and caps it. The reply encodes its keys
+// in sorted order, so checkin_token and confirmation_token come first and
+// are never cut. Should the cut still remove any part of a kept token,
 // the call fails closed: the client gets an error without the token
 // instead of a reply it cannot use. take consumes the password, so it is
 // called at most once.
-func keptTokenResult(s string, keep, take func(string) bool, isError bool) *sdk.CallToolResult {
+func keptTokenResult(s string, keep, keepCheckin, take func(string) bool, isError bool) *sdk.CallToolResult {
 	password := keptValue(s, mcp.GeneratedPasswordKey, take)
 	keepers := map[string]func(string) bool{}
 	if keep != nil {
 		keepers[confirmationTokenKey] = keep
+	}
+	if keepCheckin != nil {
+		keepers[mcp.CheckinTokenKey] = keepCheckin
 	}
 	if password != "" {
 		keepers[mcp.GeneratedPasswordKey] = func(v string) bool { return v == password }
@@ -259,6 +269,12 @@ func keptTokenResult(s string, keep, take func(string) bool, isError bool) *sdk.
 			IsError: true,
 		}
 	}
+	if tok := keptValue(s, mcp.CheckinTokenKey, keepCheckin); tok != "" && !strings.Contains(text, tok) {
+		return &sdk.CallToolResult{
+			Content: []sdk.Content{&sdk.TextContent{Text: "Error: " + checkinTooLargeMessage}},
+			IsError: true,
+		}
+	}
 	if password != "" && !strings.Contains(text, password) {
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: "Error: " + passwordTooLargeMessage}},
@@ -267,6 +283,11 @@ func keptTokenResult(s string, keep, take func(string) bool, isError bool) *sdk.
 	}
 	return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: text}}, IsError: isError}
 }
+
+// checkinTooLargeMessage replaces a network change reply whose checkin_token
+// the output cap would cut.
+const checkinTooLargeMessage = "the network interface change was committed, but the result was too large to return with its checkin_token. " +
+	"Call get_pending_network_changes to check status, or wait for TrueNAS to roll the change back automatically"
 
 // passwordTooLargeMessage replaces a result whose generated password the
 // output cap would cut.

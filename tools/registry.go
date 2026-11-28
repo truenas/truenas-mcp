@@ -41,9 +41,11 @@ type Registry struct {
 	requireHumanConfirm bool
 
 	// netChange is the last interface change this server committed
-	// (tools/network_interface.go), guarded by netMu.
-	netMu     sync.Mutex
-	netChange *networkChange
+	// (tools/network_interface.go), guarded by netMu. usedCheckinNonces
+	// prevents replaying a cross-instance check-in token on this registry.
+	netMu             sync.Mutex
+	netChange         *networkChange
+	usedCheckinNonces map[string]time.Time
 	// netWriteMu serializes update_network_interface from its pending
 	// check through the commit.
 	netWriteMu sync.Mutex

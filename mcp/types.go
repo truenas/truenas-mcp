@@ -46,6 +46,19 @@ type ConfirmationTokens interface {
 	IsConfirmationToken(tok string) bool
 }
 
+// CheckinTokenKey is the result field that carries a cross-instance network
+// check-in token (tools/network_interface.go).
+const CheckinTokenKey = "checkin_token"
+
+// CheckinTokens is implemented by registries that issue cross-instance
+// network check-in tokens. IsCheckinToken reports whether tok is the live
+// token the registry issued for its pending interface change; the server
+// lets only such a value through redaction, as the top-level
+// CheckinTokenKey of a tool result.
+type CheckinTokens interface {
+	IsCheckinToken(tok string) bool
+}
+
 // GeneratedPasswordKey is the result field that carries a password a tool
 // generated (create_user and update_user with password_mode random).
 const GeneratedPasswordKey = "generated_password"
