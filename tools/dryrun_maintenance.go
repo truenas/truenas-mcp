@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/truenas/truenas-mcp/truenas"
 )
@@ -180,7 +181,7 @@ const (
 )
 
 func planDismissAlert(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
-	uuid, current, warning, err := lookupAlert(ctx, client, args)
+	uuid, alert, err := lookupAlert(ctx, client, args)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +191,7 @@ func planDismissAlert(ctx context.Context, client *truenas.Client, args map[stri
 		CallParams:   []interface{}{uuid},
 		ParamNames:   []string{"uuid"},
 		TargetName:   uuid,
-		CurrentState: current,
+		CurrentState: alert,
 		Actions: []PlannedAction{{
 			Step:        1,
 			Description: fmt.Sprintf("Call %s for alert %s", alertDismissMethod, uuid),
@@ -198,14 +199,14 @@ func planDismissAlert(ctx context.Context, client *truenas.Client, args map[stri
 			Target:      alertDismissMethod,
 		}},
 	}
-	if warning != "" {
-		plan.Warnings = []string{warning}
+	if dismissed, _ := alert["dismissed"].(bool); dismissed {
+		plan.Blocked = []string{fmt.Sprintf("cannot dismiss alert %q: it is already dismissed; nothing was executed", uuid)}
 	}
 	return plan, nil
 }
 
 func planRestoreAlert(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
-	uuid, current, warning, err := lookupAlert(ctx, client, args)
+	uuid, alert, err := lookupAlert(ctx, client, args)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +216,7 @@ func planRestoreAlert(ctx context.Context, client *truenas.Client, args map[stri
 		CallParams:   []interface{}{uuid},
 		ParamNames:   []string{"uuid"},
 		TargetName:   uuid,
-		CurrentState: current,
+		CurrentState: alert,
 		Actions: []PlannedAction{{
 			Step:        1,
 			Description: fmt.Sprintf("Call %s for alert %s", alertRestoreMethod, uuid),
@@ -223,36 +224,35 @@ func planRestoreAlert(ctx context.Context, client *truenas.Client, args map[stri
 			Target:      alertRestoreMethod,
 		}},
 	}
-	if warning != "" {
-		plan.Warnings = []string{warning}
+	if dismissed, _ := alert["dismissed"].(bool); !dismissed {
+		plan.Blocked = []string{fmt.Sprintf("cannot restore alert %q: it is already active (not dismissed); nothing was executed", uuid)}
 	}
 	return plan, nil
 }
 
-// lookupAlert resolves the uuid and, when possible, the alert.list row.
-// alert.list hides alerts whose policy is NEVER, so a missing row is not a
-// refusal: the call is still planned, as main's execute path did, and the
-// preview carries a warning.
-func lookupAlert(ctx context.Context, client *truenas.Client, args map[string]interface{}) (uuid string, current map[string]interface{}, warning string, err error) {
+// lookupAlert resolves uuid against alert.list and returns the allow-listed
+// alert record. Missing alerts, RPC failures, and malformed responses return
+// an error because alert.dismiss and alert.restore return null for unknown
+// UUIDs.
+func lookupAlert(ctx context.Context, client *truenas.Client, args map[string]interface{}) (string, map[string]interface{}, error) {
 	uuid, ok := args["uuid"].(string)
-	if !ok || uuid == "" {
-		return "", nil, "", fmt.Errorf("uuid parameter is required")
+	if !ok || strings.TrimSpace(uuid) == "" {
+		return "", nil, fmt.Errorf("uuid parameter is required")
 	}
-	current = map[string]interface{}{"uuid": uuid}
-	result, listErr := client.Call(ctx, "alert.list")
-	if listErr != nil {
-		return uuid, current, fmt.Sprintf("could not read alert.list (%v); the call will still be sent", listErr), nil
+	result, err := client.Call(ctx, "alert.list")
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to list alerts: %w", err)
 	}
 	var alerts []map[string]interface{}
 	if err := json.Unmarshal(result, &alerts); err != nil {
-		return uuid, current, fmt.Sprintf("could not parse alert.list (%v); the call will still be sent", err), nil
+		return "", nil, fmt.Errorf("failed to parse alerts: %w", err)
 	}
 	for _, alert := range alerts {
-		if alert["uuid"] == uuid {
-			return uuid, simplifyAlert(alert), "", nil
+		if u, ok := alert["uuid"].(string); ok && u == uuid {
+			return uuid, simplifyAlert(alert), nil
 		}
 	}
-	return uuid, current, fmt.Sprintf("alert %s is not in alert.list; it may be hidden by a NEVER policy. The call will still be sent.", uuid), nil
+	return "", nil, fmt.Errorf("alert %q not found (use list_alerts with include_dismissed=true to list alerts)", uuid)
 }
 
 func executeAlertAction(ctx context.Context, client *truenas.Client, plan *writePlan, verb string) (string, error) {
@@ -263,7 +263,11 @@ func executeAlertAction(ctx context.Context, client *truenas.Client, plan *write
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Alert %s %s successfully: %s", plan.TargetName, verb, string(result)), nil
+	trimmed := strings.TrimSpace(string(result))
+	if trimmed == "" || trimmed == "null" {
+		return fmt.Sprintf("Alert %s %s successfully", plan.TargetName, verb), nil
+	}
+	return fmt.Sprintf("Alert %s %s successfully: %s", plan.TargetName, verb, trimmed), nil
 }
 
 func (r *Registry) handleRefreshDirectoryCacheWithDryRun(ctx context.Context, client *truenas.Client, args map[string]interface{}) (string, error) {

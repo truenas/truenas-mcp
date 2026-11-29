@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -274,6 +273,7 @@ func TestDownloadUpdateSchemaDocumentsTrainAndVersion(t *testing.T) {
 func TestDismissAndRestoreAlertSharePlanPayload(t *testing.T) {
 	alerts := []interface{}{
 		map[string]interface{}{"uuid": "alert-1", "level": "WARNING", "dismissed": false, "formatted": "disk"},
+		map[string]interface{}{"uuid": "alert-2", "level": "WARNING", "dismissed": true, "formatted": "pool"},
 	}
 	client, fake := newFakeClientWith(t, map[string]interface{}{
 		"alert.list":    alerts,
@@ -282,15 +282,15 @@ func TestDismissAndRestoreAlertSharePlanPayload(t *testing.T) {
 	}, nil)
 	r := NewRegistry(client, nil)
 
-	for _, tc := range []struct{ tool, method, verb string }{
-		{"dismiss_alert", "alert.dismiss", "dismissed"},
-		{"restore_alert", "alert.restore", "restored"},
+	for _, tc := range []struct{ tool, method, verb, uuid string }{
+		{"dismiss_alert", "alert.dismiss", "dismissed", "alert-1"},
+		{"restore_alert", "alert.restore", "restored", "alert-2"},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			if r.tools[tc.tool].Plan == nil {
 				t.Fatalf("%s has no Plan", tc.tool)
 			}
-			args := map[string]interface{}{"uuid": "alert-1"}
+			args := map[string]interface{}{"uuid": tc.uuid}
 			out, err := r.CallTool(t.Context(), tc.tool, withArgs(args, obj{"dry_run": true}))
 			if err != nil {
 				t.Fatalf("dry-run: %v\n%s", err, out)
@@ -305,27 +305,25 @@ func TestDismissAndRestoreAlertSharePlanPayload(t *testing.T) {
 			if err != nil {
 				t.Fatalf("execute: %v\n%s", err, out)
 			}
-			if !strings.Contains(out, "alert-1") || !strings.Contains(out, tc.verb) {
+			if !strings.Contains(out, tc.uuid) || !strings.Contains(out, tc.verb) {
 				t.Errorf("execute result = %s", out)
 			}
+			if strings.Contains(out, "null") {
+				t.Errorf("execute result printed raw null: %s", out)
+			}
 			params := lastCallParams(t, fake, tc.method)
-			if len(params) != 1 || params[0] != "alert-1" {
+			if len(params) != 1 || params[0] != tc.uuid {
 				t.Errorf("%s params = %#v, want [uuid]", tc.method, params)
 			}
 		})
 	}
 }
 
-// alert.list omits alerts whose policy is NEVER, so a uuid can be valid
-// even when it is not listed. Main's dismiss_alert / restore_alert still
-// sent alert.dismiss / alert.restore with that uuid; refusing it would
-// make those alerts impossible to dismiss or restore.
-func TestDismissAndRestoreAlertUnlistedUUIDStillCallsMiddleware(t *testing.T) {
-	const hidden = "never-policy-alert"
-	wantPayload, err := json.Marshal([]interface{}{hidden})
-	if err != nil {
-		t.Fatal(err)
-	}
+// An alert UUID that is not present in alert.list must be refused in both
+// dry-run and real mode so alert.dismiss / alert.restore never return a false
+// success for an unknown UUID.
+func TestDismissAndRestoreAlertRefusesUnlistedUUID(t *testing.T) {
+	const missing = "00000000-0000-0000-0000-000000000000"
 	client, fake := newFakeClientWith(t, map[string]interface{}{
 		"alert.list": []interface{}{
 			map[string]interface{}{"uuid": "alert-1", "level": "WARNING", "dismissed": false, "formatted": "disk"},
@@ -335,36 +333,23 @@ func TestDismissAndRestoreAlertUnlistedUUIDStillCallsMiddleware(t *testing.T) {
 	}, nil)
 	r := NewRegistry(client, nil)
 
-	for _, tc := range []struct{ tool, method, verb string }{
-		{"dismiss_alert", "alert.dismiss", "dismissed"},
-		{"restore_alert", "alert.restore", "restored"},
+	for _, tc := range []struct{ tool, method string }{
+		{"dismiss_alert", "alert.dismiss"},
+		{"restore_alert", "alert.restore"},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
-			args := map[string]interface{}{"uuid": hidden}
-			out, err := r.CallTool(t.Context(), tc.tool, withArgs(args, obj{"dry_run": true}))
-			if err != nil {
-				t.Fatalf("dry-run refused an unlisted uuid: %v\n%s", err, out)
-			}
-			if strings.Contains(strings.ToLower(out), "alert not found") && strings.Contains(out, `"status": "error"`) {
-				t.Errorf("dry-run should not refuse an unlisted uuid:\n%s", out)
+			args := map[string]interface{}{"uuid": missing}
+			for _, extra := range []obj{{"dry_run": true}, {}} {
+				out, err := r.CallTool(t.Context(), tc.tool, withArgs(args, extra))
+				if err == nil {
+					t.Fatalf("%v: expected not-found error, got %s", extra, out)
+				}
+				if !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), missing) {
+					t.Errorf("%v: err = %v, want not-found error naming %s", extra, err, missing)
+				}
 			}
 			if n := len(fake.called(tc.method)); n != 0 {
-				t.Errorf("dry-run called %s %d times", tc.method, n)
-			}
-
-			out, err = r.CallTool(t.Context(), tc.tool, args)
-			if err != nil {
-				t.Fatalf("execute refused an unlisted uuid: %v\n%s", err, out)
-			}
-			if !strings.Contains(out, hidden) || !strings.Contains(out, tc.verb) {
-				t.Errorf("execute result = %s", out)
-			}
-			calls := fake.called(tc.method)
-			if len(calls) != 1 {
-				t.Fatalf("%s called %d times, want 1", tc.method, len(calls))
-			}
-			if !bytes.Equal(calls[0].Params, wantPayload) {
-				t.Errorf("%s params = %s, want %s (byte-identical to main)", tc.method, calls[0].Params, wantPayload)
+				t.Errorf("%s called %d times for unlisted uuid, want 0", tc.method, n)
 			}
 		})
 	}
