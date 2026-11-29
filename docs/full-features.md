@@ -22,7 +22,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - `time_started` and `time_finished` are ISO-8601 UTC strings (same rules as `system_info`)
 
 ### Storage Management
-- **query_pools** - Query storage pools with status and capacity
+- **query_pools** - Query storage pools with status, health, raw capacity (`raw_size`/`raw_allocated`/`raw_free`, ZFS pool-level figures including RAIDZ parity), usable capacity (`usable_size`/`usable_used`/`usable_free` from the root dataset's `used + available`), and a `capacity_note`
   - Returns the same pool records as main, including topology, with `size`, `allocated`, and `free` as integers
 - **create_pool** - Create a new ZFS storage pool from selected disks (**destructive**)
   - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the pool name, topology, `allow_wipe_exported_pool_disks`, and each selected disk's identity, size and pool/exported state
@@ -294,7 +294,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - Overall recommendations based on all metrics
 
 ### Storage Capacity
-- **get_pool_capacity_details** - Detailed pool and dataset capacity information
+- **get_pool_capacity_details** - Detailed pool and dataset capacity information, including labeled raw pool-level capacity (`raw_size`/`raw_allocated`/`raw_free`), root-dataset usable capacity (`usable_size`/`usable_used`/`usable_free`), and a `capacity_note`
   - Current pool capacity (total, used, available bytes)
   - Utilization percentages for each pool
   - Optional `pool_name` is an exact pool match (`tank` does not include `tank2`)

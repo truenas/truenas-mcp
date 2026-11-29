@@ -10,14 +10,14 @@ import "encoding/json"
 var (
 	poolOutputFields = []string{
 		"id", "name", "guid", "path", "status", "status_code", "status_detail",
-		"healthy", "warning", "size", "allocated", "free", "freeing",
-		"fragmentation", "size_str", "allocated_str", "free_str", "is_upgraded",
+		"healthy", "warning", "freeing",
+		"fragmentation", "is_upgraded",
 		"autotrim", "scan", "topology", "expand",
 	}
 	poolQuerySelect = []interface{}{
 		"id", "name", "guid", "path", "status", "status_code", "status_detail",
 		"healthy", "warning", "size", "allocated", "free", "freeing",
-		"fragmentation", "size_str", "allocated_str", "free_str", "is_upgraded",
+		"fragmentation", "is_upgraded",
 		"autotrim", "scan", "topology", "expand",
 	}
 	poolScanFields = []string{
@@ -139,6 +139,18 @@ func projectAllowedObject(v interface{}, keys []string) (interface{}, bool) {
 
 func simplifyPool(pool map[string]interface{}) map[string]interface{} {
 	out := pickAllowed(pool, poolOutputFields)
+	if sz, ok := poolNonNegInt64(pool, "size"); ok {
+		out["raw_size_bytes"] = sz
+		out["raw_size"] = formatBytes(sz)
+	}
+	if alloc, ok := poolNonNegInt64(pool, "allocated"); ok {
+		out["raw_allocated_bytes"] = alloc
+		out["raw_allocated"] = formatBytes(alloc)
+	}
+	if fr, ok := poolNonNegInt64(pool, "free"); ok {
+		out["raw_free_bytes"] = fr
+		out["raw_free"] = formatBytes(fr)
+	}
 	if v, ok := out["autotrim"]; ok {
 		if trimmed := zfsPropValue(v); trimmed != nil {
 			out["autotrim"] = trimmed
