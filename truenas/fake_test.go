@@ -33,6 +33,8 @@ type fakeTrueNAS struct {
 	holdConn    int                               // with holdMethod: connection (1-based) whose replies wait for release; 0 = all
 	holdMethod  string                            // hold replies to this method ("*" = every method) until release is closed
 	release     chan struct{}
+	delayMethod string // answer this method after delay, without blocking other replies
+	delay       time.Duration
 	noPong      bool   // ignore websocket pings, like a half-open connection
 	maxMessage  int    // close with 1009 on a frame larger than this, as TrueNAS does (0 = no limit)
 	infoVersion string // system.info version field; default 25.10.0
@@ -199,6 +201,13 @@ func (f *fakeTrueNAS) serve(w http.ResponseWriter, r *http.Request) {
 		if f.holdMethod != "" && (f.holdMethod == "*" || f.holdMethod == req.Method) && (f.holdConn == 0 || f.holdConn == index) {
 			go func() {
 				<-f.release
+				send(reply)
+			}()
+			continue
+		}
+		if f.delayMethod != "" && f.delayMethod == req.Method {
+			go func() {
+				time.Sleep(f.delay)
 				send(reply)
 			}()
 			continue

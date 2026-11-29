@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -464,5 +465,169 @@ func TestOldConnectionDoesNotFailNewLogin(t *testing.T) {
 	}
 	if n := f.logins(t); n != 2 {
 		t.Errorf("auth.login_ex sent %d times, want 2", n)
+	}
+}
+
+// A non-timeout error (for example, from a slow commit that failed for
+// another reason) must not tear down a healthy connection or fail calls in
+// flight on it.
+func TestResetAfterTimeoutIgnoresOtherErrors(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) { f.holdMethod = "system.info" })
+	c := insecureClient(t, f, Options{})
+	if err := c.Authenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	inflight := make(chan error, 1)
+	go func() {
+		_, err := c.Call(context.Background(), "system.info")
+		inflight <- err
+	}()
+	f.waitFrames(t, 2)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, err := range []error{
+		errors.New("connection closed"),
+		&APICallError{Method: "interface.commit"},
+		fmt.Errorf("request cancelled (method: interface.commit): %w", cancelled.Err()),
+		nil,
+	} {
+		if c.ResetAfterTimeout(err) {
+			t.Errorf("ResetAfterTimeout(%v) dropped a connection", err)
+		}
+	}
+	close(f.release)
+	select {
+	case err := <-inflight:
+		if err != nil {
+			t.Errorf("in-flight call failed after a non-timeout error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight call did not finish")
+	}
+	if _, _, conns := f.snapshot(); conns != 1 {
+		t.Errorf("connections = %d, want 1", conns)
+	}
+}
+
+// After a local timeout, only the connection the timed-out request used is
+// dropped: a newer connection, and calls in flight on it, are left alone.
+func TestResetAfterTimeoutKeepsNewerConnection(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) { f.holdMethod = "system.info" })
+	c := insecureClient(t, f, Options{})
+
+	gen0, err := c.SessionGeneration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, timeoutErr := c.CallWithTimeout(context.Background(), 50*time.Millisecond, "system.info")
+	if !errors.Is(timeoutErr, ErrRequestTimeout) {
+		t.Fatalf("err = %v, want ErrRequestTimeout", timeoutErr)
+	}
+	if !c.ResetAfterTimeout(timeoutErr) {
+		t.Fatal("ResetAfterTimeout did not drop the timed-out connection")
+	}
+	gen1, err := c.SessionGeneration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen1 <= gen0 {
+		t.Fatalf("no fresh session after reset: gen0=%d gen1=%d", gen0, gen1)
+	}
+
+	inflight := make(chan error, 1)
+	go func() {
+		_, err := c.Call(context.Background(), "system.info")
+		inflight <- err
+	}()
+	f.waitFrames(t, 4) // login, timed-out call, login, in-flight call
+
+	c.ResetAfterTimeout(timeoutErr) // stale: its connection is already gone
+	close(f.release)
+	select {
+	case err := <-inflight:
+		if err != nil {
+			t.Errorf("call on the newer connection failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight call did not finish")
+	}
+	if gen2, err := c.SessionGeneration(context.Background()); err != nil || gen2 != gen1 {
+		t.Errorf("newer session replaced: gen1=%d gen2=%d err=%v", gen1, gen2, err)
+	}
+	if _, _, conns := f.snapshot(); conns != 2 {
+		t.Errorf("connections = %d, want 2", conns)
+	}
+}
+
+// A slow commit on a healthy connection that keeps receiving frames (here
+// keepalive pongs) times out without tearing the connection down, so the
+// other calls in flight on it still succeed.
+func TestResetAfterTimeoutKeepsReceivingConnection(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) {
+		f.holdMethod = "interface.commit"
+		f.delayMethod, f.delay = "pool.query", 600*time.Millisecond
+	})
+	t.Cleanup(func() { close(f.release) })
+	c := insecureClient(t, f, Options{})
+	c.pingInterval, c.pongWait = 20*time.Millisecond, 5*time.Second
+	if err := c.Authenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	inflight := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		go func() {
+			_, err := c.Call(context.Background(), "pool.query")
+			inflight <- err
+		}()
+	}
+	f.waitFrames(t, 5)
+	_, err := c.CallWithTimeout(context.Background(), 200*time.Millisecond, "interface.commit")
+	if !errors.Is(err, ErrRequestTimeout) {
+		t.Fatalf("err = %v, want ErrRequestTimeout", err)
+	}
+	if c.ResetAfterTimeout(err) {
+		t.Error("ResetAfterTimeout dropped a connection that is still receiving")
+	}
+	for i := 0; i < 4; i++ {
+		select {
+		case err := <-inflight:
+			if err != nil {
+				t.Errorf("in-flight call failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("in-flight call did not finish")
+		}
+	}
+	if _, _, conns := f.snapshot(); conns != 1 {
+		t.Errorf("connections = %d, want 1", conns)
+	}
+}
+
+// A commit timeout on a connection that received nothing since the commit
+// was sent (no replies, no pongs) resets it, and the next call reconnects.
+func TestResetAfterTimeoutResetsSilentConnection(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) {
+		f.holdMethod = "interface.commit"
+		f.noPong = true
+	})
+	t.Cleanup(func() { close(f.release) })
+	c := insecureClient(t, f, Options{})
+	c.pingInterval, c.pongWait = 20*time.Millisecond, 5*time.Second
+	if err := c.Authenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.CallWithTimeout(context.Background(), 200*time.Millisecond, "interface.commit")
+	if !errors.Is(err, ErrRequestTimeout) {
+		t.Fatalf("err = %v, want ErrRequestTimeout", err)
+	}
+	if !c.ResetAfterTimeout(err) {
+		t.Fatal("ResetAfterTimeout kept a silent connection")
+	}
+	if _, err := c.Call(context.Background(), "system.info"); err != nil {
+		t.Fatalf("call after reset: %v", err)
+	}
+	if _, _, conns := f.snapshot(); conns != 2 {
+		t.Errorf("connections = %d, want 2", conns)
 	}
 }

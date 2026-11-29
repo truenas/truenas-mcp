@@ -68,6 +68,14 @@ var (
 	// dropReplyMargin is how long before the call context's deadline
 	// probing stops, leaving time to build and deliver the reply.
 	dropReplyMargin = 10 * time.Second
+	// commitWaitCap caps how long a non-migrating interface.commit waits
+	// before treating a silent connection as lost and probing.
+	commitWaitCap = 30 * time.Second
+	// migrationCommitWaitCap caps how long a migrate_connection
+	// interface.commit waits before resetting the old session and probing,
+	// so the reply returns well inside the check-in window even when the
+	// old socket stalls until keepalive expiry.
+	migrationCommitWaitCap = 10 * time.Second
 )
 
 type ifaceAlias struct {
@@ -296,7 +304,10 @@ type checkinTokenPayload struct {
 	Previous    ifaceSetting `json:"previous"`
 	CommittedAt int64        `json:"committed_at"`
 	ExpiresAt   int64        `json:"expires_at"`
-	Nonce       string       `json:"nonce"`
+	// RollbackAt is the expected rollback time. Tokens without it derive
+	// it as ExpiresAt minus checkinGrace.
+	RollbackAt int64  `json:"rollback_at,omitempty"`
+	Nonce      string `json:"nonce"`
 }
 
 // checkinTokenMAC is the HMAC-SHA256 tag over the token prefix and its
@@ -309,6 +320,27 @@ func checkinTokenMAC(key []byte, encodedPayload string) []byte {
 }
 
 func mintCheckinToken(key []byte, sysID, iface string, desired, previous ifaceSetting, committedAt, rollbackAt time.Time) (tok, nonce string, err error) {
+	return mintCheckinTokenUntil(key, sysID, iface, desired, previous, committedAt, rollbackAt, rollbackAt.Add(checkinGrace))
+}
+
+// checkinTokenExpiry is when a handoff token for change stops being
+// accepted. When TrueNAS reported the remaining window (remainingKnown),
+// change.RollbackAt is TrueNAS's own deadline and checkinGrace covers clock
+// skew. Otherwise RollbackAt is only estimated from the commit start, and
+// TrueNAS arms its timer when the apply finishes, which can be well after
+// that; the token then also allows one more full window. Check-in still
+// requires TrueNAS to report a pending change, so a longer expiry never
+// checks in a change that already rolled back.
+func checkinTokenExpiry(change *networkChange, remainingKnown bool) time.Time {
+	exp := change.RollbackAt.Add(checkinGrace)
+	if !remainingKnown {
+		exp = exp.Add(time.Duration(change.Timeout) * time.Second)
+	}
+	return exp
+}
+
+// mintCheckinTokenUntil is mintCheckinToken with an explicit expiry.
+func mintCheckinTokenUntil(key []byte, sysID, iface string, desired, previous ifaceSetting, committedAt, rollbackAt, expiresAt time.Time) (tok, nonce string, err error) {
 	if len(key) == 0 {
 		return "", "", errors.New("could not generate checkin token: no signing key (API key not set)")
 	}
@@ -324,7 +356,8 @@ func mintCheckinToken(key []byte, sysID, iface string, desired, previous ifaceSe
 		Desired:     desired,
 		Previous:    previous,
 		CommittedAt: committedAt.UTC().Unix(),
-		ExpiresAt:   rollbackAt.UTC().Add(checkinGrace).Unix(),
+		ExpiresAt:   expiresAt.UTC().Unix(),
+		RollbackAt:  rollbackAt.UTC().Unix(),
 		Nonce:       nonce,
 	}
 	raw, err := json.Marshal(payload)
@@ -434,6 +467,18 @@ type networkChange struct {
 	Verified     bool
 	CheckinToken string
 	CheckinNonce string
+	// CheckinExpiresAt is when CheckinToken stops being accepted; zero
+	// means RollbackAt plus checkinGrace.
+	CheckinExpiresAt time.Time
+}
+
+// nonceExpiry is how long the change's check-in nonce must stay marked used:
+// until its token expires.
+func (c *networkChange) nonceExpiry() time.Time {
+	if !c.CheckinExpiresAt.IsZero() {
+		return c.CheckinExpiresAt
+	}
+	return c.RollbackAt.Add(checkinGrace)
 }
 
 func (c *networkChange) view() map[string]interface{} {
@@ -1748,12 +1793,41 @@ func migrationNextSteps(newAddrs []string, remaining int) []string {
 // finishMigrationHandoff returns the migration reply when this server
 // cannot reach TrueNAS after a migrating commit: the change is recorded as
 // unverified (connection_lost), so checkin_network_changes without a token
-// re-reads and compares it before checking it in.
-func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sysID string, newStaticV4 []string, left int) (string, error) {
+// re-reads and compares it before checking it in. If the check-in window has
+// already elapsed and TrueNAS could not be reached to confirm remaining
+// time, it returns connection_lost with outcome_pending instead of claiming
+// awaiting_checkin after rollback.
+func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sysID string, newStaticV4 []string, remaining *int, left int) (string, error) {
 	if left < 0 {
 		left = 0
 	}
-	tok, nonce, err := mintCheckinToken(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt)
+	if remaining == nil && left <= 0 {
+		change.Outcome = "connection_lost"
+		change.Verified = false
+		r.setNetChange(change)
+		reply := map[string]interface{}{
+			"status":                  "connection_lost",
+			"executed":                "unknown",
+			"migrating_connection":    true,
+			"connection_dropped":      true,
+			"outcome_pending":         true,
+			"verified":                false,
+			"interface":               change.Interface,
+			"committed_at":            change.CommittedAt.Format(time.RFC3339),
+			"checkin_timeout_seconds": change.Timeout,
+			"remaining_seconds":       0,
+			"rollback_at":             change.RollbackAt.Format(time.RFC3339),
+			"new_addresses":           newStaticV4,
+			"message": fmt.Sprintf(
+				"The connection to TrueNAS dropped during interface.commit for migrate_connection on %s, and the %d-second check-in window (rollback_at %s) has already elapsed on this server's clock. "+
+					"TrueNAS may have already rolled back to the previous address, or the change may still be pending if TrueNAS armed its timer after commit started. "+
+					"Call get_pending_network_changes (reconnecting to %s or the previous address) to see the current state.",
+				change.Interface, change.Timeout, change.RollbackAt.Format(time.RFC3339), strings.Join(newStaticV4, ", ")),
+		}
+		return "", replyError("connection to TrueNAS lost during migrate_connection and check-in window elapsed; call get_pending_network_changes", reply)
+	}
+	tokExpires := checkinTokenExpiry(change, remaining != nil)
+	tok, nonce, err := mintCheckinTokenUntil(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt, tokExpires)
 	if err != nil {
 		return "", err
 	}
@@ -1761,6 +1835,7 @@ func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sys
 	change.Verified = false
 	change.CheckinToken = tok
 	change.CheckinNonce = nonce
+	change.CheckinExpiresAt = tokExpires
 	r.setNetChange(change)
 	reply := map[string]interface{}{
 		"status":                  "awaiting_checkin",
@@ -1770,7 +1845,9 @@ func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sys
 		"verified":                false,
 		"interface":               change.Interface,
 		"checkin_token":           tok,
+		"committed_at":            change.CommittedAt.Format(time.RFC3339),
 		"checkin_timeout_seconds": change.Timeout,
+		"remaining_seconds":       left,
 		"rollback_at":             change.RollbackAt.Format(time.RFC3339),
 		"previous":                change.Previous,
 		"desired":                 change.Desired,
@@ -1781,6 +1858,9 @@ func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sys
 				"Reconnect to TrueNAS at %s, verify the interface configuration, and call checkin_network_changes with checkin_token before %s (%d seconds); "+
 				"if nobody checks in before the timeout, TrueNAS rolls back automatically to the previous address.",
 			change.Interface, strings.Join(newStaticV4, ", "), change.RollbackAt.Format(time.RFC3339), left),
+	}
+	if remaining == nil {
+		reply["remaining_seconds_note"] = "interface.checkin_waiting could not be read after the connection dropped; remaining_seconds is estimated from the commit start on this server's clock"
 	}
 	return marshalJSON(reply)
 }
@@ -1820,9 +1900,8 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		return "", fmt.Errorf("interface.update failed: %w; %s; nothing was applied", err, discardStaged(ctx, client))
 	}
 
-	commitStart := time.Now()
-	_, commitErr := client.Call(ctx, "interface.commit", commitOpts)
-	committedAt := time.Now().UTC()
+	commitStart := time.Now().UTC()
+	committedAt := commitStart
 	change := &networkChange{
 		Interface:   name,
 		Previous:    previous,
@@ -1832,6 +1911,9 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		RollbackAt:  committedAt.Add(time.Duration(timeout) * time.Second),
 		Outcome:     "awaiting_checkin",
 	}
+
+	commitWait := commitCallTimeout(ctx, timeout, migratingConn)
+	_, commitErr := client.CallWithTimeout(ctx, commitWait, "interface.commit", commitOpts)
 
 	var apiErr *truenas.APICallError
 	if commitErr != nil && errors.As(commitErr, &apiErr) {
@@ -1850,11 +1932,23 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	}
 
 	key := checkinKey(client)
-	secondsLeft := func() int { return int(time.Until(change.RollbackAt) / time.Second) }
+	secondsLeft := func() int {
+		if d := time.Until(change.RollbackAt); d > 0 {
+			return int(d / time.Second)
+		}
+		return 0
+	}
 
 	reconnected := false
 	var remaining *int
 	if commitErr != nil {
+		// If interface.commit timed out locally, the WebSocket it used may
+		// be half-open (for example, after the old IP disappeared). Drop
+		// that connection only, so post-error probes dial a fresh one
+		// instead of hanging on the dead socket until keepalive expiry.
+		// Other errors, and a connection still receiving frames, leave the
+		// connection (and calls in flight on it) alone.
+		client.ResetAfterTimeout(commitErr)
 		change.Outcome = "connection_lost"
 		r.setNetChange(change)
 		// The fast reconnect window always runs after the commit error,
@@ -1868,12 +1962,12 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 			// good. Try the original address briefly anyway: if it still
 			// answers, the change may not have applied, so verify it as
 			// usual instead of handing off an unverified change.
-			probeUntil = dropWaitDeadline(ctx, capAt, migrationProbeDeadline(timeout))
+			probeUntil = dropWaitDeadline(ctx, capAt, migrationProbeDeadline(commitStart, timeout))
 		}
 		var reached bool
 		remaining, reached = probeCheckinWaiting(ctx, client, probeUntil)
 		if !reached && migratingConn {
-			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
+			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, nil, secondsLeft())
 		}
 		slowProbed := false
 		waitCapped := false
@@ -1894,11 +1988,12 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		}
 		if !reached {
 			reply := map[string]interface{}{
-				"status":      "connection_lost",
-				"executed":    "unknown",
-				"interface":   name,
-				"error":       commitErr.Error(),
-				"rollback_at": change.RollbackAt.Format(time.RFC3339),
+				"status":       "connection_lost",
+				"executed":     "unknown",
+				"interface":    name,
+				"error":        commitErr.Error(),
+				"committed_at": change.CommittedAt.Format(time.RFC3339),
+				"rollback_at":  change.RollbackAt.Format(time.RFC3339),
 				"message": fmt.Sprintf("The connection to TrueNAS dropped during interface.commit and could not be re-established. If the commit ran, "+
 					"TrueNAS rolls the change back automatically about %d seconds after it (by %s), because this server cannot check it in. "+
 					"After that time, call get_pending_network_changes to confirm the outcome.", timeout, change.RollbackAt.Format(time.RFC3339)),
@@ -1928,10 +2023,14 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 			if slowProbed {
 				remaining, pending, pendErr = waitForCheckinTimer(ctx, client, slowDeadline, rollbackProbeInterval)
 			} else {
-				remaining, pending, pendErr = waitForCheckinTimer(ctx, client, deadline, networkProbeInterval)
+				waitDeadline := deadline
+				if migratingConn {
+					waitDeadline = dropWaitDeadline(ctx, capAt, commitStart.Add(migrationTotalBudget(timeout)))
+				}
+				remaining, pending, pendErr = waitForCheckinTimer(ctx, client, waitDeadline, networkProbeInterval)
 			}
 			if remaining == nil && migratingConn && pendErr != nil && !errors.As(pendErr, &apiErr) {
-				return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
+				return r.finishMigrationHandoff(change, key, sysID, newStaticV4, nil, secondsLeft())
 			}
 			if remaining == nil {
 				outcome := "unknown"
@@ -1983,7 +2082,7 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	if gen1, err := client.SessionGeneration(ctx); err == nil && gen1 != gen0 {
 		reconnected = true
 	}
-	left := timeout
+	left := secondsLeft()
 	if remaining != nil {
 		left = *remaining
 		change.RollbackAt = time.Now().UTC().Add(time.Duration(left) * time.Second)
@@ -1993,7 +2092,7 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	iface, readErr := queryInterface(ctx, client, name)
 	if readErr != nil {
 		if migratingConn && !errors.As(readErr, &apiErr) {
-			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, left)
+			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, remaining, left)
 		}
 		rolledBack, rollbackNote := rollbackPending(ctx, client)
 		if rolledBack {
@@ -2066,8 +2165,9 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		"status":                  "awaiting_checkin",
 		"executed":                true,
 		"interface":               name,
+		"committed_at":            change.CommittedAt.Format(time.RFC3339),
 		"checkin_timeout_seconds": timeout,
-		"remaining_seconds":       remaining,
+		"remaining_seconds":       left,
 		"rollback_at":             change.RollbackAt.Format(time.RFC3339),
 		"previous":                previous,
 		"desired":                 desired,
@@ -2085,7 +2185,7 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		reply["new_addresses"] = newStaticV4
 	}
 	if remaining == nil {
-		reply["remaining_seconds_note"] = "interface.checkin_waiting could not be read; the window is counted from the commit on this server's clock"
+		reply["remaining_seconds_note"] = "interface.checkin_waiting could not be read; remaining_seconds is estimated from the commit start on this server's clock"
 	}
 	return marshalJSON(reply)
 }
@@ -2116,13 +2216,69 @@ func probeDeadline(timeout int) time.Time {
 	return time.Now().Add(budget)
 }
 
-// migrationProbeDeadline is like probeDeadline with migrationProbeBudget.
-func migrationProbeDeadline(timeout int) time.Time {
+// migrationTotalBudget is the maximum time from commitStart that a
+// migrate_connection commit (wait + post-error probe) may spend before
+// returning, leaving at least half the check-in window for the caller to
+// reconnect on the new address and check in.
+func migrationTotalBudget(timeout int) time.Duration {
+	return time.Duration(timeout) * time.Second / 2
+}
+
+// migrationProbeWindow is how long the server probes the original address
+// after a migrating commit fails or times out: migrationProbeBudget, capped
+// to a third of migrationTotalBudget so short check-in windows still leave
+// room for both commit and caller check-in.
+func migrationProbeWindow(timeout int) time.Duration {
 	budget := migrationProbeBudget
-	if w := time.Duration(timeout) * time.Second; w < budget {
-		budget = w
+	if maxProbe := migrationTotalBudget(timeout) / 3; maxProbe < budget {
+		budget = maxProbe
 	}
-	return time.Now().Add(budget)
+	return budget
+}
+
+// commitCallTimeout returns how long executeUpdateNetworkInterface waits
+// for interface.commit to reply before resetting the connection and probing.
+// It never waits past half the check-in window (leaving room to probe and
+// for the caller to check in), and for migrate_connection it also reserves
+// space for migrationProbeWindow and caps at migrationCommitWaitCap.
+func commitCallTimeout(ctx context.Context, timeout int, migrating bool) time.Duration {
+	window := time.Duration(timeout) * time.Second
+	wait := commitWaitCap
+	if migrating {
+		wait = migrationCommitWaitCap
+		if maxCommit := migrationTotalBudget(timeout) - migrationProbeWindow(timeout); maxCommit < wait {
+			wait = maxCommit
+		}
+	} else if half := window / 2; half < wait {
+		wait = half
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		if h, ok := ctxHardStop(ctx); ok {
+			if d := time.Until(h); d > 0 && d < wait {
+				wait = d
+			} else if d <= 0 {
+				if half := time.Until(dl) / 2; half > 0 && half < wait {
+					wait = half
+				}
+			}
+		}
+	}
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	return wait
+}
+
+// migrationProbeDeadline returns when post-error probing stops for a
+// migrating commit: migrationProbeWindow(timeout) from now, and never past
+// commitStart + migrationTotalBudget(timeout) so the caller always keeps
+// margin to reconnect and check in.
+func migrationProbeDeadline(commitStart time.Time, timeout int) time.Time {
+	d := time.Now().Add(migrationProbeWindow(timeout))
+	if maxAt := commitStart.Add(migrationTotalBudget(timeout)); maxAt.Before(d) {
+		d = maxAt
+	}
+	return d
 }
 
 // dropCapAt is when probing after a dropped commit stops at the latest:
@@ -2308,6 +2464,9 @@ func (r *Registry) verifyCheckinToken(ctx context.Context, client *truenas.Clien
 			p.Interface, strings.Join(diffs, "; "))
 	}
 	rollbackAt := expiresAt.Add(-checkinGrace)
+	if p.RollbackAt > 0 {
+		rollbackAt = time.Unix(p.RollbackAt, 0).UTC()
+	}
 	committedAt := time.Unix(p.CommittedAt, 0).UTC()
 	timeout := int(rollbackAt.Sub(committedAt) / time.Second)
 	if timeout < 0 {
@@ -2422,7 +2581,7 @@ func (r *Registry) refuseMismatchedOwnChange(ctx context.Context, client *truena
 	}
 	r.setNetOutcome(own.CommittedAt, outcome)
 	if own.CheckinNonce != "" {
-		r.markCheckinNonceUsed(own.CheckinNonce, own.RollbackAt.Add(checkinGrace))
+		r.markCheckinNonceUsed(own.CheckinNonce, own.nonceExpiry())
 	}
 	reply := map[string]interface{}{
 		"status":      "verification_failed",
@@ -2484,7 +2643,7 @@ func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, cl
 	}
 	own := r.netChangeCopy()
 	if own != nil && own.CheckinNonce != "" && (tokenChange == nil || own.CheckinNonce == tokenChange.CheckinNonce) {
-		r.markCheckinNonceUsed(own.CheckinNonce, own.RollbackAt.Add(checkinGrace))
+		r.markCheckinNonceUsed(own.CheckinNonce, own.nonceExpiry())
 	}
 	c := own
 	if tokenChange != nil && (own == nil || own.CheckinNonce != tokenChange.CheckinNonce) {
@@ -2573,7 +2732,7 @@ func (r *Registry) handleRollbackNetworkChangesWithDryRun(ctx context.Context, c
 			c.Outcome = resolveOutcome(ctx, client, c)
 			r.setNetOutcome(c.CommittedAt, c.Outcome)
 			if c.CheckinNonce != "" {
-				r.markCheckinNonceUsed(c.CheckinNonce, c.RollbackAt.Add(checkinGrace))
+				r.markCheckinNonceUsed(c.CheckinNonce, c.nonceExpiry())
 			}
 		}
 		reply["last_change"] = c.view()
