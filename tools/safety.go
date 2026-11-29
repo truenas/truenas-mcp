@@ -104,9 +104,9 @@ var toolSafety = map[string]Safety{
 	"query_pools": {Access: Read},
 	// Creating a pool wipes and reformats every selected disk; it executes
 	// only after confirmation bound to the pool name, topology and disk state.
-	"create_pool":       {Access: Destructive},
-	"query_datasets":    {Access: Read},
-	"query_snapshots":   {Access: Read},
+	"create_pool":     {Access: Destructive},
+	"query_datasets":  {Access: Read},
+	"query_snapshots": {Access: Read},
 	// Creating a snapshot holds the blocks it references until deleted, and
 	// recursive snapshots cover every child dataset; it executes only after
 	// confirmation bound to the covered datasets.
@@ -147,9 +147,9 @@ var toolSafety = map[string]Safety{
 	// creation (create_smb_share, create_nfs_share) remains Write because it
 	// only adds a reversible share entry without modifying existing shares
 	// or data.
-	"create_dataset":       {Access: Destructive},
-	"create_smb_share":     {Access: Write},
-	"create_nfs_share":     {Access: Write},
+	"create_dataset":   {Access: Destructive},
+	"create_smb_share": {Access: Write},
+	"create_nfs_share": {Access: Write},
 	// Changing or deleting a share, or replacing its share ACL, can cut
 	// clients off or widen access in place, so these execute only after
 	// confirmation bound to the share's current settings.
