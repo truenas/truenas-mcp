@@ -906,3 +906,69 @@ func TestSetupMalformedLoginResponse(t *testing.T) {
 		}
 	})
 }
+
+func TestSetupUnknownRolesRequiresConfirm(t *testing.T) {
+	t.Run("login privilege roles null refuses without tty or --yes-full-admin", func(t *testing.T) {
+		f := newFakeSetupNAS(t, func(f *fakeSetupNAS) {
+			f.rawLoginRoles = json.RawMessage("null")
+		})
+		r := runSetupTest(t, f, setupOpts{env: agentEnv()}, "--user", fakeUser)
+		wantCode(t, r, exitSetupPermission)
+		if !strings.Contains(r.stderr, "WARNING: could not read the roles of") || !strings.Contains(r.stderr, "--yes-full-admin") {
+			t.Errorf("stderr = %s", r.stderr)
+		}
+		if f.count("api_key.create") != 0 {
+			t.Errorf("created API key when login roles were unknown")
+		}
+	})
+	t.Run("key-owner user.query roles null refuses without tty or --yes-full-admin", func(t *testing.T) {
+		f := newFakeSetupNAS(t, func(f *fakeSetupNAS) {
+			f.roles = []string{"FULL_ADMIN"}
+			f.users["mystery-bot"] = nil
+		})
+		r := runSetupTest(t, f, setupOpts{env: agentEnv()}, "--user", fakeUser, "--key-owner", "mystery-bot")
+		wantCode(t, r, exitSetupPermission)
+		if !strings.Contains(r.stderr, "WARNING: could not read the roles of") || !strings.Contains(r.stderr, "--yes-full-admin") {
+			t.Errorf("stderr = %s", r.stderr)
+		}
+		if f.count("api_key.create") != 0 {
+			t.Errorf("created API key when key-owner roles were unknown")
+		}
+
+		f2 := newFakeSetupNAS(t, func(f *fakeSetupNAS) {
+			f.roles = []string{"FULL_ADMIN"}
+			f.users["mystery-bot"] = nil
+		})
+		r2 := runSetupTest(t, f2, setupOpts{env: agentEnv()}, "--user", fakeUser, "--key-owner", "mystery-bot", "--yes-full-admin")
+		wantCode(t, r2, exitSetupOK)
+	})
+}
+
+func TestSetupUnreadableSystemInfoExitsFailure(t *testing.T) {
+	t.Run("non-object system.info exits 1", func(t *testing.T) {
+		f := newFakeSetupNAS(t, func(f *fakeSetupNAS) {
+			f.systemInfoRaw = "unexpected-string"
+		})
+		r := runSetupTest(t, f, setupOpts{env: agentEnv()}, "--user", fakeUser)
+		wantCode(t, r, exitSetupFailure)
+		if !strings.Contains(r.stderr, "could not read the TrueNAS version from system.info") {
+			t.Errorf("stderr = %s", r.stderr)
+		}
+		if f.count("api_key.create") != 0 {
+			t.Errorf("created API key after unreadable system.info")
+		}
+	})
+	t.Run("missing version in system.info exits 1", func(t *testing.T) {
+		f := newFakeSetupNAS(t, func(f *fakeSetupNAS) {
+			f.systemInfoRaw = map[string]interface{}{"hostname": "nas"}
+		})
+		r := runSetupTest(t, f, setupOpts{env: agentEnv()}, "--user", fakeUser)
+		wantCode(t, r, exitSetupFailure)
+		if !strings.Contains(r.stderr, "could not read the TrueNAS version from system.info") {
+			t.Errorf("stderr = %s", r.stderr)
+		}
+		if f.count("api_key.create") != 0 {
+			t.Errorf("created API key after missing system.info version")
+		}
+	})
+}

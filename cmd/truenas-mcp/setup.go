@@ -777,7 +777,7 @@ func (s *setup) checkVersion(sess *truenas.Session) (truenas.Version, *setupErro
 		Version string `json:"version"`
 	}
 	if json.Unmarshal(raw, &info) != nil || info.Version == "" {
-		return truenas.Version{}, failf(exitSetupVersion, "could not read the TrueNAS version from system.info; TrueNAS %s or later is required", truenas.MinSupported)
+		return truenas.Version{}, failf(exitSetupFailure, "could not read the TrueNAS version from system.info")
 	}
 	v, verr := truenas.ParseVersion(info.Version)
 	if verr != nil || v.Less(truenas.MinSupported) {
@@ -803,7 +803,7 @@ func (s *setup) checkOwner(owner, loginName string, loginRoles []string) *setupE
 			if len(users) == 0 {
 				return failf(exitSetupFailure, "user %s does not exist on TrueNAS. Create it in the web UI (Credentials > Users) with a limited role, then run setup again; setup does not create users", owner)
 			}
-			roles, known = users[0].Roles, true
+			roles, known = users[0].Roles, users[0].Roles != nil
 		case apiErrno(err) == errnoEACCES:
 			known = false
 		default:

@@ -187,7 +187,7 @@ func (h *StdioHandler) runTool(ctx context.Context, name string, args map[string
 		if o.prompt != nil {
 			return elicitCallResult(o.prompt), nil
 		}
-		return h.callResult(o.result, o.err), nil
+		return h.callResult(name, o.result, o.err), nil
 	case <-ctx.Done():
 		return h.interrupted(ctx, name, true)
 	}
@@ -219,7 +219,7 @@ func (h *StdioHandler) interrupted(ctx context.Context, name string, started boo
 // registry confirms it generated that password and has not returned it
 // before (mcp.OneTimeSecrets). A *mcp.ReplyError is an error whose content
 // is its JSON reply.
-func (h *StdioHandler) callResult(result string, err error) *sdk.CallToolResult {
+func (h *StdioHandler) callResult(toolName, result string, err error) *sdk.CallToolResult {
 	var keep func(string) bool
 	if tokens, ok := h.registry.(mcp.ConfirmationTokens); ok {
 		keep = tokens.IsConfirmationToken
@@ -230,7 +230,7 @@ func (h *StdioHandler) callResult(result string, err error) *sdk.CallToolResult 
 	}
 	var reply *mcp.ReplyError
 	if errors.As(err, &reply) {
-		return keptTokenResult(reply.Reply, keep, keepCheckin, nil, true)
+		return keptTokenResult(toolName, reply.Reply, keep, keepCheckin, nil, true)
 	}
 	if err != nil {
 		return toolResult("", err)
@@ -239,7 +239,7 @@ func (h *StdioHandler) callResult(result string, err error) *sdk.CallToolResult 
 	if secrets, ok := h.registry.(mcp.OneTimeSecrets); ok {
 		take = secrets.TakeOneTimeSecret
 	}
-	return keptTokenResult(result, keep, keepCheckin, take, false)
+	return keptTokenResult(toolName, result, keep, keepCheckin, take, false)
 }
 
 // keptTokenResult redacts s with the confirmation_token exemption (and,
@@ -250,7 +250,7 @@ func (h *StdioHandler) callResult(result string, err error) *sdk.CallToolResult 
 // the call fails closed: the client gets an error without the token
 // instead of a reply it cannot use. take consumes the password, so it is
 // called at most once.
-func keptTokenResult(s string, keep, keepCheckin, take func(string) bool, isError bool) *sdk.CallToolResult {
+func keptTokenResult(toolName, s string, keep, keepCheckin, take func(string) bool, isError bool) *sdk.CallToolResult {
 	password := keptValue(s, mcp.GeneratedPasswordKey, take)
 	keepers := map[string]func(string) bool{}
 	if keep != nil {
@@ -262,7 +262,11 @@ func keptTokenResult(s string, keep, keepCheckin, take func(string) bool, isErro
 	if password != "" {
 		keepers[mcp.GeneratedPasswordKey] = func(v string) bool { return v == password }
 	}
-	text := capToolOutput(redact.ToolOutputKeepingKeys(s, keepers))
+	var console map[string]func(string) string
+	if !isError && (toolName == "open_vm_console" || toolName == "read_vm_console") {
+		console = map[string]func(string) string{"screen": redact.ConsoleScreen, "scrollback": redact.ConsoleScreen}
+	}
+	text := capToolOutput(redact.ToolOutputKeepingKeysText(s, keepers, console))
 	if tok := keptToken(s, keep); tok != "" && !strings.Contains(text, tok) {
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: "Error: " + confirmationTooLargeMessage}},
