@@ -474,10 +474,38 @@ the commit after the connection drops and arms the check-in timer only when
 the apply finishes, so while changes are pending without a timer the server
 keeps checking until the timer appears. If it does not appear within those
 20 seconds, the server reports `unknown` and rolls nothing back; call
-`get_pending_network_changes` to see the state. When nothing is pending any
-more, it reports the outcome it finds (for example `rolled_back`). If it
-cannot reconnect, it returns `connection_lost` with the rollback time:
-TrueNAS reverts the change without a check-in.
+`get_pending_network_changes` to see the state. If TrueNAS is still
+unreachable after those 20 seconds, the server keeps probing at a slower
+interval (every 5 seconds) until the pending change's rollback time plus the
+30-second grace, but for at most about 50 seconds from the start of the
+commit, so the reply arrives before common 60-second client request
+timeouts, and never closer than 10 seconds to the call's own deadline. The
+20-second reconnect window after the commit error always runs (bounded only
+by the call's deadline), even when a quiet connection reported the error
+after the 50 seconds had passed. When
+the system comes back and nothing is pending any more, it reports the outcome
+it finds from the saved configuration: `rolled_back` when the previous
+configuration is back (whether the check-in timeout or a manual rollback, for
+example in the web UI, reverted it), with a suggestion to retry, remove a
+secondary first, or split the change into two commits; `checked_in` when the
+change was kept elsewhere. If it still cannot reconnect, it returns
+`connection_lost` with `rollback_at`: TrueNAS reverts the change without a
+check-in. When the wait stopped at the cap before the rollback window ended,
+the reply also has `outcome_pending: true`. Call
+`get_pending_network_changes` right away: once TrueNAS is reachable it reports
+`awaiting_checkin` if the change can still be verified and checked in. After
+`rollback_at`, call it again (reconnecting if needed) to see the final outcome.
+
+For any change (not only `migrate_connection: true`), if the preview sees that
+an IPv4 address being removed is the first applied address in its subnet in
+live `state.aliases` (Linux kernel order, primaries first) while another
+applied IPv4 address in the same subnet remains, it warns that if
+`net.ipv4.conf.<interface>.promote_secondaries` is 0 on TrueNAS, deleting the
+subnet's kernel-primary address can also delete its remaining secondaries and
+leave the system unreachable until the automatic rollback, suggesting a short
+`checkin_timeout_seconds`. The warning is stronger when the remaining
+secondary is this server's connected address (`interface.websocket_local_ip`).
+This is a warning only and does not refuse the change.
 
 `update_network_interface` also supports an opt-in one-step address migration
 with `migrate_connection: true` when the change drops this server's current
