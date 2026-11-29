@@ -41,7 +41,7 @@ func (r *Registry) registerDatasetActionTools() {
 				"recursive and force are separate explicit opt-ins (both false by default): without recursive=true, any dataset with child datasets or snapshots is refused. " +
 				"Always refuses pool root datasets, boot pool datasets, the system dataset, ix-apps / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, " +
 				"a recursive delete whose children's used space does not match the listed children (hidden TrueNAS-internal descendants), " +
-				"and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks) or any VM disk, naming every consumer. " +
+				"and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks) iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol, or any VM disk or app host path (running or stopped), naming every consumer. " +
 				"Use dry_run=true to preview without requesting confirmation.",
 			InputSchema: map[string]interface{}{
 				"type":                 "object",
@@ -339,11 +339,13 @@ func parseAttachments(raw json.RawMessage, err error) ([]string, error) {
 	return out, nil
 }
 
-// vmDiskUsers names every VM, running or stopped, with a device on zvol
-// root or below, or on a file under one of mountpoints. The attachments
-// APIs list only running VMs, and a stopped VM would be left pointing at a
-// destroyed disk.
-func vmDiskUsers(ctx context.Context, client *truenas.Client, root string, mountpoints []string) ([]string, error) {
+// stoppedStorageUsers names every VM, running or stopped, with a device on
+// zvol root or below or on a file under one of mountpoints, and every
+// installed app, running or stopped, with a host path under one of
+// mountpoints. The attachments APIs list only running VMs and apps, and a
+// stopped one would be left pointing at destroyed data. Any failed read is
+// an error.
+func stoppedStorageUsers(ctx context.Context, client *truenas.Client, root string, mountpoints []string) ([]string, error) {
 	raw, err := client.Call(ctx, "vm.query", []interface{}{}, map[string]interface{}{"select": vmQuerySelect})
 	if err != nil {
 		return nil, fmt.Errorf("failed to check VMs: %w", err)
@@ -364,6 +366,34 @@ func vmDiskUsers(ctx context.Context, client *truenas.Client, root string, mount
 			zn, isZvol := zvolPathToName(p)
 			if (isZvol && (zn == root || strings.HasPrefix(zn, root+"/"))) || pathMatchesAnyMountpoint(p, mountpoints) {
 				out = append(out, fmt.Sprintf("VM %q (id %d, device %s)", vmName, vmID, p))
+			}
+		}
+	}
+
+	raw, err = client.Call(ctx, "app.query", []interface{}{}, map[string]interface{}{"select": []string{"name"}})
+	if err != nil {
+		return nil, fmt.Errorf("failed to check installed apps: %w", err)
+	}
+	var apps []map[string]interface{}
+	if err := json.Unmarshal(raw, &apps); err != nil {
+		return nil, fmt.Errorf("unexpected app.query result")
+	}
+	for _, app := range apps {
+		appName, _ := app["name"].(string)
+		if appName == "" {
+			continue
+		}
+		cfgRaw, err := client.Call(ctx, "app.config", appName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check app %q storage configuration: %w", appName, err)
+		}
+		var cfg map[string]interface{}
+		if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+			return nil, fmt.Errorf("unexpected app.config result for %q", appName)
+		}
+		for _, hp := range deleteAppHostPathStoragePaths(cfg) {
+			if pathMatchesAnyMountpoint(hp, mountpoints) {
+				out = append(out, fmt.Sprintf("app %q (host path %s)", appName, hp))
 			}
 		}
 	}
@@ -480,7 +510,6 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	}
 	addMount(targetRow)
 
-	var listedChildUsed int64
 	childSummaries := make([]map[string]interface{}, 0, len(childRows))
 	childBind := make([]map[string]interface{}, 0, len(childRows))
 	for _, ch := range childRows {
@@ -492,9 +521,6 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		affectedDatasets[cn] = true
 		addMount(ch)
 		usedBytes, _ := extractZFSInt64(ch["used"])
-		if !strings.Contains(cn[len(name)+1:], "/") {
-			listedChildUsed += usedBytes
-		}
 		childSummaries = append(childSummaries, map[string]interface{}{
 			"name":       cn,
 			"type":       ct,
@@ -576,28 +602,66 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	}
 
 	// pool.dataset.query hides TrueNAS-internal datasets (any name containing
-	// /.system, /ix-applications, /ix-apps or /.ix-virt) and does not descend
-	// into them, but a recursive delete destroys them too. The direct
-	// children's used space must add up to the target's usedbychildren.
-	usedByChildren, ucOK := extractZFSInt64(targetRow["usedbychildren"])
-	if recursive && (!ucOK || usedByChildren != listedChildUsed) {
-		blocked = append(blocked, fmt.Sprintf("dataset %q has %d bytes used by child datasets (usedbychildren read: %v), but the listed children account for %d bytes: "+
-			"it may have hidden or TrueNAS-managed descendants (names containing /.system, /ix-applications, /ix-apps or /.ix-virt) "+
-			"that a recursive delete would also destroy; delete the children individually instead",
-			name, usedByChildren, ucOK, listedChildUsed))
+	// /.system, /ix-applications, /ix-apps, /.ix-virt or, on 27,
+	// .truenas_containers) and does not descend into them, but a recursive
+	// delete destroys them too. At every listed level, usedbychildren must
+	// equal what the listed direct children account for (their used space
+	// plus the unused part of their reservation).
+	if recursive {
+		listed := append([]map[string]interface{}{targetRow}, childRows...)
+		accounted := map[string]int64{}
+		for _, ch := range childRows {
+			cn, _ := ch["name"].(string)
+			used, _ := extractZFSInt64(ch["used"])
+			resv, _ := extractZFSInt64(ch["reservation"])
+			accounted[cn[:strings.LastIndex(cn, "/")]] += used + max(0, resv-used)
+		}
+		for _, row := range listed {
+			rn, _ := row["name"].(string)
+			ubc, ok := extractZFSInt64(row["usedbychildren"])
+			if !ok || ubc != accounted[rn] {
+				blocked = append(blocked, fmt.Sprintf("dataset %q has %d bytes used by child datasets (usedbychildren read: %v), but its listed children account for %d bytes: "+
+					"it may have hidden or TrueNAS-managed descendants (names containing /.system, /ix-applications, /ix-apps, /.ix-virt or .truenas_containers) "+
+					"that a recursive delete would also destroy, or data was written during the check; retry, or delete the children individually instead",
+					rn, ubc, ok, accounted[rn]))
+			}
+		}
 	}
 
 	// What pool.dataset.delete itself deletes or stops (shares, tasks, running
-	// VMs and apps, Incus/container disks), plus VMs that are stopped.
+	// VMs and apps, Incus/container disks). That lookup skips stopped VMs and
+	// apps and returns nothing for zvols, so those are checked here too.
 	inUse, err := parseAttachments(client.Call(ctx, "pool.dataset.attachments", name))
 	if err != nil {
 		return nil, err
 	}
-	vmUsers, err := vmDiskUsers(ctx, client, name, mountpoints)
+	stopped, err := stoppedStorageUsers(ctx, client, name, mountpoints)
 	if err != nil {
 		return nil, err
 	}
-	inUse = append(inUse, vmUsers...)
+	inUse = append(inUse, stopped...)
+	var zvols []string
+	for _, row := range append([]map[string]interface{}{targetRow}, childRows...) {
+		if t, _ := row["type"].(string); t == "VOLUME" {
+			zn, _ := row["name"].(string)
+			zvols = append(zvols, zn)
+		}
+	}
+	if len(zvols) > 0 {
+		ver, err := client.ServerVersion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		consumers, err := fetchZvolConsumers(ctx, client, ver)
+		if err != nil {
+			return nil, err
+		}
+		for _, zn := range zvols {
+			for _, c := range consumers[zn] {
+				inUse = append(inUse, fmt.Sprintf("%s (zvol %s)", c, zn))
+			}
+		}
+	}
 	if len(inUse) > 0 {
 		blocked = append(blocked, fmt.Sprintf("dataset %q is in use by %s; remove or detach those before deleting",
 			name, strings.Join(inUse, "; ")))
@@ -607,6 +671,7 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	mountpoint, _ := targetRow["mountpoint"].(string)
 	usedBytes, _ := extractZFSInt64(targetRow["used"])
 	usedByDS, _ := extractZFSInt64(targetRow["usedbydataset"])
+	usedByChildren, _ := extractZFSInt64(targetRow["usedbychildren"])
 	usedBySnaps, _ := extractZFSInt64(targetRow["usedbysnapshots"])
 	encrypted, _ := targetRow["encrypted"].(bool)
 	locked, _ := targetRow["locked"].(bool)
@@ -638,6 +703,7 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	if force {
 		warnings = append(warnings, "force=true will forcibly unmount the dataset if it is busy.")
 	}
+	warnings = append(warnings, "Disabled shares and tasks are not listed by TrueNAS; they are left in place pointing at a missing path.")
 
 	actions := []PlannedAction{
 		{
