@@ -81,11 +81,13 @@ type uploadFake struct {
 	*fsACLFake
 	umu           sync.Mutex
 	avail         float64
-	status        int    // /_upload reply status; 0 means 200
-	jobState      string // state of the started job; "" means SUCCESS
-	writtenSize   *int64 // optional override for target size recorded after SUCCESS
-	skipStatWrite bool   // when true, do not record target in u.stats after SUCCESS
-	partialOnFail *int64 // when non-nil and status != 200, leave a partial file of this size at target
+	status        int                    // /_upload reply status; 0 means 200
+	jobState      string                 // state of the started job; "" means SUCCESS
+	writtenSize   *int64                 // optional override for target size recorded after SUCCESS
+	skipStatWrite bool                   // when true, do not record target in u.stats after SUCCESS
+	partialOnFail *int64                 // when non-nil and status != 200, leave a partial file of this size at target
+	postJobStat   map[string]interface{} // when non-nil, the target's filesystem.stat reply after SUCCESS
+	postJobFail   map[string]interface{} // when non-nil, filesystem.stat fails with this error after SUCCESS
 	requests      []uploadRequest
 }
 
@@ -155,6 +157,7 @@ func (u *uploadFake) serveUpload(w http.ResponseWriter, r *http.Request) {
 	u.requests = append(u.requests, req)
 	status, state := u.status, u.jobState
 	writtenSize, skipStatWrite, partialOnFail := u.writtenSize, u.skipStatWrite, u.partialOnFail
+	postJobStat, postJobFail := u.postJobStat, u.postJobFail
 	u.umu.Unlock()
 	var targetPath string
 	if params, ok := req.Data["params"].([]interface{}); ok && len(params) > 0 {
@@ -194,6 +197,12 @@ func (u *uploadFake) serveUpload(w http.ResponseWriter, r *http.Request) {
 					"realpath": targetPath, "type": "FILE", "size": sz,
 					"mtime": 1767225600.0, "inode": 999.0, "dev": 1.0, "mount_id": 10.0,
 					"uid": 0.0, "gid": 0.0, "mode": 0o100644,
+				}
+				if postJobStat != nil {
+					u.stats[targetPath] = postJobStat
+				}
+				if postJobFail != nil {
+					u.fail = map[string]map[string]interface{}{"filesystem.stat": postJobFail}
 				}
 			})
 		}
@@ -1456,6 +1465,72 @@ func TestUploadFilePostJobSizeVerification(t *testing.T) {
 			if !strings.Contains(task.StatusMessage, want) {
 				t.Errorf("task message = %q, want %q", task.StatusMessage, want)
 			}
+		}
+	})
+
+	verifyFails := func(t *testing.T, u *uploadFake, wants ...string) {
+		t.Helper()
+		r, _, mgr := u.registry(t, true)
+		args := map[string]interface{}{"path": uploadTestTarget, "source_path": local}
+		_, out := confirmAndRun(t, r, &fakeMiddleware{}, "upload_file", filesystemPutMethod, args)
+		task := waitTask(t, mgr, startedTaskID(t, out), finished)
+		if task.Status != tasks.TaskStatusFailed {
+			t.Fatalf("task status = %s, want failed; msg=%q", task.Status, task.StatusMessage)
+		}
+		for _, want := range wants {
+			if !strings.Contains(task.StatusMessage, want) {
+				t.Errorf("task message = %q, want %q", task.StatusMessage, want)
+			}
+		}
+	}
+	fileStat := func() map[string]interface{} {
+		return map[string]interface{}{
+			"realpath": uploadTestTarget, "type": "FILE", "size": float64(len(body)),
+			"mtime": 1767225600.0, "inode": 999.0, "dev": 1.0, "mount_id": 10.0,
+			"uid": 0.0, "gid": 0.0, "mode": 0o100644,
+		}
+	}
+
+	t.Run("target that is not a regular file fails task", func(t *testing.T) {
+		u := newUploadFake()
+		st := fileStat()
+		st["type"] = "DIRECTORY"
+		u.postJobStat = st
+		verifyFails(t, u, uploadTestTarget, "is a DIRECTORY, not a regular file")
+	})
+
+	t.Run("stat reply without a size fails task", func(t *testing.T) {
+		u := newUploadFake()
+		st := fileStat()
+		delete(st, "size")
+		u.postJobStat = st
+		verifyFails(t, u, "returned no size for "+uploadTestTarget, fmt.Sprintf("%d bytes", len(body)))
+	})
+
+	t.Run("stat error other than not-found fails task", func(t *testing.T) {
+		u := newUploadFake()
+		u.postJobFail = rpcErr("[EACCES] Permission denied")
+		verifyFails(t, u, "could not be verified with filesystem.stat", "Permission denied", fmt.Sprintf("%d bytes", len(body)))
+	})
+
+	t.Run("client-side failure over an existing file never advises removing it", func(t *testing.T) {
+		u := newUploadFake()
+		existingISO(u, 1<<20, 1767225600.5, 900)
+		u.status = http.StatusInternalServerError
+		r, _, mgr := u.registry(t, true)
+		args := map[string]interface{}{"path": uploadTestTarget, "source_path": local, "overwrite": true}
+		_, out := confirmAndRun(t, r, &fakeMiddleware{}, "upload_file", filesystemPutMethod, args)
+		task := waitTask(t, mgr, startedTaskID(t, out), finished)
+		if task.Status != tasks.TaskStatusFailed {
+			t.Fatalf("task status = %s, want failed; msg=%q", task.Status, task.StatusMessage)
+		}
+		for _, want := range []string{"existed before the upload", "may be unchanged or partly overwritten", "1.00 MiB", fmt.Sprintf("%d bytes", len(body))} {
+			if !strings.Contains(task.StatusMessage, want) {
+				t.Errorf("task message = %q, want %q", task.StatusMessage, want)
+			}
+		}
+		if strings.Contains(strings.ToLower(task.StatusMessage), "remove") {
+			t.Errorf("task message = %q, must not advise removing a file that existed before", task.StatusMessage)
 		}
 	})
 }

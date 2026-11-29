@@ -2097,7 +2097,7 @@
   },
   {
     "name": "get_pool_capacity_details",
-    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free), a capacity_note, and breakdown by dataset. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
+    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free, usable_utilization_pct), a capacity_note, and breakdown by dataset. utilization_pct and capacity_warning use the raw pool figures, as the system summary does. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
     "inputSchema": {
       "properties": {
         "pool_name": {

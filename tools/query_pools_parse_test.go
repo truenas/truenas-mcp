@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -33,7 +34,7 @@ func TestQueryPoolsRawAndUsableCapacity(t *testing.T) {
 		rawSize   = int64(105763569664) // ~98.50 GiB (4x25 GiB RAIDZ1 raw)
 		rawAlloc  = int64(524288)       // 512 KiB
 		rawFree   = rawSize - rawAlloc
-		dsUsed    = int64(368640) // 360 KiB
+		dsUsed    = int64(368640)      // 360 KiB
 		dsAvail   = int64(74453245952) // ~69.34 GiB usable
 		usableTot = dsUsed + dsAvail
 	)
@@ -195,4 +196,61 @@ func TestQueryPoolsRawAndUsableCapacity(t *testing.T) {
 			t.Errorf("capacity_note = %q, want RAIDZ parity and usable explanation", note)
 		}
 	})
+}
+
+// utilization_pct and capacity_warning stay on the raw pool basis
+// (allocated / (allocated + free)), as in the system summary, while the
+// usable basis is reported separately as usable_utilization_pct.
+func TestPoolCapacityDetailsUtilizationBasis(t *testing.T) {
+	const (
+		allocated = int64(80 << 30)
+		free      = int64(20 << 30)
+		dsUsed    = int64(10 << 30)
+		dsAvail   = int64(90 << 30)
+	)
+	pool := map[string]interface{}{
+		"name": "tank", "status": "ONLINE", "healthy": true,
+		"size": float64(allocated + free), "allocated": float64(allocated), "free": float64(free),
+		"topology": map[string]interface{}{"data": []interface{}{}},
+	}
+	rows := []interface{}{
+		map[string]interface{}{
+			"name": "tank", "type": "FILESYSTEM", "pool": "tank", "encrypted": false,
+			"used":      map[string]interface{}{"parsed": float64(dsUsed), "value": "10G"},
+			"available": map[string]interface{}{"parsed": float64(dsAvail), "value": "90G"},
+		},
+	}
+	fake := &fakeMiddleware{
+		results: map[string]interface{}{"pool.query": []interface{}{pool}},
+		handle: func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+			if method != "pool.dataset.query" {
+				return nil, nil, false
+			}
+			return datasetQueryLikeMiddleware(t, params, rows), nil, true
+		},
+	}
+	r := capacityDetailsRegistry(t, fake)
+	out, err := r.CallTool(t.Context(), "get_pool_capacity_details", map[string]interface{}{"pool_name": "tank"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tank, ok := findPool(decode(t, out), "tank")
+	if !ok {
+		t.Fatalf("missing tank: %s", out)
+	}
+	capMap, _ := tank["capacity"].(map[string]interface{})
+	if got, _ := capMap["utilization_pct"].(float64); math.Abs(got-80) > 1e-9 {
+		t.Errorf("utilization_pct = %v, want 80 (raw basis)", capMap["utilization_pct"])
+	}
+	if got, _ := capMap["usable_utilization_pct"].(float64); math.Abs(got-10) > 1e-9 {
+		t.Errorf("usable_utilization_pct = %v, want 10", capMap["usable_utilization_pct"])
+	}
+	for k, want := range map[string]int64{"total_bytes": allocated + free, "used_bytes": allocated, "available_bytes": free} {
+		if capMap[k] != float64(want) {
+			t.Errorf("%s = %v, want %d", k, capMap[k], want)
+		}
+	}
+	if w := tank["capacity_warning"]; w != "warning" {
+		t.Errorf("capacity_warning = %v, want warning (raw 80%%, not usable 10%%)", w)
+	}
 }

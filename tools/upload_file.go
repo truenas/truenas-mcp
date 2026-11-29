@@ -465,6 +465,7 @@ func (r *Registry) planUpload(ctx context.Context, client *truenas.Client, args 
 		),
 		Result: map[string]interface{}{
 			"source": src, "dataset": fs.Source, "available": fs.Avail, "credit": credit,
+			"existed": exists,
 		},
 	}, nil
 }
@@ -762,6 +763,16 @@ func (r *Registry) runUpload(ctx context.Context, client *truenas.Client, args m
 			return res, fmt.Errorf("%s; nothing was written to %s", boundedErr(err), target)
 		}
 		if partialSize, sizeKnown, exists := partialUploadDetail(client, target); exists {
+			// With overwrite=true an early failure can leave the original file
+			// untouched (filesystem.put only truncates once its job opens the
+			// file), so never suggest removing a file that existed before.
+			if existed, _ := again.Result["existed"].(bool); existed {
+				now := ""
+				if sizeKnown {
+					now = fmt.Sprintf(" (now %s, %d bytes)", formatBytes(partialSize), partialSize)
+				}
+				return res, fmt.Errorf("%s after %s of %s were sent; %s existed before the upload and may be unchanged or partly overwritten%s. Verify it, for example by comparing its size with the expected %s (%d bytes), or retry the upload", boundedErr(err), formatBytes(sent.Load()), formatBytes(res.size), target, now, formatBytes(res.size), res.size)
+			}
 			if sizeKnown {
 				return res, fmt.Errorf("%s after %s of %s were sent; %s was left on TrueNAS (%s, %d bytes) and may be partly written — remove it or retry with overwrite=true", boundedErr(err), formatBytes(sent.Load()), formatBytes(res.size), target, formatBytes(partialSize), partialSize)
 			}

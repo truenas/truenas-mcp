@@ -955,3 +955,45 @@ func TestTokenCheckinPersistsLastChangeOnCheckingInInstance(t *testing.T) {
 		t.Errorf("ownsWaitingChange() = true after completed token check-in, want false")
 	}
 }
+
+// A different change on the checking-in instance that happens to share the
+// token change's CommittedAt must not be marked checked_in in its place: the
+// nonces differ, so the token change is stored as last_change.
+func TestTokenCheckinSameCommitTimeDifferentNonce(t *testing.T) {
+	withFastProbe(t)
+	r1, sim, fake1 := netRegistry(t)
+	dhcpMigrationSim(sim)
+	dropCommitAndRefuse(fake1)
+
+	out, err := r1.CallTool(t.Context(), "update_network_interface", approve(t, r1, "update_network_interface", migrationArgs()))
+	if err != nil {
+		t.Fatalf("update_network_interface: %v", err)
+	}
+	tok, _ := decode(t, out)["checkin_token"].(string)
+	tokenChange := r1.netChangeCopy()
+	if tok == "" || tokenChange == nil {
+		t.Fatalf("missing checkin_token or committed change: %s", out)
+	}
+
+	r2, _ := netRegistryForSim(t, sim, "192.0.2.32")
+	other := *tokenChange
+	// The token carries CommittedAt in whole seconds.
+	other.CommittedAt = time.Unix(tokenChange.CommittedAt.Unix(), 0).UTC()
+	other.Interface = "other0"
+	other.CheckinNonce = "a-different-nonce"
+	other.CheckinToken = ""
+	other.Outcome = "checked_in"
+	other.Verified = true
+	r2.setNetChange(&other)
+
+	if _, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": tok}); err != nil {
+		t.Fatalf("checkin_network_changes: %v", err)
+	}
+	got := r2.netChangeCopy()
+	if got == nil || got.Interface != tokenChange.Interface || got.CheckinNonce != tokenChange.CheckinNonce || got.Outcome != "checked_in" {
+		t.Fatalf("last_change = %+v, want the token change (%s) checked_in", got, tokenChange.Interface)
+	}
+	if got.CheckinToken != "" {
+		t.Errorf("stored last_change keeps the check-in token")
+	}
+}

@@ -511,38 +511,42 @@ func calculatePoolCapacity(pool map[string]interface{}) map[string]interface{} {
 		capacity["pool_name"] = name
 	}
 
-	rawSize, hasRawSize := poolNonNegInt64(pool, "size")
-	if !hasRawSize {
-		// Fall back to data vdev stats when pool.size is absent.
-		if topology, ok := pool["topology"].(map[string]interface{}); ok {
-			if data, ok := topology["data"].([]interface{}); ok && len(data) > 0 {
-				var totalBytes int64
-				for _, vdevRaw := range data {
-					if vdev, ok := vdevRaw.(map[string]interface{}); ok {
-						if stats, ok := vdev["stats"].(map[string]interface{}); ok {
-							if size, ok := stats["size"].(float64); ok && size > 0 {
-								totalBytes += int64(size)
-							}
+	// Sum of data vdev sizes, the fallback for pool.size and the legacy
+	// total_bytes when allocated/free are absent.
+	var topoSum int64
+	if topology, ok := pool["topology"].(map[string]interface{}); ok {
+		if data, ok := topology["data"].([]interface{}); ok {
+			for _, vdevRaw := range data {
+				if vdev, ok := vdevRaw.(map[string]interface{}); ok {
+					if stats, ok := vdev["stats"].(map[string]interface{}); ok {
+						if size, ok := stats["size"].(float64); ok && size > 0 {
+							topoSum += int64(size)
 						}
 					}
 				}
-				if totalBytes > 0 {
-					rawSize = totalBytes
-					hasRawSize = true
-				}
 			}
 		}
+	}
+	if topoSum > 0 {
+		capacity["total_bytes"] = topoSum
+	}
+
+	rawSize, hasRawSize := poolNonNegInt64(pool, "size")
+	if !hasRawSize && topoSum > 0 {
+		rawSize, hasRawSize = topoSum, true
 	}
 
 	alloc, hasAlloc := poolNonNegInt64(pool, "allocated")
 	if hasAlloc {
 		capacity["raw_allocated_bytes"] = alloc
+		capacity["used_bytes"] = alloc
 		capacity["raw_allocated"] = formatBytes(alloc)
 	}
 
 	free, hasFree := poolNonNegInt64(pool, "free")
 	if hasFree {
 		capacity["raw_free_bytes"] = free
+		capacity["available_bytes"] = free
 		capacity["raw_free"] = formatBytes(free)
 	}
 
@@ -553,6 +557,7 @@ func calculatePoolCapacity(pool map[string]interface{}) map[string]interface{} {
 			hasRawSize = true
 		}
 		if total > 0 {
+			capacity["total_bytes"] = total
 			utilPct := (float64(alloc) / float64(total)) * 100
 			capacity["raw_utilization_pct"] = utilPct
 			capacity["utilization_pct"] = utilPct

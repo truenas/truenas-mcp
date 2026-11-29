@@ -818,7 +818,7 @@ func planInstallApp(ctx context.Context, client *truenas.Client, args map[string
 	if err != nil {
 		return nil, combineAppsPoolErr(appsNoPool, err)
 	}
-	datasetPaths, missing, err := checkAppHostPathStorage(ctx, client, schema, values)
+	datasetPaths, missing, overlapWarnings, err := checkAppHostPathStorage(ctx, client, schema, values)
 	if err != nil {
 		return nil, combineAppsPoolErr(appsNoPool, fmt.Errorf("storage validation failed: %v", err))
 	}
@@ -914,9 +914,9 @@ func planInstallApp(ctx context.Context, client *truenas.Client, args map[string
 			Target:      appCreateMethod,
 			Details:     details,
 		}},
-		Warnings: []string{
+		Warnings: append([]string{
 			"App will use host-path volumes (not ix-volumes) as configured.",
-		},
+		}, overlapWarnings...),
 		Blocked: blocked,
 		Requirements: &Requirements{
 			Conditions: []string{
@@ -1591,35 +1591,45 @@ type slotHostPath struct {
 	slot   string
 	path   string
 	isFile bool
+	// unchanged marks an update_app slot whose location matches the current
+	// config; overlaps between two unchanged slots are not reported.
+	unchanged bool
 }
 
 // checkHostPathOverlaps refuses configurations where two storage slots resolve
-// to the same host path, or where one directory volume slot is nested inside
-// another. File slots (hostpathfile, or a hostpath that resolved to a file
-// inside an existing dataset) may live inside a directory volume, though two
-// slots pointing to the exact same path are still refused.
-func checkHostPathOverlaps(entries []slotHostPath) error {
-	var problems []string
+// to the same host path, and returns a warning for each directory volume slot
+// nested inside another (the middleware allows nesting). File slots
+// (hostpathfile, or a hostpath that resolved to a file inside an existing
+// dataset) may live inside a directory volume without a warning. Pairs where
+// both slots are unchanged from the current config are skipped. Paths are
+// compared as cleaned strings; symlinks are not resolved.
+func checkHostPathOverlaps(entries []slotHostPath) ([]string, error) {
+	var problems, warnings []string
 	for i := 0; i < len(entries); i++ {
 		a := entries[i]
 		pa := path.Clean(a.path)
 		for j := i + 1; j < len(entries); j++ {
 			b := entries[j]
+			if a.unchanged && b.unchanged {
+				continue
+			}
 			pb := path.Clean(b.path)
+			inner, outer, pi, po := b, a, pb, pa
+			if strings.HasPrefix(pa, pb+"/") {
+				inner, outer, pi, po = a, b, pa, pb
+			}
 			switch {
 			case pa == pb:
 				problems = append(problems, fmt.Sprintf("storage slots %s and %s use the same host path %s; each volume must use its own path", a.slot, b.slot, pa))
-			case !a.isFile && !b.isFile && strings.HasPrefix(pb, pa+"/"):
-				problems = append(problems, fmt.Sprintf("storage slot %s (%s) is nested inside %s (%s); use separate non-overlapping paths", b.slot, pb, a.slot, pa))
-			case !a.isFile && !b.isFile && strings.HasPrefix(pa, pb+"/"):
-				problems = append(problems, fmt.Sprintf("storage slot %s (%s) is nested inside %s (%s); use separate non-overlapping paths", a.slot, pa, b.slot, pb))
+			case !a.isFile && !b.isFile && strings.HasPrefix(pi, po+"/"):
+				warnings = append(warnings, fmt.Sprintf("storage slot %s (%s) is nested inside %s (%s); the app will see the same files through both volumes", inner.slot, pi, outer.slot, po))
 			}
 		}
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("%s", strings.Join(problems, "; "))
+		return nil, fmt.Errorf("%s", strings.Join(problems, "; "))
 	}
-	return nil
+	return warnings, nil
 }
 
 // effectiveHostPath returns the active host path of a host_path storage entry
@@ -1648,42 +1658,43 @@ func effectiveHostPath(entry map[string]interface{}) (string, bool) {
 
 // checkAppHostPathStorage is the storage check for install_app (and its dry
 // run). It requires every schema storage entry to be present as type
-// host_path with a cleaned path under /mnt/<pool>/, refuses duplicate or
-// nested volume paths across slots, then reports which datasets are missing.
-// update_app uses prepareUpdateAppStorage.
-func checkAppHostPathStorage(ctx context.Context, client *truenas.Client, schema, values map[string]interface{}) ([]string, []string, error) {
+// host_path with a cleaned path under /mnt/<pool>/, refuses duplicate volume
+// paths across slots (nested ones are returned as warnings), then reports
+// which datasets are missing. update_app uses prepareUpdateAppStorage.
+func checkAppHostPathStorage(ctx context.Context, client *truenas.Client, schema, values map[string]interface{}) ([]string, []string, []string, error) {
 	if values == nil {
-		return nil, nil, fmt.Errorf("values parameter is required")
+		return nil, nil, nil, fmt.Errorf("values parameter is required")
 	}
 	if schema == nil {
-		return nil, nil, fmt.Errorf("app schema is required to enforce host_path storage")
+		return nil, nil, nil, fmt.Errorf("app schema is required to enforce host_path storage")
 	}
 	pools, err := listPoolNames(ctx, client)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	slots, err := collectStorageSlots(schema)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var collected []string
 	var slotPaths []slotHostPath
 	for _, slot := range slots {
 		if err := collectSlotPaths(ctx, client, values, slot, pools, &collected, &slotPaths); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if err := validateStorageRecursive(values, "", pools); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	if err := checkHostPathOverlaps(slotPaths); err != nil {
-		return nil, nil, err
+	overlapWarnings, err := checkHostPathOverlaps(slotPaths)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	missing, err := verifyDatasetPathsExist(ctx, client, collected)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return collected, missing, nil
+	return collected, missing, overlapWarnings, nil
 }
 
 type storageLocationChange struct {
@@ -2197,7 +2208,8 @@ func prepareUpdateAppStorage(ctx context.Context, client *truenas.Client, schema
 		accessWarnings = append(accessWarnings, access...)
 	}
 
-	if err := checkHostPathOverlaps(slotPaths); err != nil {
+	overlapWarnings, err := checkHostPathOverlaps(slotPaths)
+	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 
@@ -2210,6 +2222,7 @@ func prepareUpdateAppStorage(ctx context.Context, client *truenas.Client, schema
 		warnings = append(warnings, formatStorageChangeLine(ch))
 	}
 	warnings = append(warnings, accessWarnings...)
+	warnings = append(warnings, overlapWarnings...)
 
 	missing, err := verifyDatasetPathsExist(ctx, client, collected)
 	if err != nil {
@@ -2268,9 +2281,10 @@ func inspectUpdateHostPathField(ctx context.Context, client *truenas.Client, val
 		}
 		if old != "" && old == p {
 			slotPaths = append(slotPaths, slotHostPath{
-				slot:   lv.loc,
-				path:   path.Clean(p),
-				isFile: slot.kind == "hostpathfile" || slot.kind == "hostpath",
+				slot:      lv.loc,
+				path:      path.Clean(p),
+				isFile:    slot.kind == "hostpathfile" || slot.kind == "hostpath",
+				unchanged: true,
 			})
 			continue
 		}
@@ -2329,7 +2343,7 @@ func inspectUpdateStorageList(values, current map[string]interface{}, slot stora
 			collected = append(collected, p)
 			slotPaths = append(slotPaths, slotHostPath{slot: loc, path: p})
 		} else if hp, ok := effectiveHostPath(entry); ok {
-			slotPaths = append(slotPaths, slotHostPath{slot: loc, path: hp})
+			slotPaths = append(slotPaths, slotHostPath{slot: loc, path: hp, unchanged: true})
 		}
 		access = append(access, acc...)
 	}
@@ -2372,7 +2386,7 @@ func inspectUpdateStorageEntry(values, current map[string]interface{}, slot stor
 		collected = append(collected, p)
 		slotPaths = append(slotPaths, slotHostPath{slot: slot.path, path: p})
 	} else if hp, ok := effectiveHostPath(entry); ok {
-		slotPaths = append(slotPaths, slotHostPath{slot: slot.path, path: hp})
+		slotPaths = append(slotPaths, slotHostPath{slot: slot.path, path: hp, unchanged: true})
 	}
 	return changes, collected, slotPaths, acc, nil
 }
