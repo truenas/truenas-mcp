@@ -484,31 +484,73 @@ with `migrate_connection: true` when the change drops this server's current
 connection address (for example switching a DHCP interface to a static IPv4
 address) and leaves at least one applied static IPv4 address on the same
 interface. When the connection drops during a migrating commit, the server
-does not wait to reconnect to the dropped address or roll back; it returns
+tries the original address for up to 5 seconds. If it answers, the change may
+not have applied, so the server verifies it as usual (rolling back on a
+mismatch). Otherwise it does not roll back; it returns
 `status: "awaiting_checkin"` with `migrating_connection: true`,
-`connection_dropped: true`, `new_addresses`, `rollback_at`, and a
-`checkin_token`. The preview warns that the session moves to the new address,
-notes gateway and DNS implications, and—when the dropped address and a new
-static IPv4 address share a subnet—warns about Linux `promote_secondaries=0`
-(deleting the subnet's current kernel primary in the same commit as adding a
-new address on that subnet can also remove the secondary address, recommending
-a two-commit flow where the old address is kept during the first commit and
-removed separately, with automatic rollback as the safety net).
+`connection_dropped: true`, `verified: false`, `new_addresses`, `rollback_at`,
+and a `checkin_token`. The preview warns that the session moves to the new
+address and notes gateway and DNS implications. When the dropped address and
+a new static IPv4 address share a subnet, it also warns that if
+`net.ipv4.conf.<interface>.promote_secondaries` is 0, removing the subnet's
+kernel-primary address can also remove the addresses the kernel holds as its
+secondaries on that subnet, and recommends a two-commit flow: keep the old
+address during the first commit and remove it separately, with automatic
+rollback as the safety net.
 
 Without a `checkin_token`, `checkin_network_changes` only checks in a change
 this server committed; a change waiting for check-in from elsewhere (for
 example the web UI) is refused so it must be checked in where it was made or
-reverted with `rollback_network_changes`. When a `checkin_token` returned by
-`update_network_interface` (or `get_pending_network_changes`) is passed to
-`checkin_network_changes`—including from a new server instance reconnected to
-the new IP—the server verifies that the token is well-formed, not expired, not
-already consumed on this instance, bound to the same TrueNAS system and
-interface, and that the live configured state matches the token's desired
-state before calling `interface.checkin`. As with `confirmation_token`, only
-the top-level `checkin_token` returned by the server is exempt from output
-redaction (it is still redacted in `--debug` logs and in nested fields), and
-the reply fails closed if the 100 KiB output cap would cut it. If nobody
-checks in before the timeout, TrueNAS still rolls back automatically.
+reverted with `rollback_network_changes`. A change from this server that was
+never verified after its commit (the connection dropped first) is re-read
+before a token-less check-in: reconnecting through the old address works
+exactly when the change did not apply, so if the configured state does not
+match the request, the check-in is refused and the pending change is rolled
+back with `interface.rollback` (a dry run only reports the refusal).
+
+When a `checkin_token` returned by `update_network_interface` (or
+`get_pending_network_changes`) is passed to `checkin_network_changes`,
+including from a new server instance reconnected to the new IP, the server
+verifies that the token's signature is valid, that it is not expired (the
+rollback time plus 30 seconds), not already used on this instance, bound to
+the same TrueNAS system (hostname, serial, product and the interface MAC
+address) and interface, and that the live configured state matches the
+token's desired state before calling `interface.checkin`.
+
+The token is signed with HMAC-SHA256 under a key derived (HKDF-SHA256, label
+`truenas-mcp checkin token v1`) from the API key the server is configured
+with. The key is never logged or returned by any tool. What this protects
+against:
+
+- **Accidental or foreign check-in.** A token is only accepted for a pending
+  change whose live configuration equals the one it was issued for, so it
+  cannot keep a different change, such as one being tested in the web UI.
+- **Forgery.** Everything in the token's payload can be read through tools,
+  but without the API key a valid signature cannot be made, so a token cannot
+  be built from those reads.
+- **Replay.** Each token is single-use on each server instance (its nonce is
+  remembered until it expires) and expires shortly after the rollback time.
+  Another instance with the same API key could still use a token once before
+  it expires, but only for a pending change with the same end state.
+
+It does not protect against someone who holds the API key: they can already
+call `interface.checkin` directly. Check-in also never changes configuration;
+it only keeps a pending change.
+
+**Multiple instances.** The instance that checks in must be configured with the
+same API key as the one that committed the change, for example the same key
+file copied to the instance reconnecting over the new address. An instance
+with a different key refuses the token and says that the same API key is
+required. Note that `truenas-mcp setup` creates a new key on each run (or
+resets an existing one with `--rotate`, which stops the old secret working),
+so two instances set up separately hold different keys; copy the key file
+instead of running setup again for the second instance.
+
+As with `confirmation_token`, only the top-level `checkin_token` returned by
+the server is exempt from output redaction (it is still redacted in `--debug`
+logs and in nested fields), and the reply fails closed if the 100 KiB output
+cap would cut it. If nobody checks in before the timeout, TrueNAS still rolls
+back automatically.
 
 The change is refused when interface changes are already pending (for
 example from the web UI), when that cannot be checked, when adding static

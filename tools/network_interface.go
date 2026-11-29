@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -46,6 +47,9 @@ const (
 // How long, how often and with what per-try timeout the server tries to
 // reach TrueNAS again after its connection dropped during a commit.
 var (
+	// migrationProbeBudget is how long the server tries the original
+	// address after a migrating commit dropped the session.
+	migrationProbeBudget = 5 * time.Second
 	networkProbeBudget   = 20 * time.Second
 	networkProbeInterval = time.Second
 	networkProbeTimeout  = 5 * time.Second
@@ -250,14 +254,25 @@ func settingDiffs(desired, actual ifaceSetting) []string {
 }
 
 const (
-	checkinTokenPrefix = "tnchk1."
+	// checkinTokenPrefix marks a signed (version 2) check-in token:
+	// prefix, base64url payload, ".", base64url HMAC-SHA256 tag.
+	checkinTokenPrefix = "tnchk2."
 	checkinNonceBytes  = 16
+	// checkinKeyLabel is the HKDF label of the check-in token signing key
+	// derived from the configured API key.
+	checkinKeyLabel = "truenas-mcp checkin token v1"
 )
 
+// errCheckinSignature is returned for a token whose signature does not
+// verify with this server's key.
+var errCheckinSignature = errors.New("checkin_token signature does not verify: it was altered, or it was issued by an MCP server configured with a different TrueNAS API key. " +
+	"Check in from a server instance configured with the same API key as the one that committed the change, or use rollback_network_changes to revert it; otherwise TrueNAS rolls it back when the window ends")
+
 // checkinTokenPayload is the bound payload carried in a cross-instance
-// check-in token. Any server instance connected to the same TrueNAS system
-// verifies system identity, interface configuration and expiry before
-// calling interface.checkin.
+// check-in token. It is signed with HMAC-SHA256 under a key derived from
+// the API key, so only a server configured with the same API key can mint
+// or verify it. That server also checks system identity, interface
+// configuration and expiry before calling interface.checkin.
 type checkinTokenPayload struct {
 	Version     int          `json:"v"`
 	SystemID    string       `json:"sys"`
@@ -269,14 +284,26 @@ type checkinTokenPayload struct {
 	Nonce       string       `json:"nonce"`
 }
 
-func mintCheckinToken(sysID, iface string, desired, previous ifaceSetting, committedAt, rollbackAt time.Time) (tok, nonce string, err error) {
+// checkinTokenMAC is the HMAC-SHA256 tag over the token prefix and its
+// encoded payload.
+func checkinTokenMAC(key []byte, encodedPayload string) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(checkinTokenPrefix))
+	m.Write([]byte(encodedPayload))
+	return m.Sum(nil)
+}
+
+func mintCheckinToken(key []byte, sysID, iface string, desired, previous ifaceSetting, committedAt, rollbackAt time.Time) (tok, nonce string, err error) {
+	if len(key) == 0 {
+		return "", "", errors.New("could not generate checkin token: no signing key (API key not set)")
+	}
 	buf := make([]byte, checkinNonceBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", "", fmt.Errorf("could not generate checkin token: %w", err)
 	}
 	nonce = hex.EncodeToString(buf)
 	payload := checkinTokenPayload{
-		Version:     1,
+		Version:     2,
 		SystemID:    sysID,
 		Interface:   iface,
 		Desired:     desired,
@@ -289,14 +316,33 @@ func mintCheckinToken(sysID, iface string, desired, previous ifaceSetting, commi
 	if err != nil {
 		return "", "", fmt.Errorf("could not encode checkin token: %w", err)
 	}
-	return checkinTokenPrefix + base64.RawURLEncoding.EncodeToString(raw), nonce, nil
+	enc := base64.RawURLEncoding.EncodeToString(raw)
+	return checkinTokenPrefix + enc + "." + base64.RawURLEncoding.EncodeToString(checkinTokenMAC(key, enc)), nonce, nil
 }
 
-func parseCheckinToken(tok string) (*checkinTokenPayload, error) {
+// parseCheckinToken checks the token's format and signature, then decodes
+// its payload. A signature that does not verify returns
+// errCheckinSignature; the payload is not read before the signature
+// checks out.
+func parseCheckinToken(key []byte, tok string) (*checkinTokenPayload, error) {
 	if !strings.HasPrefix(tok, checkinTokenPrefix) {
 		return nil, fmt.Errorf("unrecognized checkin_token format")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(tok, checkinTokenPrefix))
+	enc, sig, ok := strings.Cut(strings.TrimPrefix(tok, checkinTokenPrefix), ".")
+	if !ok || enc == "" || sig == "" {
+		return nil, fmt.Errorf("malformed checkin_token")
+	}
+	mac, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil || len(mac) != sha256.Size {
+		return nil, fmt.Errorf("malformed checkin_token signature")
+	}
+	if len(key) == 0 {
+		return nil, errCheckinSignature
+	}
+	if !hmac.Equal(mac, checkinTokenMAC(key, enc)) {
+		return nil, errCheckinSignature
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil {
 		return nil, fmt.Errorf("malformed checkin_token")
 	}
@@ -304,10 +350,15 @@ func parseCheckinToken(tok string) (*checkinTokenPayload, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("malformed checkin_token payload")
 	}
-	if p.Version != 1 || p.SystemID == "" || p.Interface == "" || p.Nonce == "" || p.ExpiresAt <= 0 {
+	if p.Version != 2 || p.SystemID == "" || p.Interface == "" || p.Nonce == "" || p.ExpiresAt <= 0 {
 		return nil, fmt.Errorf("incomplete checkin_token")
 	}
 	return &p, nil
+}
+
+// checkinKey is the check-in token signing key for client's API key.
+func checkinKey(client *truenas.Client) []byte {
+	return client.DeriveKey(checkinKeyLabel)
 }
 
 // readSystemIdentity returns a stable fingerprint of the connected TrueNAS
@@ -360,7 +411,12 @@ type networkChange struct {
 	RollbackAt  time.Time
 	// Outcome is awaiting_checkin, connection_lost, checked_in,
 	// rolled_back, changed_elsewhere, verification_failed or unknown.
-	Outcome      string
+	Outcome string
+	// Verified is set once the configured state was read back after the
+	// commit and matched Desired. An unverified change (the connection
+	// dropped before it could be read) is compared again before a
+	// token-less check-in.
+	Verified     bool
 	CheckinToken string
 	CheckinNonce string
 }
@@ -669,7 +725,7 @@ func (r *Registry) registerNetworkInterfaceTools() {
 				"(including the first saved alias) took effect before reporting `status` awaiting_checkin (with `remaining_seconds`, `rollback_at` and a `checkin_token`); if it does not match, pending changes are rolled back and an " +
 				"error is returned instead. Within the check-in window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call " +
 				"checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. By default, changes that would remove the address this server is connected through are refused; " +
-				"set `migrate_connection: true` to opt in when the new static configuration leaves at least one applied IPv4 address on the same interface, then reconnect to the new address and call `checkin_network_changes` with the returned `checkin_token` before `rollback_at`. " +
+				"set `migrate_connection: true` to opt in when the new static configuration leaves at least one applied IPv4 address on the same interface, then reconnect to the new address and call `checkin_network_changes` with the returned `checkin_token` (from an instance configured with the same API key) before `rollback_at`. " +
 				"If this server's connection drops unexpectedly during a non-migration commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface " +
 				"changes are pending. Only one change can be pending at a time.",
 			InputSchema: map[string]interface{}{
@@ -736,13 +792,15 @@ func (r *Registry) registerNetworkInterfaceTools() {
 				"rollback. Call it only after verifying the new configuration, and before `remaining_seconds` (60 by default) runs out. Refused when " +
 				"nothing is waiting for check-in, including changes that are only staged, and when the waiting change was not committed by this server " +
 				"(for example one made in the web UI) unless the matching `checkin_token` returned by update_network_interface is provided from an instance " +
-				"connected to the same TrueNAS system. A successful call also shows that this server can still reach TrueNAS over the new configuration.",
+				"connected to the same TrueNAS system and configured with the same API key (the token is signed with a key derived from it). A change from this server " +
+				"that could not be verified after its commit (the connection dropped) is re-read first; if it does not match the request it is refused and rolled back. " +
+				"A successful call also shows that this server can still reach TrueNAS over the new configuration.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"checkin_token": map[string]interface{}{
 						"type":        "string",
-						"description": "Optional: check-in token returned by update_network_interface, allowing another server instance connected to the same TrueNAS system (for example over a migrated address) to check in that pending change",
+						"description": "Optional: check-in token returned by update_network_interface, allowing another server instance connected to the same TrueNAS system with the same API key (for example over a migrated address) to check in that pending change",
 					},
 					"dry_run": map[string]interface{}{
 						"type":        "boolean",
@@ -1174,12 +1232,12 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 				plan.Warnings = append(plan.Warnings, migrationNetworkWarnings(ctx, client, name, curDHCP, newDHCP, newStaticV4)...)
 				if oldP, newP, same := sameSubnetMigration(ip, applied, newStaticV4); same {
 					plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-						"Same-subnet primary/secondary risk: %s and %s are on the same subnet (%s). On Linux with promote_secondaries=0 (TrueNAS default), "+
-							"removing the subnet's current kernel primary (%s) in the same commit as adding a new address on that subnet can also remove the new address "+
-							"if it is installed as a secondary, leaving %s unreachable until automatic rollback after %d seconds. "+
-							"To avoid deleting the old primary in the same commit as adding the new address, keep the old address alongside the new one in a first commit and remove it in a second commit; "+
+						"Same-subnet primary/secondary risk: %s and %s are on the same subnet (%s). If net.ipv4.conf.%s.promote_secondaries is 0 on TrueNAS, "+
+							"removing the subnet's kernel-primary address (%s) can also remove the other addresses on that subnet that the kernel holds as its secondaries, "+
+							"which could leave %s unreachable until automatic rollback after %d seconds. "+
+							"To avoid removing the old primary in the same commit that adds the new address, keep the old address alongside the new one in a first commit and remove it in a second commit; "+
 							"otherwise keep a generous checkin_timeout_seconds and rely on automatic rollback as the safety net",
-						oldP, newP, oldP.Masked(), oldP, name, timeout))
+						oldP, newP, oldP.Masked(), name, oldP, name, timeout))
 				}
 			case migrateConn:
 				plan.Blocked = append(plan.Blocked, fmt.Sprintf(
@@ -1535,12 +1593,20 @@ func migrationNextSteps(newAddrs []string, remaining int) []string {
 	}
 }
 
-func (r *Registry) finishMigrationHandoff(change *networkChange, sysID string, newStaticV4 []string, left int) (string, error) {
-	tok, nonce, err := mintCheckinToken(sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt)
+// finishMigrationHandoff returns the migration reply when this server
+// cannot reach TrueNAS after a migrating commit: the change is recorded as
+// unverified (connection_lost), so checkin_network_changes without a token
+// re-reads and compares it before checking it in.
+func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sysID string, newStaticV4 []string, left int) (string, error) {
+	if left < 0 {
+		left = 0
+	}
+	tok, nonce, err := mintCheckinToken(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt)
 	if err != nil {
 		return "", err
 	}
 	change.Outcome = "connection_lost"
+	change.Verified = false
 	change.CheckinToken = tok
 	change.CheckinNonce = nonce
 	r.setNetChange(change)
@@ -1630,9 +1696,8 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		return "", replyError(msg, reply)
 	}
 
-	if commitErr != nil && migratingConn {
-		return r.finishMigrationHandoff(change, sysID, newStaticV4, timeout)
-	}
+	key := checkinKey(client)
+	secondsLeft := func() int { return int(time.Until(change.RollbackAt) / time.Second) }
 
 	reconnected := false
 	var remaining *int
@@ -1640,8 +1705,19 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		change.Outcome = "connection_lost"
 		r.setNetChange(change)
 		deadline := probeDeadline(timeout)
+		probeUntil := deadline
+		if migratingConn {
+			// A migrating commit is expected to drop the session for
+			// good. Try the original address briefly anyway: if it still
+			// answers, the change may not have applied, so verify it as
+			// usual instead of handing off an unverified change.
+			probeUntil = migrationProbeDeadline(timeout)
+		}
 		var reached bool
-		remaining, reached = probeCheckinWaiting(ctx, client, deadline)
+		remaining, reached = probeCheckinWaiting(ctx, client, probeUntil)
+		if !reached && migratingConn {
+			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
+		}
 		if !reached {
 			reply := map[string]interface{}{
 				"status":      "connection_lost",
@@ -1665,6 +1741,9 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 			var pending bool
 			var pendErr error
 			remaining, pending, pendErr = waitForCheckinTimer(ctx, client, deadline)
+			if remaining == nil && migratingConn && pendErr != nil && !errors.As(pendErr, &apiErr) {
+				return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
+			}
 			if remaining == nil {
 				outcome := "unknown"
 				msg := "The connection dropped during interface.commit. After reconnecting, interface changes are still pending but TrueNAS is not (yet) waiting for check-in, " +
@@ -1715,7 +1794,7 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	iface, readErr := queryInterface(ctx, client, name)
 	if readErr != nil {
 		if migratingConn && !errors.As(readErr, &apiErr) {
-			return r.finishMigrationHandoff(change, sysID, newStaticV4, left)
+			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, left)
 		}
 		rolledBack, rollbackNote := rollbackPending(ctx, client)
 		if rolledBack {
@@ -1772,7 +1851,8 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		return "", replyError(msg, reply)
 	}
 
-	tok, nonce, tokErr := mintCheckinToken(sysID, name, desired, previous, committedAt, change.RollbackAt)
+	change.Verified = true
+	tok, nonce, tokErr := mintCheckinToken(key, sysID, name, desired, previous, committedAt, change.RollbackAt)
 	if tokErr == nil {
 		change.CheckinToken = tok
 		change.CheckinNonce = nonce
@@ -1831,6 +1911,15 @@ func replyError(msg string, reply map[string]interface{}) error {
 // and never later than the check-in window.
 func probeDeadline(timeout int) time.Time {
 	budget := networkProbeBudget
+	if w := time.Duration(timeout) * time.Second; w < budget {
+		budget = w
+	}
+	return time.Now().Add(budget)
+}
+
+// migrationProbeDeadline is like probeDeadline with migrationProbeBudget.
+func migrationProbeDeadline(timeout int) time.Time {
+	budget := migrationProbeBudget
 	if w := time.Duration(timeout) * time.Second; w < budget {
 		budget = w
 	}
@@ -1902,7 +1991,10 @@ func (r *Registry) ownsWaitingChange() bool {
 // verifyCheckinToken validates a cross-instance check-in token against the
 // connected TrueNAS system, expiry window and pending interface configuration.
 func (r *Registry) verifyCheckinToken(ctx context.Context, client *truenas.Client, tok string) (*networkChange, time.Time, string) {
-	p, err := parseCheckinToken(tok)
+	p, err := parseCheckinToken(checkinKey(client), tok)
+	if errors.Is(err, errCheckinSignature) {
+		return nil, time.Time{}, err.Error()
+	}
 	if err != nil {
 		return nil, time.Time{}, fmt.Sprintf("invalid checkin_token: %v", err)
 	}
@@ -1993,9 +2085,81 @@ func (r *Registry) planCheckinNetworkChanges(ctx context.Context, client *truena
 		plan.Blocked = append(plan.Blocked, "the change waiting for check-in was not committed by this server (for example it was made in the web UI, committed by another server instance, or this server restarted since). "+
 			"This server only checks in its own changes unless given the checkin_token returned by update_network_interface: pass checkin_token, check it in where it was made, or use rollback_network_changes to revert it now; otherwise TrueNAS rolls it back when the window ends")
 	default:
+		if own := r.netChangeCopy(); own != nil && !own.Verified {
+			r.verifyOwnPendingChange(ctx, client, own, plan)
+			if len(plan.Blocked) > 0 {
+				return plan, nil
+			}
+		}
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf("%d seconds left before TrueNAS rolls back; after check-in there is no automatic rollback", *remaining))
 	}
 	return plan, nil
+}
+
+// verifyOwnPendingChange compares the live configured state with what an
+// unverified change from this server requested (its commit dropped the
+// connection before it could be read back). Reconnecting through the old
+// address works exactly when the change did not apply, so a token-less
+// check-in must not keep it unchecked. On a mismatch the plan is blocked
+// and records the differences; the handler then rolls the change back.
+func (r *Registry) verifyOwnPendingChange(ctx context.Context, client *truenas.Client, own *networkChange, plan *writePlan) {
+	iface, err := queryInterface(ctx, client, own.Interface)
+	if err != nil {
+		plan.Blocked = append(plan.Blocked, fmt.Sprintf("the change this server committed on %s was never verified (the connection dropped during the commit) and %s cannot be read now (%v); refusing to check in an unverified change. "+
+			"Call get_pending_network_changes and try again, or use rollback_network_changes; otherwise TrueNAS rolls it back when the window ends", own.Interface, own.Interface, err))
+		return
+	}
+	actual := ifaceSettingOf(iface)
+	if actual.equal(own.Desired) {
+		plan.Result["verified_own_change"] = true
+		if cs, ok := plan.CurrentState.(map[string]interface{}); ok {
+			cs["verified"] = "the configured state of " + own.Interface + " matches the requested change"
+		}
+		return
+	}
+	diffs := settingDiffs(own.Desired, actual)
+	plan.Blocked = append(plan.Blocked, fmt.Sprintf("the change waiting for check-in on %s does not match what this server requested (%s): the commit did not apply as requested. "+
+		"Refusing to check it in; when not a dry run, the pending change is rolled back with interface.rollback", own.Interface, strings.Join(diffs, "; ")))
+	plan.Result["own_mismatch"] = diffs
+	plan.Result["own_configured"] = actual
+	plan.Result["own_change"] = own
+}
+
+// refuseMismatchedOwnChange rolls back an unverified change from this
+// server whose configured state does not match the request, and returns
+// the refusal.
+func (r *Registry) refuseMismatchedOwnChange(ctx context.Context, client *truenas.Client, plan *writePlan) error {
+	diffs, _ := plan.Result["own_mismatch"].([]string)
+	actual, _ := plan.Result["own_configured"].(ifaceSetting)
+	own, _ := plan.Result["own_change"].(*networkChange)
+	rolledBack, rollbackNote := rollbackPending(ctx, client)
+	outcome := "verification_failed"
+	if rolledBack {
+		outcome = "rolled_back"
+	}
+	r.setNetOutcome(own.CommittedAt, outcome)
+	if own.CheckinNonce != "" {
+		r.markCheckinNonceUsed(own.CheckinNonce, own.RollbackAt.Add(checkinGrace))
+	}
+	reply := map[string]interface{}{
+		"status":      "verification_failed",
+		"executed":    false,
+		"checked_in":  false,
+		"interface":   own.Interface,
+		"requested":   own.Desired,
+		"configured":  actual,
+		"previous":    own.Previous,
+		"differences": diffs,
+		"rollback":    rollbackNote,
+		"message": fmt.Sprintf("Refused to check in: the change this server committed on %s was not verified after the connection dropped, and its configured state does not match the request (%s). %s.",
+			own.Interface, strings.Join(diffs, "; "), rollbackNote),
+	}
+	if iface, err := queryInterface(ctx, client, own.Interface); err == nil {
+		localIP, _ := websocketLocalIP(ctx, client)
+		reply["interface_now"] = interfaceView(iface, localIP)
+	}
+	msg := fmt.Sprintf("refused to check in the change on %s: it does not match the request (%s); %s", own.Interface, strings.Join(diffs, "; "), rollbackNote)
+	return replyError(msg, reply)
 }
 
 func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, client *truenas.Client, args map[string]interface{}) (string, error) {
@@ -2003,10 +2167,14 @@ func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, cl
 	if err != nil {
 		return "", err
 	}
+	dryRun, _ := args["dry_run"].(bool)
+	if _, mismatch := plan.Result["own_mismatch"]; mismatch && !dryRun {
+		return "", r.refuseMismatchedOwnChange(ctx, client, plan)
+	}
 	if err := plan.blockedReply(); err != nil {
 		return "", err
 	}
-	if dryRun, _ := args["dry_run"].(bool); dryRun {
+	if dryRun {
 		return plan.marshalDryRun()
 	}
 	if _, err := callPlan(ctx, client, plan); err != nil {

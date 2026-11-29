@@ -377,9 +377,12 @@ func callParams(t *testing.T, fake *fakeMiddleware, method string) [][]interface
 
 func withFastProbe(t *testing.T) {
 	t.Helper()
-	b, i, to := networkProbeBudget, networkProbeInterval, networkProbeTimeout
+	b, i, to, mb := networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget
 	networkProbeBudget, networkProbeInterval, networkProbeTimeout = 400*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { networkProbeBudget, networkProbeInterval, networkProbeTimeout = b, i, to })
+	migrationProbeBudget = 200 * time.Millisecond
+	t.Cleanup(func() {
+		networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget = b, i, to, mb
+	})
 }
 
 func TestNetworkToolClassification(t *testing.T) {
@@ -1924,13 +1927,19 @@ func TestRollbackPendingResults(t *testing.T) {
 // a different local IP address.
 func netRegistryForSim(t *testing.T, sim *netSim, localIP string) (*Registry, *fakeMiddleware) {
 	t.Helper()
+	return netRegistryForSimKey(t, sim, localIP, "1-testkey")
+}
+
+// netRegistryForSimKey is netRegistryForSim with the given API key.
+func netRegistryForSimKey(t *testing.T, sim *netSim, localIP, apiKey string) (*Registry, *fakeMiddleware) {
+	t.Helper()
 	fake := &fakeMiddleware{handle: func(method string, raw json.RawMessage) (interface{}, map[string]interface{}, bool) {
 		if method == "interface.websocket_local_ip" && localIP != "" {
 			return localIP, nil, true
 		}
 		return sim.handle(method, raw)
 	}}
-	client, _ := newFakeClientFrom(t, fake)
+	client, _ := newFakeClientFromKey(t, fake, apiKey)
 	return NewRegistry(client, nil), fake
 }
 
@@ -1964,7 +1973,7 @@ func TestNetworkInterfaceOneStepDHCPMigrationWithCrossInstanceCheckin(t *testing
 				"session will drop during interface.commit",
 				"checkin_token",
 				"Gateway and DNS after leaving DHCP",
-				"promote_secondaries=0",
+				"promote_secondaries is 0",
 			} {
 				if !strings.Contains(dryOut, want) {
 					t.Errorf("preview missing %q:\n%s", want, dryOut)
@@ -2069,7 +2078,7 @@ func TestNetworkInterfaceMigrationPreviewWarnings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dry_run failed: %v", err)
 		}
-		if strings.Contains(out, "promote_secondaries=0") {
+		if strings.Contains(out, "promote_secondaries") {
 			t.Errorf("unexpected same-subnet warning for different subnet:\n%s", out)
 		}
 		if !strings.Contains(out, "Saved IPv4 default gateway 192.0.2.1 is not inside the new static IPv4 subnet") {
@@ -2226,7 +2235,7 @@ func TestCheckinTokenValidation(t *testing.T) {
 	r2, fake2 := netRegistryForSim(t, sim, "192.0.2.32")
 
 	// Malformed token is refused.
-	for _, bad := range []string{"not-a-token", "tnchk1.!!!", "tnchk1.e30"} {
+	for _, bad := range []string{"not-a-token", "tnchk1.e30", "tnchk2.!!!", "tnchk2.e30", "tnchk2.e30.AAAA", "tnchk2.e30.!!!"} {
 		_, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": bad})
 		if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "invalid checkin_token") {
 			t.Errorf("bad token %q: %v", bad, body)
@@ -2239,7 +2248,7 @@ func TestCheckinTokenValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	expiredTok, _, err := mintCheckinToken(
-		sysID, "ens2",
+		checkinKey(r1.client), sysID, "ens2",
 		ifaceSetting{Aliases: []string{"192.0.2.32/24"}, IPv4DHCP: false},
 		ifaceSetting{Aliases: []string{}, IPv4DHCP: true},
 		time.Now().Add(-5*time.Minute),
