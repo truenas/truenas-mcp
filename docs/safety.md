@@ -474,10 +474,26 @@ the commit after the connection drops and arms the check-in timer only when
 the apply finishes, so while changes are pending without a timer the server
 keeps checking until the timer appears. If it does not appear within those
 20 seconds, the server reports `unknown` and rolls nothing back; call
-`get_pending_network_changes` to see the state. When nothing is pending any
-more, it reports the outcome it finds (for example `rolled_back`). If it
-cannot reconnect, it returns `connection_lost` with the rollback time:
-TrueNAS reverts the change without a check-in.
+`get_pending_network_changes` to see the state. If TrueNAS is still
+unreachable after those 20 seconds, the server keeps probing at a slower
+interval (every 5 seconds) until the pending change's rollback time plus the
+30-second grace (bounded by the call's context). When the system comes back
+and nothing is pending any more, it reports the outcome it finds (for example
+`rolled_back`, with a suggestion to retry, remove a secondary first, or split
+the change into two commits). If it still cannot reconnect, it returns
+`connection_lost` with the rollback time: TrueNAS reverts the change without
+a check-in.
+
+For any change (not only `migrate_connection: true`), if the preview sees that
+an IPv4 address being removed is the first applied address in its subnet in
+live `state.aliases` (Linux kernel order, primaries first) while another
+applied IPv4 address in the same subnet remains, it warns that if
+`net.ipv4.conf.<interface>.promote_secondaries` is 0 on TrueNAS, deleting the
+subnet's kernel-primary address can also delete its remaining secondaries and
+leave the system unreachable until the automatic rollback, suggesting a short
+`checkin_timeout_seconds`. The warning is stronger when the remaining
+secondary is this server's connected address (`interface.websocket_local_ip`).
+This is a warning only and does not refuse the change.
 
 `update_network_interface` also supports an opt-in one-step address migration
 with `migrate_connection: true` when the change drops this server's current

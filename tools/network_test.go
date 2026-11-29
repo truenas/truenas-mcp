@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -377,11 +378,13 @@ func callParams(t *testing.T, fake *fakeMiddleware, method string) [][]interface
 
 func withFastProbe(t *testing.T) {
 	t.Helper()
-	b, i, to, mb := networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget
+	b, i, to, mb, ri, rd := networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget, rollbackProbeInterval, rollbackProbeDeadline
 	networkProbeBudget, networkProbeInterval, networkProbeTimeout = 400*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond
 	migrationProbeBudget = 200 * time.Millisecond
+	rollbackProbeInterval = 100 * time.Millisecond
+	rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(300 * time.Millisecond) }
 	t.Cleanup(func() {
-		networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget = b, i, to, mb
+		networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget, rollbackProbeInterval, rollbackProbeDeadline = b, i, to, mb, ri, rd
 	})
 }
 
@@ -2515,6 +2518,297 @@ func TestNetworkInterfaceAliasOrderAndPrimaryAlias(t *testing.T) {
 		}
 		if decode(t, out)["status"] != "awaiting_checkin" {
 			t.Fatalf("reply = %s", out)
+		}
+	})
+}
+
+func TestNetworkInterfacePrimaryIPv4RemovalWarnings(t *testing.T) {
+	t.Run("removing kernel primary while connected via same-subnet secondary gives strong warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		// Saved DB order puts .32 first, while live applied (kernel) order
+		// still has .10 first as the subnet primary.
+		sim.mu.Lock()
+		sim.db["ens2"] = simIface{static: []string{"192.0.2.32/24", "192.0.2.10/24"}}
+		sim.applied["ens2"] = simIface{static: []string{"192.0.2.10/24", "192.0.2.32/24"}}
+		sim.localIP = "192.0.2.32"
+		sim.mu.Unlock()
+
+		args := map[string]interface{}{
+			"interface":               "ens2",
+			"remove_aliases":          []interface{}{"192.0.2.10/24"},
+			"checkin_timeout_seconds": 180.0,
+		}
+		out, err := dryNet(t, r, args)
+		if err != nil {
+			t.Fatalf("expected warning only, got error: %v", err)
+		}
+		preview := decode(t, out)
+		if preview["status"] == "blocked" {
+			t.Fatalf("expected warning only, got blocked: %s", out)
+		}
+		warnings := strings.Join(toStrings(preview["warnings"]), "\n")
+		for _, want := range []string{
+			"HIGH RISK",
+			"net.ipv4.conf.ens2.promote_secondaries is 0",
+			"192.0.2.10/24",
+			"192.0.2.32/24",
+			"connected address",
+			"unreachable",
+			"automatic rollback after 180 seconds",
+			"short checkin_timeout_seconds",
+		} {
+			if !strings.Contains(warnings, want) {
+				t.Errorf("strong warning missing %q:\n%s", want, warnings)
+			}
+		}
+
+		// Confirm it is warn-only and can still be executed when approved.
+		execOut, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatalf("approved call failed: %v", err)
+		}
+		if decode(t, execOut)["status"] != "awaiting_checkin" {
+			t.Fatalf("reply = %s", execOut)
+		}
+	})
+
+	t.Run("removing kernel primary with non-connected same-subnet secondary warns without HIGH RISK", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "192.0.2.32/24"}})
+		sim.setLocalIP("198.51.100.10") // connected via another interface/subnet
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":      "ens2",
+			"remove_aliases": []interface{}{"192.0.2.10/24"},
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		warnings := strings.Join(toStrings(decode(t, out)["warnings"]), "\n")
+		for _, want := range []string{
+			"net.ipv4.conf.ens2.promote_secondaries is 0",
+			"192.0.2.10/24",
+			"192.0.2.32/24",
+			"unreachable",
+			"automatic rollback",
+			"short checkin_timeout_seconds",
+		} {
+			if !strings.Contains(warnings, want) {
+				t.Errorf("warning missing %q:\n%s", want, warnings)
+			}
+		}
+		if strings.Contains(warnings, "HIGH RISK") || strings.Contains(warnings, "connected address") {
+			t.Errorf("non-connected remaining secondary should not get connected-address warning:\n%s", warnings)
+		}
+	})
+
+	t.Run("turning DHCP on while connected via same-subnet secondary gives strong warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "192.0.2.32/24"}, dhcpAddr: "192.0.2.50/24"})
+		sim.setLocalIP("192.0.2.32")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface": "ens2",
+			"ipv4_dhcp": true,
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		warnings := strings.Join(toStrings(decode(t, out)["warnings"]), "\n")
+		if !strings.Contains(warnings, "HIGH RISK") || !strings.Contains(warnings, "promote_secondaries is 0") {
+			t.Errorf("expected strong promote_secondaries warning when DHCP drops primary:\n%s", warnings)
+		}
+	})
+
+	t.Run("removing the secondary gives no promote_secondaries warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "192.0.2.32/24"}})
+		sim.setLocalIP("192.0.2.10")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":      "ens2",
+			"remove_aliases": []interface{}{"192.0.2.32/24"},
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		if strings.Contains(out, "promote_secondaries") {
+			t.Errorf("unexpected promote_secondaries warning when removing secondary:\n%s", out)
+		}
+	})
+
+	t.Run("removing a different-subnet IPv4 address gives no promote_secondaries warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "198.51.100.32/24"}})
+		sim.setLocalIP("198.51.100.32")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":      "ens2",
+			"remove_aliases": []interface{}{"192.0.2.10/24"},
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		if strings.Contains(out, "promote_secondaries") {
+			t.Errorf("unexpected promote_secondaries warning for different subnet:\n%s", out)
+		}
+	})
+
+	t.Run("removing an IPv6 address gives no promote_secondaries warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"2001:db8:1::10/64", "2001:db8:1::20/64"}})
+		sim.setLocalIP("2001:db8:1::20")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":      "ens2",
+			"remove_aliases": []interface{}{"2001:db8:1::10/64"},
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		if strings.Contains(out, "promote_secondaries") {
+			t.Errorf("unexpected promote_secondaries warning for IPv6:\n%s", out)
+		}
+	})
+
+	t.Run("migrate_connection on same subnet with applied secondary does not duplicate warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "192.0.2.32/24"}})
+		sim.setLocalIP("192.0.2.10")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":          "ens2",
+			"remove_aliases":     []interface{}{"192.0.2.10/24"},
+			"migrate_connection": true,
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		if n := strings.Count(out, "promote_secondaries"); n != 1 {
+			t.Errorf("promote_secondaries warning count = %d, want 1:\n%s", n, out)
+		}
+	})
+}
+
+func TestNetworkInterfaceConnectionDropUntilRollbackReportsRolledBack(t *testing.T) {
+	t.Run("default rollbackProbeDeadline adds checkinGrace", func(t *testing.T) {
+		t0 := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+		if got, want := rollbackProbeDeadline(t0), t0.Add(checkinGrace); !got.Equal(want) {
+			t.Errorf("rollbackProbeDeadline(%v) = %v, want %v", t0, got, want)
+		}
+	})
+
+	t.Run("simulated drop lasting until rollback ends with status rolled_back", func(t *testing.T) {
+		withFastProbe(t)
+		rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(2 * time.Second) }
+
+		r, sim, fake := netRegistry(t)
+		sim.mu.Lock()
+		sim.db["ens2"] = simIface{static: []string{"192.0.2.32/24", "192.0.2.10/24"}}
+		sim.applied["ens2"] = simIface{static: []string{"192.0.2.10/24", "192.0.2.32/24"}}
+		sim.localIP = "192.0.2.32"
+		sim.mu.Unlock()
+
+		dropped := make(chan struct{})
+		var dropOnce sync.Once
+		fake.drop = func(method string) bool {
+			if method == "interface.commit" {
+				hit := false
+				dropOnce.Do(func() {
+					fake.refuse.Store(true)
+					close(dropped)
+					hit = true
+				})
+				return hit
+			}
+			return false
+		}
+
+		// Keep the connection down past networkProbeBudget, then fire the
+		// simulator's automatic rollback and bring the connection back.
+		delay := networkProbeBudget + 150*time.Millisecond
+		done := make(chan struct{})
+		defer func() { <-done }()
+		go func() {
+			defer close(done)
+			select {
+			case <-dropped:
+			case <-t.Context().Done():
+				return
+			}
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-t.Context().Done():
+				return
+			}
+			sim.expire()
+			fake.refuse.Store(false)
+		}()
+
+		args := map[string]interface{}{
+			"interface":               "ens2",
+			"remove_aliases":          []interface{}{"192.0.2.10/24"},
+			"checkin_timeout_seconds": 60.0,
+		}
+		_, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		body := replyBody(t, err)
+		if body["status"] != "rolled_back" || body["executed"] != false || body["reconnected"] != true {
+			t.Fatalf("expected rolled_back after rollback recovery, got: %v", body)
+		}
+		msg, _ := body["message"].(string)
+		for _, want := range []string{"rolled the change back", "retry", "two commits"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("rolled_back message missing %q:\n%s", want, msg)
+			}
+		}
+		if body["interface_now"] == nil {
+			t.Errorf("expected interface_now in rolled_back reply: %v", body)
+		}
+		if c := r.netChangeCopy(); c == nil || c.Outcome != "rolled_back" {
+			t.Errorf("last change = %+v, want outcome rolled_back", c)
+		}
+		if got := sim.dbAliases("ens2"); len(got) != 2 {
+			t.Errorf("ens2 aliases after rollback = %v, want both restored", got)
+		}
+
+		out, err := r.CallTool(t.Context(), "get_pending_network_changes", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := decode(t, out); m["state"] != "none" || m["last_change"].(map[string]interface{})["outcome"] != "rolled_back" {
+			t.Errorf("get_pending_network_changes = %s", out)
+		}
+	})
+
+	t.Run("context cancellation bounds slow probing and returns connection_lost", func(t *testing.T) {
+		withFastProbe(t)
+		rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(30 * time.Second) }
+
+		r, _, fake := netRegistry(t)
+		fake.drop = func(method string) bool {
+			if method == "interface.commit" {
+				fake.refuse.Store(true)
+				return true
+			}
+			return false
+		}
+
+		args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+		approved := approve(t, r, "update_network_interface", args)
+		ctx, cancel := context.WithTimeout(t.Context(), networkProbeBudget+150*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := r.CallTool(ctx, "update_network_interface", approved)
+		elapsed := time.Since(start)
+		body := replyBody(t, err)
+		if body["status"] != "connection_lost" || body["rollback_at"] == nil {
+			t.Fatalf("expected connection_lost on context cancel, got: %v", body)
+		}
+		if elapsed > 5*time.Second {
+			t.Errorf("slow probing ignored context cancellation (took %v)", elapsed)
 		}
 	})
 }

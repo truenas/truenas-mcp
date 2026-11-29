@@ -49,10 +49,16 @@ const (
 var (
 	// migrationProbeBudget is how long the server tries the original
 	// address after a migrating commit dropped the session.
-	migrationProbeBudget = 5 * time.Second
-	networkProbeBudget   = 20 * time.Second
-	networkProbeInterval = time.Second
-	networkProbeTimeout  = 5 * time.Second
+	migrationProbeBudget  = 5 * time.Second
+	networkProbeBudget    = 20 * time.Second
+	networkProbeInterval  = time.Second
+	networkProbeTimeout   = 5 * time.Second
+	rollbackProbeInterval = 5 * time.Second
+	// rollbackProbeDeadline returns when slow probing for an automatic
+	// rollback stops after networkProbeBudget is spent.
+	rollbackProbeDeadline = func(rollbackAt time.Time) time.Time {
+		return rollbackAt.Add(checkinGrace)
+	}
 )
 
 type ifaceAlias struct {
@@ -726,7 +732,7 @@ func (r *Registry) registerNetworkInterfaceTools() {
 				"error is returned instead. Within the check-in window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call " +
 				"checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. By default, changes that would remove the address this server is connected through are refused; " +
 				"set `migrate_connection: true` to opt in when the new static configuration leaves at least one applied IPv4 address on the same interface, then reconnect to the new address and call `checkin_network_changes` with the returned `checkin_token` (from an instance configured with the same API key) before `rollback_at`. " +
-				"If this server's connection drops unexpectedly during a non-migration commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface " +
+				"If this server's connection drops unexpectedly during a non-migration commit it reconnects and reports the state, continuing to probe slowly until the rollback window ends so a drop that recovers on automatic rollback reports `rolled_back`; if it still cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface " +
 				"changes are pending. Only one change can be pending at a time.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
@@ -1207,9 +1213,11 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	}
 
 	migratingConn := false
+	var migratedSubnet netip.Prefix
 	newStaticV4 := appliedStaticIPv4(next, newDHCP)
 	localAddr, localParseErr := netip.ParseAddr(localIP)
 	localAddr = localAddr.Unmap().WithZone("")
+	var knownLocal netip.Addr
 	if localErr != nil || localIP == "" || localParseErr != nil {
 		if len(removed) > 0 || newDHCP != curDHCP || (curAuto && !newAuto) {
 			plan.Blocked = append(plan.Blocked, fmt.Sprintf("could not tell which TrueNAS address this server is connected to, and this change removes or replaces addresses on %s: "+
@@ -1218,6 +1226,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 			plan.Warnings = append(plan.Warnings, "Could not tell which TrueNAS address this server is connected to; if the change removes it, the connection drops and TrueNAS rolls back after the window")
 		}
 	} else if ip := localAddr; ifaceHasAddr(iface, ip) {
+		knownLocal = ip
 		if !addrRemains(ip, next, applied, current, newAuto, newDHCP) {
 			switch {
 			case migrateConn && len(newStaticV4) > 0:
@@ -1231,13 +1240,8 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 					ip, name, strings.Join(newCIDRs, ", "), newStaticV4[0].Address, timeout))
 				plan.Warnings = append(plan.Warnings, migrationNetworkWarnings(ctx, client, name, curDHCP, newDHCP, newStaticV4)...)
 				if oldP, newP, same := sameSubnetMigration(ip, applied, newStaticV4); same {
-					plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-						"Same-subnet primary/secondary risk: %s and %s are on the same subnet (%s). If net.ipv4.conf.%s.promote_secondaries is 0 on TrueNAS, "+
-							"removing the subnet's kernel-primary address (%s) can also remove the other addresses on that subnet that the kernel holds as its secondaries, "+
-							"which could leave %s unreachable until automatic rollback after %d seconds. "+
-							"To avoid removing the old primary in the same commit that adds the new address, keep the old address alongside the new one in a first commit and remove it in a second commit; "+
-							"otherwise keep a generous checkin_timeout_seconds and rely on automatic rollback as the safety net",
-						oldP, newP, oldP.Masked(), name, oldP, name, timeout))
+					migratedSubnet = oldP.Masked()
+					plan.Warnings = append(plan.Warnings, promoteSecondariesWarning(name, oldP, migratedSubnet, []string{newP.String()}, timeout, true, ""))
 				}
 			case migrateConn:
 				plan.Blocked = append(plan.Blocked, fmt.Sprintf(
@@ -1259,6 +1263,14 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf("This server's connection uses %s on %s. The commit reconfigures the interface and the connection may drop briefly; "+
 				"if it does not come back, TrueNAS rolls back after %d seconds", ip, name, timeout))
 		}
+	} else {
+		knownLocal = localAddr
+	}
+	for _, risk := range primaryIPv4RemovalRisks(applied, next, current, newDHCP, knownLocal) {
+		if migratedSubnet.IsValid() && risk.subnet == migratedSubnet {
+			continue
+		}
+		plan.Warnings = append(plan.Warnings, promoteSecondariesWarning(name, risk.primary, risk.subnet, risk.remaining, timeout, false, risk.connectedAddr))
 	}
 	if len(next) == 0 && !newAuto && !newDHCP {
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf("%s is left with no static address, no DHCP and no IPv6 autoconfiguration", name))
@@ -1369,6 +1381,137 @@ func sameSubnetMigration(dropped netip.Addr, applied, newStaticV4 []ifaceAlias) 
 		}
 	}
 	return netip.Prefix{}, netip.Prefix{}, false
+}
+
+type primaryRemovalRisk struct {
+	primary       netip.Prefix
+	subnet        netip.Prefix
+	remaining     []string
+	connectedAddr string
+}
+
+// appliedIPv4Remains reports whether an applied IPv4 alias stays on the
+// interface with the same address and prefix length after the change.
+func appliedIPv4Remains(a ifaceAlias, next, applied, current []ifaceAlias, ipv4DHCP bool) bool {
+	addr, ok := a.addr()
+	if !ok || !addr.Is4() {
+		return false
+	}
+	for i, n := range next {
+		if i == 0 && ipv4DHCP {
+			continue
+		}
+		if sameIfaceAddr(n, addr) {
+			return n.Netmask == a.Netmask
+		}
+	}
+	for _, c := range current {
+		if sameIfaceAddr(c, addr) {
+			return false
+		}
+	}
+	for _, ap := range applied {
+		if sameIfaceAddr(ap, addr) {
+			return ipv4DHCP
+		}
+	}
+	return false
+}
+
+// primaryIPv4RemovalRisks inspects applied addresses in kernel order
+// (state.aliases, primaries first) and reports each IPv4 subnet whose first
+// applied address is removed by this change while at least one other applied
+// IPv4 address in the same subnet remains.
+func primaryIPv4RemovalRisks(applied, next, current []ifaceAlias, newDHCP bool, localAddr netip.Addr) []primaryRemovalRisk {
+	type subnetEntry struct {
+		primary       ifaceAlias
+		primaryPrefix netip.Prefix
+		secondaries   []ifaceAlias
+	}
+	var order []netip.Prefix
+	bySubnet := map[netip.Prefix]*subnetEntry{}
+	for _, a := range applied {
+		p, ok := a.prefix()
+		if !ok || !p.Addr().Is4() {
+			continue
+		}
+		sub := p.Masked()
+		entry, exists := bySubnet[sub]
+		if !exists {
+			order = append(order, sub)
+			bySubnet[sub] = &subnetEntry{primary: a, primaryPrefix: p}
+			continue
+		}
+		if sameIfaceAddr(a, entry.primaryPrefix.Addr()) {
+			continue
+		}
+		entry.secondaries = append(entry.secondaries, a)
+	}
+	var risks []primaryRemovalRisk
+	for _, sub := range order {
+		entry := bySubnet[sub]
+		if appliedIPv4Remains(entry.primary, next, applied, current, newDHCP) {
+			continue
+		}
+		var rem []string
+		connected := ""
+		for _, sec := range entry.secondaries {
+			if !appliedIPv4Remains(sec, next, applied, current, newDHCP) {
+				continue
+			}
+			cidr := sec.cidr()
+			rem = append(rem, cidr)
+			if localAddr.IsValid() && sameIfaceAddr(sec, localAddr) {
+				connected = cidr
+			}
+		}
+		if len(rem) == 0 {
+			continue
+		}
+		risks = append(risks, primaryRemovalRisk{
+			primary:       entry.primaryPrefix,
+			subnet:        sub,
+			remaining:     rem,
+			connectedAddr: connected,
+		})
+	}
+	return risks
+}
+
+// promoteSecondariesWarning formats the conditional warning when removing a
+// subnet's kernel-primary IPv4 address while another address on that subnet
+// remains (or is added during a same-subnet migration).
+func promoteSecondariesWarning(ifaceName string, primary, subnet netip.Prefix, otherAddrs []string, timeout int, migrating bool, connectedAddr string) string {
+	others := strings.Join(otherAddrs, ", ")
+	core := fmt.Sprintf(
+		"If net.ipv4.conf.%s.promote_secondaries is 0 on TrueNAS, removing the subnet's kernel-primary address (%s) can also remove the other addresses on that subnet that the kernel holds as its secondaries",
+		ifaceName, primary,
+	)
+	switch {
+	case migrating:
+		return fmt.Sprintf(
+			"Same-subnet primary/secondary risk: %s and %s are on the same subnet (%s). %s, "+
+				"which could leave %s unreachable until automatic rollback after %d seconds. "+
+				"To avoid removing the old primary in the same commit that adds the new address, keep the old address alongside the new one in a first commit and remove it in a second commit; "+
+				"otherwise keep a generous checkin_timeout_seconds and rely on automatic rollback as the safety net",
+			primary, others, subnet, core, ifaceName, timeout)
+	case connectedAddr != "":
+		remDesc := fmt.Sprintf("this server's connected address (%s) remains as a secondary on the same subnet", connectedAddr)
+		if len(otherAddrs) > 1 {
+			remDesc = fmt.Sprintf("remaining secondary addresses on the same subnet (%s) include this server's connected address (%s)", others, connectedAddr)
+		}
+		return fmt.Sprintf(
+			"HIGH RISK (same-subnet primary/secondary): %s is the first applied (kernel-primary) IPv4 address on %s (%s), while %s. %s, "+
+				"dropping this connection and leaving the system unreachable until the automatic rollback after %d seconds. "+
+				"Use a short checkin_timeout_seconds (for example 30-60 seconds) so automatic rollback recovers quickly if the connection drops",
+			primary, ifaceName, subnet, remDesc, core, timeout)
+	default:
+		return fmt.Sprintf(
+			"Same-subnet primary/secondary risk: %s is the first applied (kernel-primary) IPv4 address on %s (%s), while %s remains on the same subnet. %s, "+
+				"which may leave the system unreachable on %s until the automatic rollback after %d seconds. "+
+				"Consider a short checkin_timeout_seconds so automatic rollback recovers quickly if the remaining address is dropped",
+			primary, ifaceName, subnet, others, core, others, timeout)
+	}
 }
 
 // migrationNetworkWarnings reports gateway and DNS implications when
@@ -1718,6 +1861,18 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		if !reached && migratingConn {
 			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
 		}
+		slowProbed := false
+		var slowDeadline time.Time
+		if !reached {
+			// Keep probing slowly until the rollback window plus grace so a
+			// drop that recovers on automatic rollback reports rolled_back
+			// instead of an open-ended connection_lost.
+			slowDeadline = rollbackProbeDeadline(change.RollbackAt)
+			if ctx.Err() == nil && time.Now().Before(slowDeadline) {
+				slowProbed = true
+				remaining, reached = probeCheckinWaitingSlow(ctx, client, slowDeadline, rollbackProbeInterval)
+			}
+		}
 		if !reached {
 			reply := map[string]interface{}{
 				"status":      "connection_lost",
@@ -1740,7 +1895,11 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 			// never roll back here.
 			var pending bool
 			var pendErr error
-			remaining, pending, pendErr = waitForCheckinTimer(ctx, client, deadline)
+			if slowProbed {
+				remaining, pending, pendErr = waitForCheckinTimer(ctx, client, slowDeadline, rollbackProbeInterval)
+			} else {
+				remaining, pending, pendErr = waitForCheckinTimer(ctx, client, deadline, networkProbeInterval)
+			}
 			if remaining == nil && migratingConn && pendErr != nil && !errors.As(pendErr, &apiErr) {
 				return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
 			}
@@ -1749,11 +1908,19 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 				msg := "The connection dropped during interface.commit. After reconnecting, interface changes are still pending but TrueNAS is not (yet) waiting for check-in, " +
 					"so the commit may still be applying. Nothing was rolled back. Call get_pending_network_changes: if it shows awaiting_checkin, verify and check in or roll back; " +
 					"a committed change rolls back on its own when its window ends."
+				errSummary := "the outcome of interface.commit is " + outcome + " after the connection dropped; see get_pending_network_changes"
 				if pendErr != nil {
 					msg = "The connection dropped during interface.commit and the pending state could not be read after reconnecting (" + pendErr.Error() + "). Nothing was rolled back. Call get_pending_network_changes to see the state."
 				} else if !pending {
 					outcome = resolveOutcome(ctx, client, change)
-					msg = "The connection dropped during interface.commit. After reconnecting nothing is pending or waiting for check-in (outcome " + outcome + ")."
+					if outcome == "rolled_back" {
+						msg = "The connection to TrueNAS dropped during interface.commit; after reconnecting, TrueNAS had automatically rolled the change back and restored the previous configuration. " +
+							"You can retry the change (if removing a subnet's kernel-primary IPv4 address dropped a remaining secondary, retrying after rollback often succeeds, or remove the secondary first or use two commits)."
+						errSummary = "the connection dropped during interface.commit and TrueNAS rolled the change back; the previous configuration was restored"
+					} else {
+						msg = "The connection dropped during interface.commit. After reconnecting nothing is pending or waiting for check-in (outcome " + outcome + ")."
+						errSummary = "the outcome of interface.commit is " + outcome + " after the connection dropped; see get_pending_network_changes"
+					}
 				}
 				r.setNetOutcome(change.CommittedAt, outcome)
 				executed := interface{}("unknown")
@@ -1761,16 +1928,18 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 					executed = false
 				}
 				reply := map[string]interface{}{
-					"status":    outcome,
-					"executed":  executed,
-					"interface": name,
-					"error":     commitErr.Error(),
-					"message":   msg,
+					"status":      outcome,
+					"executed":    executed,
+					"reconnected": true,
+					"interface":   name,
+					"error":       commitErr.Error(),
+					"message":     msg,
 				}
 				if iface, err := queryInterface(ctx, client, name); err == nil {
-					reply["interface_now"] = interfaceView(iface, "")
+					localIP, _ := websocketLocalIP(ctx, client)
+					reply["interface_now"] = interfaceView(iface, localIP)
 				}
-				return "", replyError("the outcome of interface.commit is "+outcome+" after the connection dropped; see get_pending_network_changes", reply)
+				return "", replyError(errSummary, reply)
 			}
 		}
 		change.Outcome = "awaiting_checkin"
@@ -1947,11 +2116,40 @@ func probeCheckinWaiting(ctx context.Context, client *truenas.Client, deadline t
 	}
 }
 
+// probeCheckinWaitingSlow waits between attempts at interval and probes
+// interface.checkin_waiting until TrueNAS answers, deadline passes, or ctx
+// is done. It starts with a wait because it runs right after the fast probe
+// budget was spent.
+func probeCheckinWaitingSlow(ctx context.Context, client *truenas.Client, deadline time.Time, interval time.Duration) (remaining *int, reached bool) {
+	for {
+		wait := time.Until(deadline)
+		if ctx.Err() != nil || wait <= 0 {
+			return nil, false
+		}
+		if wait > interval {
+			wait = interval
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false
+		case <-timer.C:
+		}
+		pctx, cancel := context.WithTimeout(ctx, networkProbeTimeout)
+		rem, err := interfaceCheckinWaiting(pctx, client)
+		cancel()
+		if err == nil {
+			return rem, true
+		}
+	}
+}
+
 // waitForCheckinTimer polls after a reconnect while interface changes are
 // pending but nothing waits for check-in yet, until the timer appears,
 // nothing is pending any more, or deadline passes. remaining is nil when
 // no timer appeared; pending and pendErr are from the last read.
-func waitForCheckinTimer(ctx context.Context, client *truenas.Client, deadline time.Time) (remaining *int, pending bool, pendErr error) {
+func waitForCheckinTimer(ctx context.Context, client *truenas.Client, deadline time.Time, interval time.Duration) (remaining *int, pending bool, pendErr error) {
 	for {
 		pctx, cancel := context.WithTimeout(ctx, networkProbeTimeout)
 		pending, pendErr = interfaceHasPendingChanges(pctx, client)
@@ -1965,13 +2163,19 @@ func waitForCheckinTimer(ctx context.Context, client *truenas.Client, deadline t
 		if pendErr == nil && !pending {
 			return nil, false, nil
 		}
-		if ctx.Err() != nil || time.Now().Add(networkProbeInterval).After(deadline) {
+		wait := time.Until(deadline)
+		if ctx.Err() != nil || wait <= 0 {
 			return nil, pending, pendErr
 		}
+		if wait > interval {
+			wait = interval
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, pending, pendErr
-		case <-time.After(networkProbeInterval):
+		case <-timer.C:
 		}
 	}
 }
