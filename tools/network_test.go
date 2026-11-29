@@ -381,6 +381,7 @@ func withFastProbe(t *testing.T) {
 	t.Helper()
 	b, i, to, mb, ri, rd := networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget, rollbackProbeInterval, rollbackProbeDeadline
 	wc, rm := dropWaitCap, dropReplyMargin
+	cw, mcw := commitWaitCap, migrationCommitWaitCap
 	networkProbeBudget, networkProbeInterval, networkProbeTimeout = 400*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond
 	migrationProbeBudget = 200 * time.Millisecond
 	rollbackProbeInterval = 100 * time.Millisecond
@@ -389,6 +390,7 @@ func withFastProbe(t *testing.T) {
 	t.Cleanup(func() {
 		networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget, rollbackProbeInterval, rollbackProbeDeadline = b, i, to, mb, ri, rd
 		dropWaitCap, dropReplyMargin = wc, rm
+		commitWaitCap, migrationCommitWaitCap = cw, mcw
 	})
 }
 

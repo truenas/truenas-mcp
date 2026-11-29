@@ -1154,6 +1154,21 @@ func (c *Client) roundTrip(ctx context.Context, conn *websocket.Conn, method str
 	}
 }
 
+// ResetConnection drops the current WebSocket connection (if any) so the
+// next call dials a fresh session. Used after a timed-out call whose socket
+// may be half-open (for example, interface.commit moving the interface IP).
+func (c *Client) ResetConnection() {
+	if c == nil {
+		return
+	}
+	c.connMu.Lock()
+	conn := c.conn
+	c.connMu.Unlock()
+	if conn != nil {
+		c.dropConn(conn, errors.New("connection reset after request timeout"))
+	}
+}
+
 func (c *Client) Close() error {
 	c.connMu.Lock()
 	defer c.connMu.Unlock()

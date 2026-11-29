@@ -466,3 +466,24 @@ func TestOldConnectionDoesNotFailNewLogin(t *testing.T) {
 		t.Errorf("auth.login_ex sent %d times, want 2", n)
 	}
 }
+
+func TestResetConnectionForcesFreshSession(t *testing.T) {
+	f := newFakeTrueNAS(t, nil)
+	c := insecureClient(t, f, Options{})
+
+	gen0, err := c.SessionGeneration(context.Background())
+	if err != nil {
+		t.Fatalf("first SessionGeneration: %v", err)
+	}
+	c.ResetConnection()
+	gen1, err := c.SessionGeneration(context.Background())
+	if err != nil {
+		t.Fatalf("second SessionGeneration: %v", err)
+	}
+	if gen1 <= gen0 {
+		t.Errorf("SessionGeneration did not advance after ResetConnection: gen0=%d gen1=%d", gen0, gen1)
+	}
+	if _, _, conns := f.snapshot(); conns != 2 {
+		t.Errorf("connections = %d, want 2", conns)
+	}
+}

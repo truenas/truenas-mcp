@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -541,4 +542,278 @@ func TestSystemIdentityIncludesMAC(t *testing.T) {
 	if a != upper {
 		t.Error("MAC case or spacing changed the system identity")
 	}
+}
+
+// holdCommit blocks interface.commit on the fake middleware until the test
+// finishes, simulating a quiet connection that hangs after the interface IP
+// moves away. When refuse is true, new connections are rejected as soon as
+// interface.commit has been applied.
+func holdCommit(t *testing.T, fake *fakeMiddleware, refuse bool) {
+	t.Helper()
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	fake.holdMethod = "interface.commit"
+	fake.hold = hold
+	if refuse {
+		inner := fake.handle
+		fake.handle = func(method string, raw json.RawMessage) (interface{}, map[string]interface{}, bool) {
+			res, rpcErr, ok := inner(method, raw)
+			if method == "interface.commit" {
+				fake.refuse.Store(true)
+			}
+			return res, rpcErr, ok
+		}
+	}
+}
+
+func TestCommitCallTimeoutBounds(t *testing.T) {
+	// Default caps must leave generous margin inside the default 60s window
+	// and stay well under common 60s client timeouts.
+	if got := migrationCommitWaitCap + migrationProbeBudget; got >= time.Duration(defaultCheckinTimeout)*time.Second/2 {
+		t.Errorf("default migration commit+probe wait %v leaves too little margin in %ds window", got, defaultCheckinTimeout)
+	}
+	for _, timeout := range []int{minCheckinTimeout, 30, defaultCheckinTimeout, 120, 180} {
+		window := time.Duration(timeout) * time.Second
+		commitWait := commitCallTimeout(context.Background(), timeout, true)
+		probeWait := migrationProbeWindow(timeout)
+		if total := commitWait + probeWait; total > window/2 {
+			t.Errorf("timeout=%ds: migration commit (%v) + probe (%v) = %v, exceeds half window (%v)", timeout, commitWait, probeWait, total, window/2)
+		}
+		if commitWait <= 0 || probeWait <= 0 {
+			t.Errorf("timeout=%ds: non-positive budgets commit=%v probe=%v", timeout, commitWait, probeWait)
+		}
+		nonMigWait := commitCallTimeout(context.Background(), timeout, false)
+		if nonMigWait > window/2 || nonMigWait > commitWaitCap {
+			t.Errorf("timeout=%ds: non-migration commit wait %v exceeds bounds", timeout, nonMigWait)
+		}
+	}
+
+	// A tight call context deadline bounds commitCallTimeout before dropReplyMargin.
+	ctx, cancel := context.WithTimeout(context.Background(), dropReplyMargin+2*time.Second)
+	defer cancel()
+	if got := commitCallTimeout(ctx, 180, true); got > 2*time.Second+50*time.Millisecond {
+		t.Errorf("tight ctx: commitCallTimeout = %v, want <= ~2s", got)
+	}
+}
+
+// Regression for #284: when interface.commit blocks on a stalled old
+// connection during migrate_connection, the call must return within the
+// check-in window, stamp committed_at / rollback_at from commit start, and
+// report accurate remaining time matching TrueNAS's own timer when reachable.
+func TestMigrationBlockingCommitTimingAndWindowCap(t *testing.T) {
+	t.Run("blocked commit returns within window with commit-start timing and valid token", func(t *testing.T) {
+		withFastProbe(t)
+		migrationCommitWaitCap = 2200 * time.Millisecond
+		migrationProbeBudget = 200 * time.Millisecond
+
+		r, sim, fake := netRegistry(t)
+		dhcpMigrationSim(sim)
+		holdCommit(t, fake, true)
+
+		args := map[string]interface{}{
+			"interface":               "ens2",
+			"ipv4_dhcp":               false,
+			"add_aliases":             []interface{}{"192.0.2.32/24"},
+			"primary_alias":           "192.0.2.32/24",
+			"migrate_connection":      true,
+			"checkin_timeout_seconds": 60.0,
+		}
+		approved := approve(t, r, "update_network_interface", args)
+
+		before := time.Now().UTC()
+		out, err := r.CallTool(t.Context(), "update_network_interface", approved)
+		after := time.Now().UTC()
+		if err != nil {
+			t.Fatalf("update_network_interface: %v", err)
+		}
+		elapsed := after.Sub(before)
+		if elapsed < 2*time.Second || elapsed > 5*time.Second {
+			t.Fatalf("call took %v, want ~2.4s (well inside 60s window)", elapsed)
+		}
+
+		m := decode(t, out)
+		if m["status"] != "awaiting_checkin" || m["migrating_connection"] != true || m["connection_dropped"] != true || m["verified"] != false {
+			t.Fatalf("unexpected handoff reply: %s", out)
+		}
+		committedStr, _ := m["committed_at"].(string)
+		rollbackStr, _ := m["rollback_at"].(string)
+		committedAt, err := time.Parse(time.RFC3339, committedStr)
+		if err != nil {
+			t.Fatalf("committed_at %q: %v", committedStr, err)
+		}
+		rollbackAt, err := time.Parse(time.RFC3339, rollbackStr)
+		if err != nil {
+			t.Fatalf("rollback_at %q: %v", rollbackStr, err)
+		}
+		// committed_at must reflect commit start (before), not when the
+		// blocked call returned (after).
+		if committedAt.After(before.Truncate(time.Second).Add(time.Second)) {
+			t.Errorf("committed_at = %s, want near commit start %s (not return time %s)", committedAt, before, after)
+		}
+		if after.Truncate(time.Second).Sub(committedAt) < 2*time.Second {
+			t.Errorf("committed_at %s is too close to return time %s (elapsed %v)", committedAt, after, elapsed)
+		}
+		if diff := rollbackAt.Sub(committedAt); diff != 60*time.Second {
+			t.Errorf("rollback_at - committed_at = %v, want 60s", diff)
+		}
+
+		// remaining_seconds must account for the elapsed wait rather than
+		// reporting the full 60s window.
+		rem, ok := m["remaining_seconds"].(float64)
+		if !ok {
+			t.Fatalf("remaining_seconds missing or not a number: %v", m["remaining_seconds"])
+		}
+		if rem < 54 || rem > 58 {
+			t.Errorf("remaining_seconds = %v, want ~57 (60s minus ~2.4s elapsed)", rem)
+		}
+		if note, _ := m["remaining_seconds_note"].(string); !strings.Contains(note, "commit start") {
+			t.Errorf("remaining_seconds_note = %q, want note about commit start estimate", note)
+		}
+
+		// The checkin_token payload must also carry commit-start timestamps
+		// and work from a second instance connected to the new IP.
+		tok, _ := m["checkin_token"].(string)
+		p, err := parseCheckinToken(checkinKey(r.client), tok)
+		if err != nil {
+			t.Fatalf("parseCheckinToken: %v", err)
+		}
+		if p.CommittedAt != committedAt.Unix() {
+			t.Errorf("token committed_at = %d, want %d", p.CommittedAt, committedAt.Unix())
+		}
+		if p.ExpiresAt != rollbackAt.Add(checkinGrace).Unix() {
+			t.Errorf("token expires_at = %d, want %d", p.ExpiresAt, rollbackAt.Add(checkinGrace).Unix())
+		}
+
+		r2, _ := netRegistryForSim(t, sim, "192.0.2.32")
+		checkOut, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": tok})
+		if err != nil || decode(t, checkOut)["status"] != "checked_in" {
+			t.Fatalf("check-in from new address failed: %v %s", err, checkOut)
+		}
+	})
+
+	t.Run("blocked commit that reconnects prefers interface.checkin_waiting and matches get_pending_network_changes", func(t *testing.T) {
+		withFastProbe(t)
+		migrationCommitWaitCap = 2200 * time.Millisecond
+		migrationProbeBudget = 400 * time.Millisecond
+
+		r, sim, fake := netRegistry(t)
+		dhcpMigrationSim(sim)
+		// Simulate TrueNAS's own remaining timer being 97s on a 180s window
+		// (for example, ticking down independently on the server).
+		holdCommit(t, fake, false)
+		inner := fake.handle
+		fake.handle = func(method string, raw json.RawMessage) (interface{}, map[string]interface{}, bool) {
+			res, rpcErr, ok := inner(method, raw)
+			if method == "interface.commit" {
+				sim.mu.Lock()
+				sim.timer = 97
+				sim.mu.Unlock()
+			}
+			return res, rpcErr, ok
+		}
+
+		args := map[string]interface{}{
+			"interface":               "ens2",
+			"ipv4_dhcp":               false,
+			"add_aliases":             []interface{}{"192.0.2.32/24"},
+			"migrate_connection":      true,
+			"checkin_timeout_seconds": 180.0,
+		}
+		approved := approve(t, r, "update_network_interface", args)
+
+		before := time.Now().UTC()
+		out, err := r.CallTool(t.Context(), "update_network_interface", approved)
+		after := time.Now().UTC()
+		if err != nil {
+			t.Fatalf("update_network_interface: %v", err)
+		}
+
+		m := decode(t, out)
+		if m["status"] != "awaiting_checkin" || m["reconnected"] != true {
+			t.Fatalf("unexpected reply after reconnect: %s", out)
+		}
+		if m["remaining_seconds"] != 97.0 {
+			t.Errorf("remaining_seconds = %v, want 97 from interface.checkin_waiting", m["remaining_seconds"])
+		}
+		if _, hasNote := m["remaining_seconds_note"]; hasNote {
+			t.Errorf("remaining_seconds_note should be omitted when interface.checkin_waiting succeeded: %v", m["remaining_seconds_note"])
+		}
+		committedAt, err := time.Parse(time.RFC3339, m["committed_at"].(string))
+		if err != nil {
+			t.Fatalf("committed_at: %v", err)
+		}
+		if after.Truncate(time.Second).Sub(committedAt) < 2*time.Second || committedAt.After(before.Truncate(time.Second).Add(time.Second)) {
+			t.Errorf("committed_at = %s, want near commit start %s (not return %s)", committedAt, before, after)
+		}
+		rollbackAt, err := time.Parse(time.RFC3339, m["rollback_at"].(string))
+		if err != nil {
+			t.Fatalf("rollback_at: %v", err)
+		}
+		wantRollback := after.Add(97 * time.Second)
+		if delta := rollbackAt.Sub(wantRollback); delta < -3*time.Second || delta > 3*time.Second {
+			t.Errorf("rollback_at = %s, want ~%s (from interface.checkin_waiting=97)", rollbackAt, wantRollback)
+		}
+
+		pendingOut, err := r.CallTool(t.Context(), "get_pending_network_changes", nil)
+		if err != nil {
+			t.Fatalf("get_pending_network_changes: %v", err)
+		}
+		pm := decode(t, pendingOut)
+		if pm["remaining_seconds"] != m["remaining_seconds"] {
+			t.Errorf("remaining_seconds mismatch: update=%v, get_pending=%v", m["remaining_seconds"], pm["remaining_seconds"])
+		}
+		lc, _ := pm["last_change"].(map[string]interface{})
+		if lc["committed_at"] != m["committed_at"] || lc["rollback_at"] != m["rollback_at"] {
+			t.Errorf("last_change timing mismatch: update=(%v, %v), get_pending=(%v, %v)",
+				m["committed_at"], m["rollback_at"], lc["committed_at"], lc["rollback_at"])
+		}
+	})
+
+	t.Run("expired window during migration handoff returns connection_lost with outcome_pending", func(t *testing.T) {
+		r, _, _ := netRegistry(t)
+		committedAt := time.Now().UTC().Add(-65 * time.Second)
+		change := &networkChange{
+			Interface:   "ens2",
+			Previous:    ifaceSetting{IPv4DHCP: true},
+			Desired:     ifaceSetting{Aliases: []string{"192.0.2.32/24"}},
+			CommittedAt: committedAt,
+			Timeout:     60,
+			RollbackAt:  committedAt.Add(60 * time.Second),
+			Outcome:     "connection_lost",
+		}
+		_, err := r.finishMigrationHandoff(change, checkinKey(r.client), "sys-id", []string{"192.0.2.32/24"}, nil, 0)
+		body := replyBody(t, err)
+		if body["status"] != "connection_lost" || body["outcome_pending"] != true || body["migrating_connection"] != true {
+			t.Fatalf("expired handoff reply = %v, want connection_lost + outcome_pending", body)
+		}
+		if _, hasTok := body["checkin_token"]; hasTok {
+			t.Errorf("expired handoff should not return a checkin_token: %v", body)
+		}
+		if msg, _ := body["message"].(string); !strings.Contains(msg, "get_pending_network_changes") {
+			t.Errorf("expired handoff message missing get_pending_network_changes hint: %q", msg)
+		}
+	})
+
+	t.Run("non-migration blocked commit also stops within commitWaitCap and dropWaitCap", func(t *testing.T) {
+		withFastProbe(t)
+		commitWaitCap = 300 * time.Millisecond
+		dropWaitCap = 700 * time.Millisecond
+		rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(time.Minute) }
+
+		r, _, fake := netRegistry(t)
+		holdCommit(t, fake, true)
+		args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+		approved := approve(t, r, "update_network_interface", args)
+
+		start := time.Now()
+		_, err := r.CallTool(t.Context(), "update_network_interface", approved)
+		elapsed := time.Since(start)
+		body := replyBody(t, err)
+		if body["status"] != "connection_lost" || body["outcome_pending"] != true || body["committed_at"] == nil || body["rollback_at"] == nil {
+			t.Fatalf("blocked non-migration commit = %v, want connection_lost + outcome_pending + timestamps", body)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("blocked non-migration commit took %v, want bounded by commitWaitCap/dropWaitCap", elapsed)
+		}
+	})
 }
