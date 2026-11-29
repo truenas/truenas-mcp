@@ -1121,13 +1121,28 @@ func TestCreatePoolVMRawDevices(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, path, want string
+		setup            func(f *poolCreateFake)
 	}{
-		{"raw device by name", "/dev/sdd", "disk 'sdd' is attached to VM 3 as device /dev/sdd"},
-		{"raw partition", "/dev/sdd1", "disk 'sdd' is attached to VM 3 as device /dev/sdd1"},
-		{"by-id path with serial", "/dev/disk/by-id/ata-FAKE_DISK_FAKE-SERIAL-SDD", "disk 'sdd' is attached to VM 3"},
+		{"raw device by name", "/dev/sdd", "disk 'sdd' is attached to VM 3 as device /dev/sdd", nil},
+		{"raw partition", "/dev/sdd1", "disk 'sdd' is attached to VM 3 as device /dev/sdd1", nil},
+		{"by-id path with serial", "/dev/disk/by-id/ata-FAKE_DISK_FAKE-SERIAL-SDD", "disk 'sdd' is attached to VM 3", nil},
+		{"by-id wwn path via lunid", "/dev/disk/by-id/wwn-0x5000c500aaaa0001", "disk 'sdd' is attached to VM 3 as device /dev/disk/by-id/wwn-0x5000c500aaaa0001", func(f *poolCreateFake) {
+			f.disks["sdd"]["lunid"] = "5000c500aaaa0001"
+		}},
+		{"by-id scsi path via serial_lunid identifier", "/dev/disk/by-id/scsi-35000c500bbbb0002-part1", "disk 'sdd' is attached to VM 3", func(f *poolCreateFake) {
+			f.unused["sdd"]["identifier"] = "{serial_lunid}FAKE-SERIAL-SDD_5000c500bbbb0002"
+		}},
+		{"by-partuuid path via joined partitions", "/dev/disk/by-partuuid/11111111-2222-3333-4444-555555555555", "disk 'sdd' is attached to VM 3", func(f *poolCreateFake) {
+			f.unused["sdd"]["partitions"] = []interface{}{
+				map[string]interface{}{"name": "sdd1", "partition_uuid": "11111111-2222-3333-4444-555555555555"},
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPoolCreateFake()
+			if tc.setup != nil {
+				tc.setup(f)
+			}
 			f.vmDevices = []interface{}{vmDev(3, "RAW", tc.path)}
 			r, fake := f.registry(t)
 			assertRefused(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"), tc.want)
@@ -1148,12 +1163,23 @@ func TestCreatePoolVMRawDevices(t *testing.T) {
 		}
 	})
 
-	t.Run("vm.device.query failure warns", func(t *testing.T) {
+	t.Run("vm.device.query failure warns and binds token", func(t *testing.T) {
 		f := newPoolCreateFake()
 		f.failGet["vm.device.query"] = true
-		r, _ := f.registry(t)
-		dry := dryRunOf(t, r, "create_pool", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		r, fake := f.registry(t)
+		args := raidz1TankArgs("sda", "sdb", "sdc", "sdd")
+		dry := dryRunOf(t, r, "create_pool", args)
 		assertContainsAll(t, "dry run", previewText(t, dry), "Could not check whether any selected disk is attached to a VM")
+
+		// A token issued while vm.device.query failed is rejected once it recovers.
+		tok := destroyPreviewToken(t, r, "create_pool", args)
+		f.failGet["vm.device.query"] = false
+		if _, err := r.CallTool(t.Context(), "create_pool", mergeArgs(args, map[string]interface{}{"confirmation_token": tok})); err == nil || !strings.Contains(err.Error(), "changed since the preview") {
+			t.Errorf("expected stale-token refusal after vm.device.query status changed, got err=%v", err)
+		}
+		if n := len(fake.called("pool.create")); n != 0 {
+			t.Errorf("pool.create called %d times on stale token", n)
+		}
 	})
 }
 
@@ -1168,7 +1194,7 @@ func TestCreatePoolStrictVdevWidths(t *testing.T) {
 	mirror5 := vdevs("MIRROR", []interface{}{"sda", "sdb", "sdc", "sdd", "sde"})
 	mixed := vdevs("MIRROR", []interface{}{"sda", "sdb"}, []interface{}{"sdc", "sdd", "sde"})
 
-	for _, ver := range []string{"27.0.0", "26.0.0-MASTER-20261101"} {
+	for _, ver := range []string{"26.0.0", "26.04.0", "27.0.0", "26.0.0-MASTER-20261101"} {
 		t.Run("refused on "+ver, func(t *testing.T) {
 			f := newPoolCreateFake()
 			f.version = ver
@@ -1178,25 +1204,115 @@ func TestCreatePoolStrictVdevWidths(t *testing.T) {
 		})
 	}
 
-	t.Run("allowed with a warning on 25.10", func(t *testing.T) {
+	t.Run("refused when server version is unknown", func(t *testing.T) {
 		f := newPoolCreateFake()
-		f.version = "25.10.1"
-		r, _ := f.registry(t)
-		dry := dryRunOf(t, r, "create_pool", mirror5)
-		if text := previewText(t, dry); strings.Contains(text, "at most") {
-			t.Errorf("unexpected width refusal on 25.10: %s", text)
-		}
-		dry = dryRunOf(t, r, "create_pool", mixed)
-		assertContainsAll(t, "mixed dry run", previewText(t, dry), "different disk counts")
+		f.failGet["system.info"] = true
+		r, fake := f.registry(t)
+		assertRefused(t, r, fake, "create_pool", "pool.create", mirror5, "TrueNAS 26.0 and later allows at most 4 disks per MIRROR vdev")
+		assertRefused(t, r, fake, "create_pool", "pool.create", mixed, "TrueNAS 26.0 and later requires every MIRROR data vdev to have the same number of disks")
 	})
 
+	for _, ver := range []string{"25.10.1", "25.10-MASTER-20251001"} {
+		t.Run("allowed with a warning on "+ver, func(t *testing.T) {
+			f := newPoolCreateFake()
+			f.version = ver
+			r, _ := f.registry(t)
+			dry := dryRunOf(t, r, "create_pool", mirror5)
+			if text := previewText(t, dry); strings.Contains(text, "at most") {
+				t.Errorf("unexpected width refusal on %s: %s", ver, text)
+			}
+			dry = dryRunOf(t, r, "create_pool", mixed)
+			assertContainsAll(t, "mixed dry run", previewText(t, dry), "different disk counts")
+		})
+	}
+
 	t.Run("RAIDZ width cap", func(t *testing.T) {
-		reasons := createPoolStrictWidthReasons([]createPoolVdevSpec{{Type: "RAIDZ2", Disks: make([]string, 16)}}, "27.0")
+		reasons := createPoolStrictWidthReasons([]createPoolVdevSpec{{Type: "RAIDZ2", Disks: make([]string, 16)}}, "26.0")
 		if len(reasons) != 1 || !strings.Contains(reasons[0], "at most 15 disks per RAIDZ2 vdev") {
 			t.Errorf("reasons = %v", reasons)
 		}
-		if r := createPoolStrictWidthReasons([]createPoolVdevSpec{{Type: "STRIPE", Disks: make([]string, 20)}, {Type: "STRIPE", Disks: make([]string, 1)}}, "27.0"); len(r) != 0 {
+		if r := createPoolStrictWidthReasons([]createPoolVdevSpec{{Type: "STRIPE", Disks: make([]string, 20)}, {Type: "STRIPE", Disks: make([]string, 1)}}, "26.0"); len(r) != 0 {
 			t.Errorf("STRIPE refused: %v", r)
+		}
+	})
+}
+
+func TestCreatePoolVdevUsableTable(t *testing.T) {
+	const gib = int64(1 << 30)
+	for _, tc := range []struct {
+		name       string
+		vdevType   string
+		sizes      []int64
+		wantRaw    int64
+		wantUsable int64
+		wantKnown  bool
+		wantMis    bool
+	}{
+		{"STRIPE 1x100GiB", "STRIPE", []int64{100 * gib}, 100 * gib, 100 * gib, true, false},
+		{"STRIPE 2x100GiB", "STRIPE", []int64{100 * gib, 100 * gib}, 200 * gib, 200 * gib, true, false},
+		{"STRIPE mixed 100+200GiB", "STRIPE", []int64{100 * gib, 200 * gib}, 300 * gib, 300 * gib, true, true},
+		{"MIRROR 2x100GiB", "MIRROR", []int64{100 * gib, 100 * gib}, 200 * gib, 100 * gib, true, false},
+		{"MIRROR 3x100GiB", "MIRROR", []int64{100 * gib, 100 * gib, 100 * gib}, 300 * gib, 100 * gib, true, false},
+		{"MIRROR mixed 100+200GiB", "MIRROR", []int64{100 * gib, 200 * gib}, 300 * gib, 100 * gib, true, true},
+		{"RAIDZ1 3x100GiB", "RAIDZ1", []int64{100 * gib, 100 * gib, 100 * gib}, 300 * gib, 200 * gib, true, false},
+		{"RAIDZ1 4x25GiB", "RAIDZ1", []int64{25 * gib, 25 * gib, 25 * gib, 25 * gib}, 100 * gib, 75 * gib, true, false},
+		{"RAIDZ1 mixed 100+200+200GiB", "RAIDZ1", []int64{100 * gib, 200 * gib, 200 * gib}, 500 * gib, 200 * gib, true, true},
+		{"RAIDZ2 4x100GiB", "RAIDZ2", []int64{100 * gib, 100 * gib, 100 * gib, 100 * gib}, 400 * gib, 200 * gib, true, false},
+		{"RAIDZ2 6x100GiB", "RAIDZ2", []int64{100 * gib, 100 * gib, 100 * gib, 100 * gib, 100 * gib, 100 * gib}, 600 * gib, 400 * gib, true, false},
+		{"RAIDZ3 5x100GiB", "RAIDZ3", []int64{100 * gib, 100 * gib, 100 * gib, 100 * gib, 100 * gib}, 500 * gib, 200 * gib, true, false},
+		{"RAIDZ3 7x100GiB", "RAIDZ3", []int64{100 * gib, 100 * gib, 100 * gib, 100 * gib, 100 * gib, 100 * gib, 100 * gib}, 700 * gib, 400 * gib, true, false},
+		{"unknown zero disk size", "RAIDZ1", []int64{100 * gib, 0, 100 * gib}, 0, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, usable, known, mis := createPoolVdevUsable(tc.vdevType, tc.sizes)
+			if raw != tc.wantRaw || usable != tc.wantUsable || known != tc.wantKnown || mis != tc.wantMis {
+				t.Errorf("createPoolVdevUsable(%s, %v) = (%d, %d, %v, %v), want (%d, %d, %v, %v)",
+					tc.vdevType, tc.sizes, raw, usable, known, mis, tc.wantRaw, tc.wantUsable, tc.wantKnown, tc.wantMis)
+			}
+		})
+	}
+}
+
+func TestCreatePoolJobResultNameCheck(t *testing.T) {
+	withFastPoolCreatePoll(t, 2*time.Second, 5*time.Millisecond)
+
+	t.Run("matching job result name is used when pool.query fails", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.failPoolQueryAfterCreate = true
+		r, fake := f.registry(t)
+
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		resp := decodeObj(t, out)
+		if resp["status"] != "ONLINE" || !strings.Contains(resp["note"].(string), "from the pool.create job result") {
+			t.Errorf("expected status from matching job result, got: %v", resp)
+		}
+	})
+
+	t.Run("mismatched job result name is ignored when pool.query fails", func(t *testing.T) {
+		f := newPoolCreateFake()
+		f.failPoolQueryAfterCreate = true
+		r, fake := f.registry(t)
+		baseHandle := fake.handle
+		fake.handle = func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+			res, rpcErr, ok := baseHandle(method, params)
+			if ok && method == "core.get_jobs" {
+				if jobs, isList := res.([]interface{}); isList {
+					for _, item := range jobs {
+						if j, isObj := item.(map[string]interface{}); isObj {
+							if jr, isMap := j["result"].(map[string]interface{}); isMap {
+								jr["name"] = "wrong-pool"
+							}
+						}
+					}
+				}
+			}
+			return res, rpcErr, ok
+		}
+
+		_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+		resp := decodeObj(t, out)
+		if resp["status"] != nil || !strings.Contains(resp["message"].(string), "could not be verified immediately") {
+			t.Errorf("mismatched job result should be ignored, got: %v", resp)
 		}
 	})
 }
@@ -1316,9 +1432,47 @@ func TestCreatePoolRAIDZCapacityLabels(t *testing.T) {
 		assertContainsAll(t, "capacity_note", note,
 			"raw_size and raw_free",
 			"include RAIDZ parity",
-			"root dataset capacity could not be read",
+			"root dataset capacity could not be read (",
+			"fake pool.dataset.query failure",
 			"estimated_usable",
 		)
+	})
+
+	t.Run("negative root dataset capacity values fall back to estimated_usable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			used, avail float64
+		}{
+			{"negative used", -100, float64(rootAvailBytes)},
+			{"negative available", float64(rootUsedBytes), -100},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := new25GiBFake()
+				r, fake := f.registry(t)
+				baseHandle := fake.handle
+				fake.handle = func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+					if method == "pool.dataset.query" {
+						return []interface{}{map[string]interface{}{
+							"id":        "tank",
+							"name":      "tank",
+							"used":      map[string]interface{}{"parsed": tc.used},
+							"available": map[string]interface{}{"parsed": tc.avail},
+						}}, nil, true
+					}
+					return baseHandle(method, params)
+				}
+				_, out := confirmAndRun(t, r, fake, "create_pool", "pool.create", raidz1TankArgs("sda", "sdb", "sdc", "sdd"))
+				resp := decodeObj(t, out)
+				if resp["usable_size"] != nil || resp["usable_free"] != nil {
+					t.Errorf("negative values produced usable fields: %v", resp)
+				}
+				if resp["estimated_usable"] != "75.00 GiB" {
+					t.Errorf("expected fallback estimated_usable, got: %v", resp)
+				}
+				note, _ := resp["capacity_note"].(string)
+				assertContainsAll(t, "capacity_note", note, "unexpected root dataset capacity values")
+			})
+		}
 	})
 
 	t.Run("RAIDZ1 falls back to estimated_usable when root dataset row is absent", func(t *testing.T) {
