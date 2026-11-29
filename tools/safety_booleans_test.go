@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -144,7 +145,16 @@ func TestNonBooleanDryRunAndConfirmRejected(t *testing.T) {
 		"pool.snapshot.query":      replicationTaskFixtures()["pool.snapshot.query"],
 		"service.query":            registryServiceFixtures(),
 	}))), nil)
-	fake.handle = uploadTargetAbsent(fake.handle)
+	prevHandle := uploadTargetAbsent(fake.handle)
+	fake.handle = func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+		if method == "pool.dataset.query" && strings.Contains(string(params), `"tank/x"`) {
+			return []interface{}{}, nil, true
+		}
+		if prevHandle != nil {
+			return prevHandle(method, params)
+		}
+		return nil, nil, false
+	}
 	r := NewRegistry(client, nil)
 	allowUploadTestSource(t, r)
 	r.SetAllowedVMConsoles([]string{"2"})

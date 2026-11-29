@@ -107,7 +107,10 @@ var toolSafety = map[string]Safety{
 	"create_pool":       {Access: Destructive},
 	"query_datasets":    {Access: Read},
 	"query_snapshots":   {Access: Read},
-	"create_snapshot":   {Access: Write},
+	// Creating a snapshot holds the blocks it references until deleted, and
+	// recursive snapshots cover every child dataset; it executes only after
+	// confirmation bound to the covered datasets.
+	"create_snapshot":   {Access: Destructive},
 	"clone_snapshot":    {Access: Write},
 	"hold_snapshot":     {Access: Write, Idempotent: true},
 	"release_snapshot":  {Access: Destructive},
@@ -138,7 +141,13 @@ var toolSafety = map[string]Safety{
 	"read_vm_console":      {Access: Read},
 	"send_vm_console_keys": {Access: Write},
 	"close_vm_console":     {Access: Write},
-	"create_dataset":       {Access: Write},
+	// Creating a dataset allocates storage (and may create missing ancestor
+	// datasets or permanent encryption), so it executes only after
+	// confirmation bound to its payload and missing ancestors. Share
+	// creation (create_smb_share, create_nfs_share) remains Write because it
+	// only adds a reversible share entry without modifying existing shares
+	// or data.
+	"create_dataset":       {Access: Destructive},
 	"create_smb_share":     {Access: Write},
 	"create_nfs_share":     {Access: Write},
 	// Changing or deleting a share, or replacing its share ACL, can cut

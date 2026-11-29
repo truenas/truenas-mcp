@@ -307,7 +307,8 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
 ## Write Operations
 
 ### Dataset Management
-- **create_dataset** - Create ZFS datasets for storage (reusable for all protocols)
+- **create_dataset** - Create ZFS datasets for storage (reusable for all protocols; **destructive**)
+  - **Requires a `confirmation_token`** to execute; without one returns a preview and a token (bound to the dataset payload and `ancestors_to_create`) and creates nothing
   - Create filesystems or volumes (for iSCSI/VMs)
   - Share type optimization (SMB, NFS, MULTIPROTOCOL, APPS)
   - Encryption with auto-generated keys or passphrases
@@ -711,10 +712,10 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
     - "no new snapshots on <dataset>; nothing transferred" (`transferred: false`), only when the job has no progress text: TrueNAS sets it when a snapshot send starts
     - "sent N snapshot(s) across all source datasets and children, the last <dataset@snapshot>" (`transferred: true`, `snapshots_sent`, `snapshots_planned`, `last_snapshot_sent`). The count is TrueNAS's own task-wide send counter, which covers every source dataset and child of a recursive or multi-source run. With a name pattern (`name_regex`) one incremental send can carry intermediate snapshots too. `last_source_size` reports used space for the last source dataset: `target_used` is the target's used size, and `max_used` is the larger of source used and target used (middleware uses that max as the "of" value so it is never smaller than the target). This is not the amount of data sent
     - "could not determine what was transferred" (`transferred: null`) with the redacted, bounded `progress_description`, for any other progress text
-- **create_snapshot** - Create a snapshot on demand
+- **create_snapshot** - Create a snapshot on demand (**destructive**)
+  - **Requires a `confirmation_token`** to execute; without one returns a preview and a token (bound to the covered datasets) and creates nothing
   - Input: `dataset`, `name` (the part after `@`; letters, digits, `_`, `-`, `.`, `:`), optional `recursive`
   - Dry-run mode previews the datasets the snapshot would cover
-  - A write tool like `create_dataset` and `run_scrub`: it runs without a confirmation token unless `dry_run` is set
   - The preview warns when the name matches the naming schema of a periodic snapshot task on the dataset or a parent (that task's retention may remove it later, and its replications may ship it), when it matches the naming rules of a push replication whose source includes the dataset (its next run may ship it), and when the dataset is (inside) the target of a replication on this system (a manual snapshot there can make the next incremental receive fail until it is removed)
   - Refused if the dataset does not exist or a snapshot with that name already exists on any covered dataset
   - Returns the resulting snapshot name (`dataset@name`); a recursive snapshot also lists the snapshots read back on each child

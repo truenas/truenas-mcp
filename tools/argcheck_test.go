@@ -229,12 +229,12 @@ func TestGatedToolsAcceptTokenConfirmAndDryRun(t *testing.T) {
 		t.Fatal("no gated tools found")
 	}
 	// Write tools declare dry_run themselves and accept it.
-	if _, err := r.CallTool(t.Context(), "create_dataset", map[string]interface{}{"name": "tank/x", "dry_run": true}); err != nil {
-		t.Errorf("create_dataset dry_run: %v", err)
+	if _, err := r.CallTool(t.Context(), "create_smb_share", map[string]interface{}{"name": "docs", "path": "/mnt/tank/docs", "dry_run": true}); err != nil {
+		t.Errorf("create_smb_share dry_run: %v", err)
 	}
 	// confirm is only declared by destructive tools.
-	if _, err := r.CallTool(t.Context(), "create_dataset", map[string]interface{}{"name": "tank/x", "confirm": true}); err == nil || !strings.Contains(err.Error(), `"confirm"`) {
-		t.Errorf("create_dataset confirm: err = %v", err)
+	if _, err := r.CallTool(t.Context(), "create_smb_share", map[string]interface{}{"name": "docs", "path": "/mnt/tank/docs", "confirm": true}); err == nil || !strings.Contains(err.Error(), `"confirm"`) {
+		t.Errorf("create_smb_share confirm: err = %v", err)
 	}
 }
 

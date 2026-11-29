@@ -467,6 +467,17 @@ func TestIntegrationScratchWriteCycle(t *testing.T) {
 		t.Fatalf("create_dataset dry-run: %v\n%s", derr, out)
 	}
 	out, err = r.CallTool(t.Context(), "create_dataset", map[string]interface{}{"name": name})
+	dumpToolResult(t, "create_dataset-scratch-preview", out, err)
+	if err != nil {
+		t.Fatalf("create_dataset preview: %v\n%s", err, out)
+	}
+	var dsPreview map[string]interface{}
+	_ = json.Unmarshal([]byte(out), &dsPreview)
+	dsTok, _ := dsPreview["confirmation_token"].(string)
+	if dsTok == "" {
+		t.Fatalf("create_dataset preview did not return a confirmation_token:\n%s", out)
+	}
+	out, err = r.CallTool(t.Context(), "create_dataset", map[string]interface{}{"name": name, "confirmation_token": dsTok})
 	dumpToolResult(t, "create_dataset-scratch", out, err)
 	if err != nil {
 		t.Fatalf("create_dataset: %v\n%s", err, out)

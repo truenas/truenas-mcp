@@ -104,6 +104,8 @@ preview of the same call:
 | `run_replication` | Retention (`SOURCE` or `CUSTOM`) deletes target snapshots after the transfer, and `allow_from_scratch` can destroy the target dataset's data when no common snapshot exists |
 | `update_network_config` | Gateways, nameservers and hostname apply at once with no automatic rollback; a wrong gateway can cut off every remote client, including this server |
 | `update_network_interface` | Reconfigures interfaces and can cut off clients; TrueNAS rolls it back unless it is checked in (see [Network check-in window](#network-check-in-window)) |
+| `create_dataset` | Allocates a ZFS dataset or volume, may create missing ancestor datasets, and encryption settings cannot be removed later. Confirmation is bound to the dataset payload and the missing ancestors to create |
+| `create_snapshot` | Holds the blocks it references until deleted, and a recursive snapshot covers every child dataset. Confirmation is bound to the snapshot parameters and covered datasets |
 | `release_snapshot` | Removes the `truenas` hold, so the snapshot is deletable again: a manual delete, or periodic snapshot task or replication retention, can then remove it. Refused if the snapshot has any other hold |
 | `rollback_snapshot` | Discards everything written to the dataset since the snapshot; rolling back to an older snapshot also destroys every newer snapshot and, with `destroy_clones`, their clones |
 | `delete_snapshot` | Permanently removes a snapshot (with `recursive`, the same snapshot on every child dataset); its data can no longer be restored or replicated from it |
@@ -136,12 +138,16 @@ preview of the same call:
 | `delete_vm` | Deletes a VM (`vm.delete`). Refuses while the VM is not `STOPPED` unless `force=true` (which forcibly powers off a running VM and ignores cleanup errors). Backing zvols are kept by default; `zvols=true` recursively destroys every attached `/dev/zvol/` DISK volume (and its snapshots), lists each zvol with its size and snapshot count in the preview, and refuses if any zvol is shared with another VM or another service (iSCSI, NVMe-oF, or an Incus instance before 27.0), has a snapshot with clones or holds (which a recursive destroy would destroy or release), or fails managed-dataset guards. Afterwards it lists the zvols it asked TrueNAS to destroy (`zvols_requested`) and reads back which are gone (`zvols_destroyed`), still present (`zvols_still_present`) or unverified (`zvols_unverified`), and whether the VM is gone. Confirmation is bound to the VM row, live status, full device list (passwords stripped), and each zvol's dataset, snapshots, clones and holds |
 | `open_vm_console` | Opens an interactive serial console session to a `RUNNING` VM over `/websocket/shell` (`auth.generate_token` + VM shell handshake + `core.resize_shell`). Keystrokes can execute arbitrary commands inside the guest. Refuses every VM unless explicitly listed in `--allow-vm-console` / `TRUENAS_MCP_ALLOW_VM_CONSOLE` (see [VM serial console allowlist](#vm-serial-console-allowlist)), refuses VMs that are not `RUNNING`, refuses unknown or unsupported TrueNAS versions, enforces account privileges (`web_shell` on 25.10; `web_shell` and `VM_WRITE` plus non-empty VM UUID on 26.0+), caps concurrent sessions (default 4, one per VM), closes idle sessions after 10 minutes or on server shutdown, and never logs or returns the shell auth token. Confirmation is bound to the VM id, name, UUID, live status, TrueNAS version, libvirt domain identifier, and terminal size |
 
-No other tool needs a token: the other write tools (`create_dataset`,
-`create_smb_share`, `create_nfs_share`, `install_app`, `start_app`,
-`download_update`, `create_scrub_schedule`, `run_scrub`, `create_snapshot`,
-`clone_snapshot`, `hold_snapshot`, `set_service_enabled`, `dismiss_alert`, `restore_alert`, `refresh_directory_cache`,
-`checkin_network_changes`, `rollback_network_changes`, `send_vm_console_keys`,
-`close_vm_console`) run directly (hidden and refused under `--read-only`), and read tools (`read_vm_console` included) never take one.
+No other tool needs a token: the other write tools (`create_smb_share`,
+`create_nfs_share`, `install_app`, `start_app`, `download_update`,
+`create_scrub_schedule`, `run_scrub`, `clone_snapshot`, `hold_snapshot`,
+`set_service_enabled`, `dismiss_alert`, `restore_alert`,
+`refresh_directory_cache`, `checkin_network_changes`,
+`rollback_network_changes`, `send_vm_console_keys`, `close_vm_console`) run
+directly (hidden and refused under `--read-only`), and read tools
+(`read_vm_console` included) never take one. `create_smb_share` and
+`create_nfs_share` remain direct write tools because they add a reversible
+share entry without modifying existing shares or data.
 
 **Elicitation (primary path).** If the client declared the MCP form
 elicitation capability, a destructive call without a valid token runs the
@@ -201,7 +207,7 @@ execute (`stop_app`, `delete_boot_environment`, `delete_app`,
 `delete_scrub_schedule`, `upgrade_app`, `update_app`, `system_reboot`,
 `apply_update`, `configure_directory_service`, `leave_directory_service`,
 `run_snapshot_task`, `run_replication`, `update_network_config`,
-`update_network_interface`, `release_snapshot`, `rollback_snapshot`,
+`update_network_interface`, `create_dataset`, `create_snapshot`, `release_snapshot`, `rollback_snapshot`,
 `delete_snapshot`, `control_service`, `create_user`, `update_user`,
 `create_group`, `update_group`, `update_smb_share`, `delete_smb_share`,
 `update_nfs_share`, `delete_nfs_share`, `set_share_acl`, `create_pool`, `offline_disk`, `online_disk`,
