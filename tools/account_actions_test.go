@@ -21,6 +21,9 @@ type accountWriteFake struct {
 	nextUser   int
 	smbGuest   string // smb.config guest; "" serves nobody
 	smbNoGuest bool   // smb.config reports no guest field
+	// keepPrimaryGroup makes user.delete with delete_group keep the
+	// primary group, as middleware does when its group.delete fails.
+	keepPrimaryGroup bool
 	// ownerLookup, when set, answers the personal-group owner lookup
 	// (user.query filtered on group.id) in place of the fixture rows.
 	ownerLookup func() (interface{}, map[string]interface{})
@@ -198,6 +201,9 @@ func (f *accountWriteFake) handle(method string, params json.RawMessage) (interf
 		for i, row := range *rows {
 			if n, _ := intID(row["id"]); n == id {
 				*rows = append((*rows)[:i], (*rows)[i+1:]...)
+				if opts, _ := p[1].(map[string]interface{}); method == "user.delete" && opts["delete_group"] == true {
+					f.deletePrimaryGroup(row)
+				}
 				return id, nil, true
 			}
 		}
@@ -213,6 +219,42 @@ func (f *accountWriteFake) handle(method string, params json.RawMessage) (interf
 		return map[string]interface{}{"guest": guest}, nil, true
 	}
 	return nil, nil, false
+}
+
+// deletePrimaryGroup removes the deleted user's primary group as
+// user.delete with delete_group does: only when the group has no
+// supplementary members (the user's own membership counts, since
+// middleware checks before removing the user) and no remaining user has it
+// as primary group. Otherwise the group is kept silently.
+func (f *accountWriteFake) deletePrimaryGroup(user map[string]interface{}) {
+	pg, _ := user["group"].(map[string]interface{})
+	gid, _ := intID(pg["id"])
+	uid, _ := intID(user["id"])
+	if f.keepPrimaryGroup {
+		return
+	}
+	for _, g := range user["groups"].([]interface{}) {
+		if n, _ := intID(g); n == gid {
+			return
+		}
+	}
+	for _, u := range f.users {
+		g, _ := u["group"].(map[string]interface{})
+		if n, _ := intID(g["id"]); n == gid {
+			return
+		}
+	}
+	for i, g := range f.groups {
+		if n, _ := intID(g["id"]); n == gid {
+			for _, m := range g["users"].([]interface{}) {
+				if n, _ := intID(m); n != uid {
+					return
+				}
+			}
+			f.groups = append(f.groups[:i], f.groups[i+1:]...)
+			return
+		}
+	}
 }
 
 // set changes field of the named user (or group, when user is false).

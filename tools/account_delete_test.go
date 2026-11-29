@@ -246,6 +246,73 @@ func TestDeleteUserWithDeleteGroup(t *testing.T) {
 			"still has other members")
 	})
 
+	t.Run("refused when the user is a supplementary member of its personal group", func(t *testing.T) {
+		r, fake, af := accountRegistry(t)
+		af.set(true, "alice", "groups", []interface{}{20})
+		af.set(false, "alice", "users", []interface{}{10})
+		assertRefused(t, r, fake, "delete_user", userDeleteMethod,
+			map[string]interface{}{"username": "alice", "delete_group": true},
+			"user 'alice' is also a supplementary member of it")
+	})
+
+	t.Run("carries over the delete_group warnings", func(t *testing.T) {
+		r, _, af := accountRegistry(t)
+		af.set(false, "alice", "smb", true)
+		out, err := r.CallTool(t.Context(), "delete_user", map[string]interface{}{"username": "alice", "delete_group": true, "dry_run": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertContainsAll(t, "preview", out,
+			"a group created later with gid 3000 gains that access",
+			"NFS share group mappings, app configuration",
+			"removes the group's SMB group mapping",
+		)
+	})
+
+	t.Run("group kept by TrueNAS is reported kept", func(t *testing.T) {
+		r, fake, af := accountRegistry(t)
+		af.mu.Lock()
+		af.keepPrimaryGroup = true
+		af.mu.Unlock()
+		_, out := confirmAndRun(t, r, fake, "delete_user", userDeleteMethod,
+			map[string]interface{}{"username": "alice", "delete_group": true})
+		resp := decodeObj(t, out)
+		if resp["deleted"] != true || resp["primary_group_deleted"] != nil || resp["primary_group_kept"] != "alice" {
+			t.Errorf("result = %v", resp)
+		}
+		assertContainsAll(t, "result", out, "kept primary group 'alice'", "is kept")
+	})
+
+	t.Run("group read-back failure is not reported deleted", func(t *testing.T) {
+		r, fake, af := accountRegistry(t)
+		args := map[string]interface{}{"username": "alice", "delete_group": true}
+		tok := destroyPreviewToken(t, r, "delete_user", args)
+		af.onQuery = func(method string) {
+			if method != "group.query" {
+				return
+			}
+			af.mu.Lock()
+			defer af.mu.Unlock()
+			for _, u := range af.users {
+				if u["username"] == "alice" {
+					return
+				}
+			}
+			af.fail["group.query"] = rpcErr("boom") // after user.delete
+		}
+		out, err := r.CallTool(t.Context(), "delete_user", mergeArgs(args, map[string]interface{}{"confirmation_token": tok}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := decodeObj(t, out)
+		if resp["deleted"] != true || resp["primary_group_deleted"] != nil || resp["primary_group_unverified"] != "alice" {
+			t.Errorf("result = %v", resp)
+		}
+		if n := len(fake.called(userDeleteMethod)); n != 1 {
+			t.Errorf("user.delete sent %d time(s), want 1", n)
+		}
+	})
+
 	t.Run("member added between preview and confirm refuses confirm", func(t *testing.T) {
 		r, fake, af := accountRegistry(t)
 		args := map[string]interface{}{"username": "alice", "delete_group": true}
