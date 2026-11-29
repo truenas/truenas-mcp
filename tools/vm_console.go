@@ -418,6 +418,7 @@ func (r *Registry) executeOpenVMConsole(ctx context.Context, client *truenas.Cli
 
 	session := newVMConsoleSession(sessionID, vmID, vmName, domain, cols, rows, shell, r.vmConsoles.sessionEnded)
 	session.vmPID = vmPID
+	session.statusInterval = r.vmConsoles.statusInterval
 	if err := r.vmConsoles.registerSession(session); err != nil {
 		reserved = false
 		session.Close("manager closed")

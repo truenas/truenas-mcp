@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"image/color"
 	"io"
 	"log"
 	"regexp"
@@ -56,6 +55,10 @@ const (
 	vtAttrReverse uint8 = 1 << 5
 )
 
+// defaultVMConsoleStatusInterval is the minimum time between the vm.status
+// checks read_vm_console makes for one session.
+const defaultVMConsoleStatusInterval = 3 * time.Second
+
 // vmConsoleHighlight describes a contiguous highlighted run on a single row
 // of the rendered terminal screen (0-indexed row, half-open [col_start, col_end)).
 // Raw screen text is intentionally omitted so highlights never bypass screen redaction.
@@ -64,7 +67,6 @@ type vmConsoleHighlight struct {
 	ColStart int      `json:"col_start"`
 	ColEnd   int      `json:"col_end"`
 	Attrs    []string `json:"attrs"`
-	Bg       string   `json:"bg,omitempty"`
 }
 
 // vmShellConn is the subset of *truenas.ShellConn used by vmConsoleSession.
@@ -132,6 +134,11 @@ type vmConsoleSession struct {
 	changed       chan struct{}
 	closed        bool
 	closeReason   string
+	// checkVMStatus state: the minimum time between vm.status checks, the
+	// last check and how many checks in a row read STOPPED.
+	statusInterval  time.Duration
+	lastStatusCheck time.Time
+	stoppedChecks   int
 
 	closeOnce     sync.Once
 	replies       chan []byte
@@ -278,37 +285,49 @@ func (s *vmConsoleSession) feedEmulator(data []byte) {
 	}
 }
 
-// checkVMStatus verifies that the backing VM is still running with the same
-// process ID recorded when the session opened. If the VM stopped or restarted
-// (leaving an orphaned virsh console stream), it ends the session and frees
-// its VM slot immediately. Transient vm.status errors are ignored.
+// checkVMStatus ends the session when the backing VM stopped or restarted,
+// which leaves an orphaned virsh console stream. Only a QEMU pid different
+// from the one recorded at open, or STOPPED on two consecutive checks, ends
+// it: an unreachable libvirt can briefly report every VM as STOPPED.
+// SUSPENDED keeps the same process and console, and ERROR, a missing pid or
+// a vm.status error can be a transient libvirt read failure, so none of them
+// end the session. It checks at most once per statusInterval.
 func (s *vmConsoleSession) checkVMStatus(ctx context.Context, client *truenas.Client) {
 	if client == nil {
 		return
 	}
 	s.mu.Lock()
-	closed := s.closed
+	now := time.Now()
+	if s.closed || now.Sub(s.lastStatusCheck) < s.statusInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastStatusCheck = now
 	vmID := s.vmID
 	vmPID := s.vmPID
 	s.mu.Unlock()
-	if closed {
-		return
-	}
 
 	statusObj, err := fetchVMStatus(ctx, client, vmID)
 	if err != nil {
 		return
 	}
-	state, _ := statusObj["state"].(string)
-	state = strings.ToUpper(state)
-	if state != "" && state != "RUNNING" {
-		s.endSession(fmt.Sprintf("VM is now %s; console session ended; call open_vm_console again after starting the VM", state))
-		return
-	}
 	if vmPID > 0 {
 		if newPID, ok := extractZFSInt64(statusObj["pid"]); ok && newPID > 0 && newPID != vmPID {
 			s.endSession("VM restarted; console session ended; call open_vm_console again")
+			return
 		}
+	}
+	state, _ := statusObj["state"].(string)
+	s.mu.Lock()
+	if strings.ToUpper(state) == "STOPPED" {
+		s.stoppedChecks++
+	} else {
+		s.stoppedChecks = 0
+	}
+	stopped := s.stoppedChecks >= 2
+	s.mu.Unlock()
+	if stopped {
+		s.endSession("VM is now STOPPED; console session ended; call open_vm_console again after starting the VM")
 	}
 }
 
@@ -511,40 +530,11 @@ func (s *vmConsoleSession) readScrollbackLocked(maxLines int) (string, int, bool
 	return strings.Join(rev, "\n"), len(rev), truncated
 }
 
-var vtBasicColorNames = [16]string{
-	"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-	"bright_black", "bright_red", "bright_green", "bright_yellow",
-	"bright_blue", "bright_magenta", "bright_cyan", "bright_white",
-}
-
-func formatVTColor(c color.Color) string {
-	if c == nil {
-		return ""
-	}
-	switch v := c.(type) {
-	case ansi.BasicColor:
-		if int(v) < len(vtBasicColorNames) {
-			return vtBasicColorNames[v]
-		}
-		return fmt.Sprintf("indexed:%d", uint8(v))
-	case ansi.IndexedColor:
-		if int(v) < len(vtBasicColorNames) {
-			return vtBasicColorNames[v]
-		}
-		return fmt.Sprintf("indexed:%d", uint8(v))
-	case ansi.RGBColor:
-		return fmt.Sprintf("#%02x%02x%02x", v.R, v.G, v.B)
-	default:
-		r, g, b, _ := c.RGBA()
-		return fmt.Sprintf("#%02x%02x%02x", uint8(r>>8), uint8(g>>8), uint8(b>>8))
-	}
-}
-
 func extractVMConsoleHighlights(emu *vt.Emulator) []vmConsoleHighlight {
 	type hlKey struct {
 		reverse bool
 		bold    bool
-		bg      string
+		bg      bool
 	}
 	var out []vmConsoleHighlight
 	rows, cols := emu.Height(), emu.Width()
@@ -575,7 +565,7 @@ func extractVMConsoleHighlights(emu *vt.Emulator) []vmConsoleHighlight {
 			if curKey.bold {
 				attrs = append(attrs, "bold")
 			}
-			if curKey.bg != "" {
+			if curKey.bg {
 				attrs = append(attrs, "bg")
 			}
 			out = append(out, vmConsoleHighlight{
@@ -583,7 +573,6 @@ func extractVMConsoleHighlights(emu *vt.Emulator) []vmConsoleHighlight {
 				ColStart: startCol,
 				ColEnd:   endCol,
 				Attrs:    attrs,
-				Bg:       curKey.bg,
 			})
 		}
 
@@ -599,8 +588,8 @@ func extractVMConsoleHighlights(emu *vt.Emulator) []vmConsoleHighlight {
 			}
 			rev := cell.Style.Attrs&vtAttrReverse != 0
 			bold := cell.Style.Attrs&vtAttrBold != 0
-			bg := formatVTColor(cell.Style.Bg)
-			if !rev && !bold && bg == "" {
+			bg := cell.Style.Bg != nil
+			if !rev && !bold && !bg {
 				flush(x)
 				continue
 			}
@@ -736,6 +725,8 @@ type vmConsoleManager struct {
 	idleTimeout   time.Duration
 	settleTimeout time.Duration
 	opener        vmShellOpener
+	// statusInterval is copied to each session (see checkVMStatus).
+	statusInterval time.Duration
 
 	sessions      map[string]*vmConsoleSession
 	ended         map[string]time.Time // sessionID -> when it ended remotely
@@ -755,6 +746,8 @@ func newVMConsoleManager() *vmConsoleManager {
 		sessions:      make(map[string]*vmConsoleSession),
 		ended:         make(map[string]time.Time),
 		vmInFlight:    make(map[int]string),
+		// See checkVMStatus.
+		statusInterval: defaultVMConsoleStatusInterval,
 	}
 }
 

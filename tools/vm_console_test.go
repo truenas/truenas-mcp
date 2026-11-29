@@ -1561,8 +1561,8 @@ func TestReadVMConsoleHighlights(t *testing.T) {
 		if h1["row"] != 3.0 || h1["col_start"] != 2.0 || h1["col_end"] != 12.0 {
 			t.Errorf("highlight[1] span = %+v, want row=3 col_start=2 col_end=12", h1)
 		}
-		if h1["bg"] != "blue" {
-			t.Errorf("highlight[1] bg = %v, want blue", h1["bg"])
+		if _, hasBg := h1["bg"]; hasBg {
+			t.Errorf("highlight[1] has a bg colour field, want only the attrs flag: %+v", h1)
 		}
 		attrs1, _ := h1["attrs"].([]interface{})
 		if len(attrs1) != 2 || attrs1[0] != "bold" || attrs1[1] != "bg" {
@@ -1693,33 +1693,121 @@ func TestReadVMConsoleDetectsRestartAndStop(t *testing.T) {
 		}
 	})
 
-	t.Run("VM stopped ends stale session", func(t *testing.T) {
+	t.Run("VM stopped on two consecutive checks ends stale session", func(t *testing.T) {
 		fs := newVMConsoleFakeServer(t, "25.10.0")
 		r := fs.newRegistry(t, []string{"debian"})
+		r.vmConsoles.statusInterval = 0
 		sid := openVMConsoleViaTool(t, r, "debian")
 
 		fs.mu.Lock()
 		fs.statuses[2] = map[string]interface{}{"state": "STOPPED", "pid": nil, "domain_state": "SHUTOFF"}
 		fs.mu.Unlock()
 
-		out, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
-			"console_id": sid,
-		})
-		if err != nil {
-			t.Fatalf("read_vm_console after stop: %v", err)
+		if res := readVMConsoleStatusResult(t, r, sid); res["connected"] != true {
+			t.Fatalf("one STOPPED check: connected = %v, want true", res["connected"])
 		}
-		var res map[string]interface{}
-		if err := json.Unmarshal([]byte(out), &res); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
+		res := readVMConsoleStatusResult(t, r, sid)
 		if res["connected"] != false {
-			t.Errorf("connected = %v, want false", res["connected"])
+			t.Errorf("two STOPPED checks: connected = %v, want false", res["connected"])
 		}
 		reason, _ := res["close_reason"].(string)
 		if !strings.Contains(reason, "STOPPED") || !strings.Contains(reason, "open_vm_console") {
 			t.Errorf("close_reason = %q, want mention of STOPPED and open_vm_console", reason)
 		}
 	})
+
+	// None of these end a live session, however often they are seen.
+	keeps := []struct {
+		name   string
+		status map[string]interface{} // nil: vm.status returns an error
+	}{
+		{"SUSPENDED with the same pid", map[string]interface{}{"state": "SUSPENDED", "pid": 4321.0, "domain_state": "PAUSED"}},
+		{"ERROR with a null pid", map[string]interface{}{"state": "ERROR", "pid": nil}},
+		{"RUNNING with a null pid", map[string]interface{}{"state": "RUNNING", "pid": nil, "domain_state": "RUNNING"}},
+		{"RUNNING with pid 0", map[string]interface{}{"state": "RUNNING", "pid": 0.0, "domain_state": "RUNNING"}},
+		{"vm.status error", nil},
+	}
+	for _, tc := range keeps {
+		t.Run(tc.name+" keeps the session", func(t *testing.T) {
+			fs := newVMConsoleFakeServer(t, "25.10.0")
+			r := fs.newRegistry(t, []string{"debian"})
+			r.vmConsoles.statusInterval = 0
+			sid := openVMConsoleViaTool(t, r, "debian")
+
+			fs.mu.Lock()
+			if tc.status == nil {
+				delete(fs.statuses, 2)
+			} else {
+				fs.statuses[2] = tc.status
+			}
+			fs.mu.Unlock()
+
+			for i := 0; i < 3; i++ {
+				if res := readVMConsoleStatusResult(t, r, sid); res["connected"] != true {
+					t.Fatalf("read %d: connected = %v, want true (close_reason %v)", i+1, res["connected"], res["close_reason"])
+				}
+			}
+		})
+	}
+
+	t.Run("a non-STOPPED check resets the STOPPED count", func(t *testing.T) {
+		fs := newVMConsoleFakeServer(t, "25.10.0")
+		r := fs.newRegistry(t, []string{"debian"})
+		r.vmConsoles.statusInterval = 0
+		sid := openVMConsoleViaTool(t, r, "debian")
+
+		for _, st := range []string{"STOPPED", "RUNNING", "STOPPED"} {
+			fs.mu.Lock()
+			fs.statuses[2] = map[string]interface{}{"state": st, "pid": nil}
+			fs.mu.Unlock()
+			if res := readVMConsoleStatusResult(t, r, sid); res["connected"] != true {
+				t.Fatalf("after %s: connected = %v, want true", st, res["connected"])
+			}
+		}
+	})
+
+	t.Run("vm.status is checked at most once per interval", func(t *testing.T) {
+		fs := newVMConsoleFakeServer(t, "25.10.0")
+		r := fs.newRegistry(t, []string{"debian"})
+		r.vmConsoles.statusInterval = time.Hour
+		sid := openVMConsoleViaTool(t, r, "debian")
+
+		fs.mu.Lock()
+		fs.statuses[2] = map[string]interface{}{"state": "STOPPED", "pid": nil}
+		fs.mu.Unlock()
+		for i := 0; i < 3; i++ {
+			if res := readVMConsoleStatusResult(t, r, sid); res["connected"] != true {
+				t.Fatalf("read %d: connected = %v, want true (only one check within the interval)", i+1, res["connected"])
+			}
+		}
+	})
+}
+
+func TestReadVMConsoleScrollbackLinesRange(t *testing.T) {
+	fs := newVMConsoleFakeServer(t, "25.10.0")
+	r := fs.newRegistry(t, []string{"debian"})
+	for _, n := range []int{-1, defaultVMConsoleScrollback + 1} {
+		_, err := r.handleReadVMConsole(context.Background(), nil, map[string]interface{}{
+			"console_id":       "vmcon_missing",
+			"scrollback_lines": float64(n),
+		})
+		if err == nil || !strings.Contains(err.Error(), "scrollback_lines must be between") {
+			t.Errorf("scrollback_lines=%d: err = %v, want range error", n, err)
+		}
+	}
+}
+
+func readVMConsoleStatusResult(t *testing.T, r *Registry, sid string) map[string]interface{} {
+	t.Helper()
+	out, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{"console_id": sid})
+	if err != nil {
+		t.Fatalf("read_vm_console: %v", err)
+	}
+	var res map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return res
 }
 
 func openVMConsoleViaTool(t *testing.T, r *Registry, vmName string) string {

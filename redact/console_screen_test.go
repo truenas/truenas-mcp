@@ -93,7 +93,7 @@ func TestConsoleScreenRedactsValuesPreservingBorders(t *testing.T) {
 	}
 }
 
-func TestConsoleToolOutput(t *testing.T) {
+func TestToolOutputKeepingKeysTextConsole(t *testing.T) {
 	raw, err := json.Marshal(map[string]interface{}{
 		"console_id": "vmcon_abcdef123456",
 		"screen": strings.Join([]string{
@@ -109,9 +109,9 @@ func TestConsoleToolOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := ConsoleToolOutput(string(raw), map[string]func(string) bool{
+	out := ToolOutputKeepingKeysText(string(raw), map[string]func(string) bool{
 		"console_id": func(v string) bool { return strings.HasPrefix(v, "vmcon_") },
-	})
+	}, map[string]func(string) string{"screen": ConsoleScreen, "scrollback": ConsoleScreen})
 
 	var decoded map[string]interface{}
 	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
@@ -136,5 +136,23 @@ func TestConsoleToolOutput(t *testing.T) {
 	}
 	if reason, _ := decoded["close_reason"].(string); strings.Contains(reason, "leak123") {
 		t.Errorf("close_reason leaked secret: %q", reason)
+	}
+}
+
+func TestToolOutputKeepingKeysTextOnlyTopLevel(t *testing.T) {
+	raw := `{"screen":"│ Password:    │","nested":{"screen":"Password: hunter2 │"},"token":"tok123"}`
+	out := ToolOutputKeepingKeysText(raw, nil, map[string]func(string) string{"screen": ConsoleScreen})
+	var decoded map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	if decoded["screen"] != "│ Password:    │" {
+		t.Errorf("top-level screen = %q, want the dialog line unchanged", decoded["screen"])
+	}
+	if strings.Contains(out, "hunter2") || strings.Contains(out, "tok123") {
+		t.Errorf("secret leaked: %s", out)
+	}
+	if got, want := ToolOutputKeepingKeysText(raw, nil, nil), ToolOutput(raw); got != want {
+		t.Errorf("no hooks: got %s, want ToolOutput %s", got, want)
 	}
 }

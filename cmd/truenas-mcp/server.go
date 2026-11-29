@@ -262,13 +262,11 @@ func keptTokenResult(toolName, s string, keep, keepCheckin, take func(string) bo
 	if password != "" {
 		keepers[mcp.GeneratedPasswordKey] = func(v string) bool { return v == password }
 	}
-	var redacted string
+	var console map[string]func(string) string
 	if !isError && (toolName == "open_vm_console" || toolName == "read_vm_console") {
-		redacted = redact.ConsoleToolOutput(s, keepers)
-	} else {
-		redacted = redact.ToolOutputKeepingKeys(s, keepers)
+		console = map[string]func(string) string{"screen": redact.ConsoleScreen, "scrollback": redact.ConsoleScreen}
 	}
-	text := capToolOutput(redacted)
+	text := capToolOutput(redact.ToolOutputKeepingKeysText(s, keepers, console))
 	if tok := keptToken(s, keep); tok != "" && !strings.Contains(text, tok) {
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: "Error: " + confirmationTooLargeMessage}},

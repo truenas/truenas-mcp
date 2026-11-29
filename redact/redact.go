@@ -1098,8 +1098,16 @@ func ToolOutputKeeping(s, key string, keep func(string) bool) string {
 // ToolOutputKeepingKeys is ToolOutputKeeping for several top-level keys,
 // each with its own keep function. keep is called at most once per key.
 func ToolOutputKeepingKeys(s string, keep map[string]func(string) bool) string {
+	return ToolOutputKeepingKeysText(s, keep, nil)
+}
+
+// ToolOutputKeepingKeysText is ToolOutputKeepingKeys, except that the string
+// value of a top-level field named in text (and not kept by keep) is
+// redacted with that function instead of Text. The VM console tools use it
+// to redact their screen and scrollback with ConsoleScreen.
+func ToolOutputKeepingKeysText(s string, keep map[string]func(string) bool, text map[string]func(string) string) string {
 	v, ok := decode([]byte(s))
-	if !ok || len(keep) == 0 {
+	if !ok || len(keep)+len(text) == 0 {
 		return ToolOutput(s)
 	}
 	obj, isObj := v.(map[string]interface{})
@@ -1110,6 +1118,14 @@ func ToolOutputKeepingKeys(s string, keep map[string]func(string) bool) string {
 	for key, fn := range keep {
 		if val, isStr := obj[key].(string); isStr && fn != nil && fn(val) {
 			kept[key] = val
+		}
+	}
+	for key, fn := range text {
+		if _, isKept := kept[key]; isKept || fn == nil {
+			continue
+		}
+		if val, isStr := obj[key].(string); isStr {
+			kept[key] = fn(val)
 		}
 	}
 	if len(kept) == 0 {
@@ -1132,66 +1148,6 @@ func ToolOutputKeepingKeys(s string, keep map[string]func(string) bool) string {
 	enc, err := encode(m, strings.Contains(s, "\n"))
 	if err != nil {
 		return ToolOutput(s)
-	}
-	return string(enc)
-}
-
-// ConsoleToolOutput is like ToolOutputKeepingKeys, except that top-level
-// "screen" and "scrollback" string fields are redacted with ConsoleScreen
-// instead of Text so terminal dialog layouts stay readable.
-func ConsoleToolOutput(s string, keep map[string]func(string) bool) string {
-	v, ok := decode([]byte(s))
-	if !ok {
-		return ToolOutputKeepingKeys(s, keep)
-	}
-	obj, isObj := v.(map[string]interface{})
-	if !isObj {
-		return ToolOutputKeepingKeys(s, keep)
-	}
-	_, hasScreen := obj["screen"].(string)
-	_, hasScrollback := obj["scrollback"].(string)
-	if !hasScreen && !hasScrollback {
-		return ToolOutputKeepingKeys(s, keep)
-	}
-	kept := map[string]string{}
-	for key, fn := range keep {
-		if val, isStr := obj[key].(string); isStr && fn != nil && fn(val) {
-			kept[key] = val
-		}
-	}
-	consoleFields := map[string]string{}
-	for _, field := range []string{"screen", "scrollback"} {
-		if _, isKept := kept[field]; isKept {
-			continue
-		}
-		if val, isStr := obj[field].(string); isStr {
-			consoleFields[field] = ConsoleScreen(val)
-		}
-	}
-	rest := make(map[string]interface{}, len(obj))
-	for k, val := range obj {
-		if _, ok := kept[k]; ok {
-			continue
-		}
-		if _, ok := consoleFields[k]; ok {
-			continue
-		}
-		rest[k] = val
-	}
-	out, _ := walkMap(rest, ctx{})
-	m, isMap := out.(map[string]interface{})
-	if !isMap {
-		return ToolOutputKeepingKeys(s, keep)
-	}
-	for k, val := range kept {
-		m[k] = val
-	}
-	for k, val := range consoleFields {
-		m[k] = val
-	}
-	enc, err := encode(m, strings.Contains(s, "\n"))
-	if err != nil {
-		return ToolOutputKeepingKeys(s, keep)
 	}
 	return string(enc)
 }
