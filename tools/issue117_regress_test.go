@@ -364,27 +364,36 @@ func TestIssue117FailClosedProjection(t *testing.T) {
 }
 
 func TestIssue117AlertDryRunCurrentStateIsSimplified(t *testing.T) {
-	alert := withSecrets(map[string]interface{}{
-		"uuid": "00000000-0000-0000-0000-000000000001", "id": "00000000-0000-0000-0000-000000000001",
-		"source": "Test", "klass": "ExampleAlert", "level": "WARNING",
-		"formatted": "Example alert", "text": "Example alert", "dismissed": false,
-		"node": "nas", "one_shot": false, "args": map[string]interface{}{"pool": "tank"},
-		"datetime":        map[string]interface{}{"$date": 1700000000000.0},
-		"last_occurrence": map[string]interface{}{"$date": 1700000000000.0},
-		"mail":            map[string]interface{}{"password": issue117Secret},
-		"key":             "alert-dedup-key",
-	})
+	makeAlert := func(uuid string, dismissed bool) map[string]interface{} {
+		return withSecrets(map[string]interface{}{
+			"uuid": uuid, "id": uuid,
+			"source": "Test", "klass": "ExampleAlert", "level": "WARNING",
+			"formatted": "Example alert", "text": "Example alert", "dismissed": dismissed,
+			"node": "nas", "one_shot": false, "args": map[string]interface{}{"pool": "tank"},
+			"datetime":        map[string]interface{}{"$date": 1700000000000.0},
+			"last_occurrence": map[string]interface{}{"$date": 1700000000000.0},
+			"mail":            map[string]interface{}{"password": issue117Secret},
+			"key":             "alert-dedup-key",
+		})
+	}
+	const (
+		activeUUID    = "00000000-0000-0000-0000-000000000001"
+		dismissedUUID = "00000000-0000-0000-0000-000000000002"
+	)
 	client, fake := newFakeClientWith(t, map[string]interface{}{
-		"alert.list":    []interface{}{alert},
+		"alert.list":    []interface{}{makeAlert(activeUUID, false), makeAlert(dismissedUUID, true)},
 		"alert.dismiss": nil,
 		"alert.restore": nil,
 	}, nil)
 	r := NewRegistry(client, nil)
 
-	for _, tool := range []string{"dismiss_alert", "restore_alert"} {
-		t.Run(tool, func(t *testing.T) {
-			out, err := r.CallTool(t.Context(), tool, map[string]interface{}{
-				"uuid":    "00000000-0000-0000-0000-000000000001",
+	for _, tc := range []struct{ tool, method, uuid string }{
+		{"dismiss_alert", "alert.dismiss", activeUUID},
+		{"restore_alert", "alert.restore", dismissedUUID},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			out, err := r.CallTool(t.Context(), tc.tool, map[string]interface{}{
+				"uuid":    tc.uuid,
 				"dry_run": true,
 			})
 			if err != nil {
@@ -396,17 +405,17 @@ func TestIssue117AlertDryRunCurrentStateIsSimplified(t *testing.T) {
 			if state == nil {
 				t.Fatalf("current_state missing: %s", out)
 			}
-			assertKeysAllowed(t, tool+" current_state", state, alertOutputFields)
+			assertKeysAllowed(t, tc.tool+" current_state", state, alertOutputFields)
 			if _, ok := state["mail"]; ok {
-				t.Errorf("%s dry-run current_state still has mail: %s", tool, out)
+				t.Errorf("%s dry-run current_state still has mail: %s", tc.tool, out)
 			}
 			if _, ok := state["key"]; ok {
-				t.Errorf("%s dry-run current_state still has key: %s", tool, out)
+				t.Errorf("%s dry-run current_state still has key: %s", tc.tool, out)
 			}
-			if state["uuid"] != "00000000-0000-0000-0000-000000000001" {
+			if state["uuid"] != tc.uuid {
 				t.Errorf("current_state.uuid = %v", state["uuid"])
 			}
-			if n := len(fake.called(map[string]string{"dismiss_alert": "alert.dismiss", "restore_alert": "alert.restore"}[tool])); n != 0 {
+			if n := len(fake.called(tc.method)); n != 0 {
 				t.Errorf("dry-run called the write method %d times", n)
 			}
 		})
