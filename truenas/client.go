@@ -76,6 +76,10 @@ type Client struct {
 	// nothing (not even a pong) arrives within pongWait.
 	pingInterval time.Duration
 	pongWait     time.Duration
+	// recvFrames maps each live connection to a count of the frames
+	// (responses, notifications and pongs) received on it, so a timed-out
+	// request can tell a silent socket from a healthy one.
+	recvFrames sync.Map // *websocket.Conn -> *atomic.Uint64
 
 	legacyWarning sync.Once
 
@@ -430,8 +434,11 @@ func (c *Client) connect(ctx context.Context) error {
 	// Keepalive: any inbound frame or pong extends the read deadline, so a
 	// half-open connection is noticed instead of every call timing out.
 	pongWait := c.pongWait
+	recv := new(atomic.Uint64)
+	c.recvFrames.Store(conn, recv)
 	conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
+		recv.Add(1)
 		return conn.SetReadDeadline(time.Now().Add(pongWait))
 	})
 	done := make(chan struct{})
@@ -488,6 +495,9 @@ func (c *Client) readLoop(conn *websocket.Conn, done chan struct{}) {
 		err := conn.ReadJSON(&resp)
 		if err == nil {
 			conn.SetReadDeadline(time.Now().Add(c.pongWait))
+			if recv, ok := c.recvFrames.Load(conn); ok {
+				recv.(*atomic.Uint64).Add(1)
+			}
 		}
 		if err != nil {
 			c.dropConn(conn, readError(err))
@@ -589,7 +599,17 @@ func (c *Client) dropConn(conn *websocket.Conn, err error) {
 	}
 	c.connMu.Unlock()
 	conn.Close()
+	c.recvFrames.Delete(conn)
 	c.failPending(conn, err)
+}
+
+// framesReceived returns how many frames have been received on conn, or 0
+// once conn has been dropped.
+func (c *Client) framesReceived(conn *websocket.Conn) uint64 {
+	if recv, ok := c.recvFrames.Load(conn); ok {
+		return recv.(*atomic.Uint64).Load()
+	}
+	return 0
 }
 
 // failPending delivers err to every request in flight on conn (called when
@@ -1099,6 +1119,7 @@ func (c *Client) roundTrip(ctx context.Context, conn *websocket.Conn, method str
 	// Register the response channel BEFORE writing, to avoid a race where
 	// the response arrives before we add the channel to the pending map.
 	ch := make(chan *responseResult, 1)
+	framesAtSend := c.framesReceived(conn)
 	c.pendingMu.Lock()
 	c.pending[key] = &pendingCall{conn: conn, ch: ch, sensitiveResult: isSensitiveResultMethod(method)}
 	c.pendingMu.Unlock()
@@ -1150,7 +1171,7 @@ func (c *Client) roundTrip(ctx context.Context, conn *websocket.Conn, method str
 		return nil, fmt.Errorf("request cancelled (method: %s): %w", method, ctx.Err())
 	case <-timer.C:
 		c.abandonPending(key)
-		return nil, &RequestTimeoutError{Method: method, Timeout: timeout, conn: conn}
+		return nil, &RequestTimeoutError{Method: method, Timeout: timeout, conn: conn, framesAtSend: framesAtSend}
 	}
 }
 
@@ -1162,9 +1183,10 @@ var ErrRequestTimeout = errors.New("request timed out")
 // timeout expires locally. The request may still run on TrueNAS. It records
 // the connection the request was sent on, for ResetAfterTimeout.
 type RequestTimeoutError struct {
-	Method  string
-	Timeout time.Duration
-	conn    *websocket.Conn
+	Method       string
+	Timeout      time.Duration
+	conn         *websocket.Conn
+	framesAtSend uint64 // frames received on conn before the request was sent
 }
 
 func (e *RequestTimeoutError) Error() string {
@@ -1176,12 +1198,18 @@ func (e *RequestTimeoutError) Is(target error) bool { return target == ErrReques
 // ResetAfterTimeout drops the connection a timed-out request was sent on,
 // so the next call dials a fresh session instead of waiting on a socket
 // that may be half-open (for example, after interface.commit moved the
-// interface IP). It does nothing unless err is a local RequestTimeoutError,
-// and it never closes a newer connection dialed since that request was sent.
-// It reports whether a connection was dropped.
+// interface IP). It does nothing unless err is a local RequestTimeoutError
+// and the connection has received nothing (not even a pong) since the
+// request was sent: a connection that is still receiving is healthy, so it
+// and the other calls in flight on it are left alone. It never closes a
+// newer connection dialed since that request was sent. It reports whether
+// a connection was dropped.
 func (c *Client) ResetAfterTimeout(err error) bool {
 	var te *RequestTimeoutError
 	if c == nil || !errors.As(err, &te) || te.conn == nil {
+		return false
+	}
+	if c.framesReceived(te.conn) != te.framesAtSend {
 		return false
 	}
 	c.dropConn(te.conn, errors.New("connection reset after request timeout"))

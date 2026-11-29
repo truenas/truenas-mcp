@@ -467,6 +467,18 @@ type networkChange struct {
 	Verified     bool
 	CheckinToken string
 	CheckinNonce string
+	// CheckinExpiresAt is when CheckinToken stops being accepted; zero
+	// means RollbackAt plus checkinGrace.
+	CheckinExpiresAt time.Time
+}
+
+// nonceExpiry is how long the change's check-in nonce must stay marked used:
+// until its token expires.
+func (c *networkChange) nonceExpiry() time.Time {
+	if !c.CheckinExpiresAt.IsZero() {
+		return c.CheckinExpiresAt
+	}
+	return c.RollbackAt.Add(checkinGrace)
 }
 
 func (c *networkChange) view() map[string]interface{} {
@@ -1814,8 +1826,8 @@ func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sys
 		}
 		return "", replyError("connection to TrueNAS lost during migrate_connection and check-in window elapsed; call get_pending_network_changes", reply)
 	}
-	tok, nonce, err := mintCheckinTokenUntil(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt,
-		checkinTokenExpiry(change, remaining != nil))
+	tokExpires := checkinTokenExpiry(change, remaining != nil)
+	tok, nonce, err := mintCheckinTokenUntil(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt, tokExpires)
 	if err != nil {
 		return "", err
 	}
@@ -1823,6 +1835,7 @@ func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sys
 	change.Verified = false
 	change.CheckinToken = tok
 	change.CheckinNonce = nonce
+	change.CheckinExpiresAt = tokExpires
 	r.setNetChange(change)
 	reply := map[string]interface{}{
 		"status":                  "awaiting_checkin",
@@ -1933,8 +1946,8 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		// be half-open (for example, after the old IP disappeared). Drop
 		// that connection only, so post-error probes dial a fresh one
 		// instead of hanging on the dead socket until keepalive expiry.
-		// Other errors leave the connection (and calls in flight on it)
-		// alone.
+		// Other errors, and a connection still receiving frames, leave the
+		// connection (and calls in flight on it) alone.
 		client.ResetAfterTimeout(commitErr)
 		change.Outcome = "connection_lost"
 		r.setNetChange(change)
@@ -2568,7 +2581,7 @@ func (r *Registry) refuseMismatchedOwnChange(ctx context.Context, client *truena
 	}
 	r.setNetOutcome(own.CommittedAt, outcome)
 	if own.CheckinNonce != "" {
-		r.markCheckinNonceUsed(own.CheckinNonce, own.RollbackAt.Add(checkinGrace))
+		r.markCheckinNonceUsed(own.CheckinNonce, own.nonceExpiry())
 	}
 	reply := map[string]interface{}{
 		"status":      "verification_failed",
@@ -2630,7 +2643,7 @@ func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, cl
 	}
 	own := r.netChangeCopy()
 	if own != nil && own.CheckinNonce != "" && (tokenChange == nil || own.CheckinNonce == tokenChange.CheckinNonce) {
-		r.markCheckinNonceUsed(own.CheckinNonce, own.RollbackAt.Add(checkinGrace))
+		r.markCheckinNonceUsed(own.CheckinNonce, own.nonceExpiry())
 	}
 	c := own
 	if tokenChange != nil && (own == nil || own.CheckinNonce != tokenChange.CheckinNonce) {
@@ -2719,7 +2732,7 @@ func (r *Registry) handleRollbackNetworkChangesWithDryRun(ctx context.Context, c
 			c.Outcome = resolveOutcome(ctx, client, c)
 			r.setNetOutcome(c.CommittedAt, c.Outcome)
 			if c.CheckinNonce != "" {
-				r.markCheckinNonceUsed(c.CheckinNonce, c.RollbackAt.Add(checkinGrace))
+				r.markCheckinNonceUsed(c.CheckinNonce, c.nonceExpiry())
 			}
 		}
 		reply["last_change"] = c.view()

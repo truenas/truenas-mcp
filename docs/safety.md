@@ -499,9 +499,10 @@ the reply also has `outcome_pending: true`. Call
 The wait for the `interface.commit` reply itself is bounded: at most 30
 seconds (10 seconds with `migrate_connection: true`), and never more than half
 the check-in window, leaving time to probe and to check in. If that
-wait runs out, the server drops only the connection the commit was sent on
-and continues as for a dropped connection; other errors leave the connection
-alone. If TrueNAS is reachable but its check-in timer never appears, the reply
+wait runs out and the connection the commit was sent on has received nothing
+since (not even a keepalive pong), the server drops only that connection and
+continues as for a dropped connection; a connection still receiving, and
+other errors, leave it alone. If TrueNAS is reachable but its check-in timer never appears, the reply
 is `unknown` and says nothing was rolled back; call
 `get_pending_network_changes` to see the state. In every reply,
 `committed_at` is when the commit was sent, and `rollback_at` and

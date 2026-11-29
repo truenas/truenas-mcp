@@ -688,6 +688,9 @@ func TestMigrationBlockingCommitTimingAndWindowCap(t *testing.T) {
 		if p.RollbackAt != rollbackAt.Unix() {
 			t.Errorf("token rollback_at = %d, want %d", p.RollbackAt, rollbackAt.Unix())
 		}
+		if own := r.netChangeCopy(); own == nil || own.nonceExpiry().Unix() != p.ExpiresAt {
+			t.Errorf("originating nonce expiry does not match token expires_at %d: %+v", p.ExpiresAt, own)
+		}
 
 		r2, _ := netRegistryForSim(t, sim, "192.0.2.32")
 		checkOut, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": tok})
@@ -865,6 +868,32 @@ func TestCheckinTokenExpiryCoversLateTimer(t *testing.T) {
 	}
 
 	r2, fake2 := netRegistryForSim(t, sim, "192.0.2.32")
+
+	// The receiver takes the rollback time from the token, not from its
+	// (extended) expiry.
+	got, gotExp, reason := r2.verifyCheckinToken(t.Context(), r2.client, mint(false))
+	if reason != "" {
+		t.Fatalf("verifyCheckinToken: %s", reason)
+	}
+	if !got.RollbackAt.Equal(change.RollbackAt.Truncate(time.Second)) || got.Timeout != 60 {
+		t.Errorf("receiver rollback_at = %s timeout = %d, want %s and 60", got.RollbackAt, got.Timeout, change.RollbackAt)
+	}
+	if want := checkinTokenExpiry(change, false).Truncate(time.Second); !gotExp.Equal(want) {
+		t.Errorf("receiver expiry = %s, want %s", gotExp, want)
+	}
+
+	// The originating server keeps the nonce marked used until the token
+	// expires, not only until rollback plus checkinGrace.
+	own := *change
+	own.CheckinExpiresAt = checkinTokenExpiry(change, false)
+	if got := own.nonceExpiry(); !got.Equal(own.CheckinExpiresAt) {
+		t.Errorf("nonceExpiry = %s, want token expiry %s", got, own.CheckinExpiresAt)
+	}
+	own.CheckinExpiresAt = time.Time{}
+	if got := own.nonceExpiry(); !got.Equal(change.RollbackAt.Add(checkinGrace)) {
+		t.Errorf("nonceExpiry without token expiry = %s, want %s", got, change.RollbackAt.Add(checkinGrace))
+	}
+
 	_, err = r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": mint(true)})
 	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "expired") {
 		t.Errorf("token past TrueNAS's reported window: %v", body)
