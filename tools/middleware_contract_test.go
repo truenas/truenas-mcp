@@ -64,6 +64,7 @@ var middlewareMethodContract = map[string]string{
 	"directoryservices.leave":         "25.10",
 	"directoryservices.status":        "25.10",
 	"directoryservices.update":        "25.10",
+	"docker.config":                   "25.10",
 	"filesystem.getacl":               "25.10",
 	"filesystem.listdir":              "25.10",
 	"filesystem.put":                  "25.10",

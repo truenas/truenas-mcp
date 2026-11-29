@@ -624,9 +624,10 @@ func TestAppHostPathReviewFollowups(t *testing.T) {
 
 	t.Run("acl_enable with a valid acl.path is accepted", func(t *testing.T) {
 		r, fake := hostPathReviewFake(t, nil, nil)
+		addHostPathDatasets(fake, "tank/apps/jellyfin/acl-config")
 		values := cloneValues(validHostPathValues())
 		values["storage"].(map[string]interface{})["config"] = hostPathACLConfig(
-			"/mnt/tank/apps/jellyfin/config", "/mnt/tank/apps/jellyfin/data")
+			"/mnt/tank/apps/jellyfin/config", "/mnt/tank/apps/jellyfin/acl-config")
 		out, err := r.CallTool(t.Context(), "install_app", map[string]interface{}{
 			"app_name": "media", "catalog_app": "jellyfin", "train": "community", "values": values,
 		})
@@ -1008,5 +1009,146 @@ func TestAppHostPathClassifyAndSchemaNits(t *testing.T) {
 		values := cloneValues(validHostPathValues())
 		values["storage"].(map[string]interface{})["media_dir"] = "/mnt/tank/apps/jellyfin/media.data"
 		mustAccept(t, schema, values, []string{"tank/apps/jellyfin/media.data"})
+	})
+}
+
+func TestInstallAppPoolCheckAndOverlappingHostPaths(t *testing.T) {
+	t.Run("install_app blocks when Apps has no pool selected", func(t *testing.T) {
+		for _, poolVal := range []interface{}{nil, ""} {
+			for _, dryRun := range []bool{true, false} {
+				r, fake := hostPathReviewFake(t, nil, nil)
+				fake.results["docker.config"] = map[string]interface{}{"pool": poolVal}
+				_, err := r.CallTool(t.Context(), "install_app", map[string]interface{}{
+					"app_name": "media", "catalog_app": "jellyfin", "train": "community",
+					"values": validHostPathValues(), "dry_run": dryRun,
+				})
+				if err == nil {
+					t.Fatalf("pool=%v dry_run=%v: expected Apps pool error", poolVal, dryRun)
+				}
+				if !strings.Contains(err.Error(), appsNoPoolMessage) {
+					t.Errorf("pool=%v dry_run=%v: err = %q, want %q", poolVal, dryRun, err.Error(), appsNoPoolMessage)
+				}
+				if n := len(fake.called("app.create")); n != 0 {
+					t.Errorf("app.create called %d times", n)
+				}
+			}
+		}
+	})
+
+	t.Run("install_app dry_run with empty values and no Apps pool reports both problems", func(t *testing.T) {
+		r, fake := hostPathReviewFake(t, nil, nil)
+		fake.results["docker.config"] = map[string]interface{}{"pool": nil}
+		_, err := r.CallTool(t.Context(), "install_app", map[string]interface{}{
+			"app_name": "media", "catalog_app": "jellyfin", "train": "community",
+			"values": map[string]interface{}{}, "dry_run": true,
+		})
+		if err == nil {
+			t.Fatal("expected error when both Apps pool is unset and values are empty")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, appsNoPoolMessage) {
+			t.Errorf("err = %q, want Apps pool message", msg)
+		}
+		if !strings.Contains(msg, "storage validation failed") {
+			t.Errorf("err = %q, want storage validation error too", msg)
+		}
+		if strings.Index(msg, appsNoPoolMessage) > strings.Index(msg, "storage validation failed") {
+			t.Errorf("err = %q, want Apps pool problem reported before storage validation", msg)
+		}
+		if n := len(fake.called("app.create")); n != 0 {
+			t.Errorf("app.create called %d times", n)
+		}
+	})
+
+	t.Run("install_app blocks duplicate host path across two storage slots", func(t *testing.T) {
+		for _, dryRun := range []bool{true, false} {
+			r, fake := hostPathReviewFake(t, nil, nil)
+			values := cloneValues(validHostPathValues())
+			setStoragePath(values, "config", "/mnt/tank/apps/jellyfin/data")
+			_, err := r.CallTool(t.Context(), "install_app", map[string]interface{}{
+				"app_name": "media", "catalog_app": "jellyfin", "train": "community",
+				"values": values, "dry_run": dryRun,
+			})
+			if err == nil {
+				t.Fatalf("dry_run=%v: expected duplicate host path error", dryRun)
+			}
+			msg := err.Error()
+			for _, want := range []string{"storage.config", "storage.data", "/mnt/tank/apps/jellyfin/data"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("dry_run=%v: err = %q, want %q", dryRun, msg, want)
+				}
+			}
+			if n := len(fake.called("app.create")); n != 0 {
+				t.Errorf("app.create called %d times", n)
+			}
+		}
+	})
+
+	t.Run("install_app blocks nested host path across two storage slots", func(t *testing.T) {
+		r, fake := hostPathReviewFake(t, nil, nil)
+		addHostPathDatasets(fake, "tank/apps/jellyfin/config/sub")
+		values := cloneValues(validHostPathValues())
+		setStoragePath(values, "data", "/mnt/tank/apps/jellyfin/config/sub")
+		_, err := r.CallTool(t.Context(), "install_app", map[string]interface{}{
+			"app_name": "media", "catalog_app": "jellyfin", "train": "community",
+			"values": values, "dry_run": true,
+		})
+		if err == nil {
+			t.Fatal("expected nested host path error")
+		}
+		msg := err.Error()
+		for _, want := range []string{"storage.config", "storage.data", "nested"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("err = %q, want %q", msg, want)
+			}
+		}
+		if n := len(fake.called("app.create")); n != 0 {
+			t.Errorf("app.create called %d times", n)
+		}
+	})
+
+	t.Run("update_app blocks duplicate and nested host paths against unchanged slots", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			newPath  string
+			extraDS  string
+			wantWord string
+		}{
+			{"same path", "/mnt/tank/apps/jellyfin/config", "", "same host path"},
+			{"nested child path", "/mnt/tank/apps/jellyfin/config/sub", "tank/apps/jellyfin/config/sub", "nested"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r, fake := hostPathReviewFake(t, nil, nil)
+				if tc.extraDS != "" {
+					addHostPathDatasets(fake, tc.extraDS)
+				}
+				fake.results["app.config"] = validHostPathValues()
+				// Partial storage update changes only data to collide with unchanged config.
+				values := map[string]interface{}{
+					"storage": map[string]interface{}{
+						"data": hostPathVolume(tc.newPath),
+					},
+				}
+				for _, dryRun := range []bool{true, false} {
+					_, err := r.CallTool(t.Context(), "update_app", map[string]interface{}{
+						"app_name": "jellyfin", "values": values,
+						"allow_storage_change": true, "dry_run": dryRun,
+					})
+					if err == nil {
+						t.Fatalf("dry_run=%v: expected overlap error", dryRun)
+					}
+					msg := err.Error()
+					for _, want := range []string{"storage.config", "storage.data", tc.wantWord} {
+						if !strings.Contains(msg, want) {
+							t.Errorf("dry_run=%v: err = %q, want %q", dryRun, msg, want)
+						}
+					}
+				}
+				if n := len(fake.called("app.update")); n != 0 {
+					t.Errorf("app.update called %d times", n)
+				}
+			})
+		}
 	})
 }
