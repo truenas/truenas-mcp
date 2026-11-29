@@ -906,3 +906,52 @@ func TestCheckinTokenExpiryCoversLateTimer(t *testing.T) {
 		t.Errorf("interface.checkin sent %d times, want 1", n)
 	}
 }
+
+func TestTokenCheckinPersistsLastChangeOnCheckingInInstance(t *testing.T) {
+	withFastProbe(t)
+	r1, sim, fake1 := netRegistry(t)
+	dhcpMigrationSim(sim)
+	dropCommitAndRefuse(fake1)
+
+	out, err := r1.CallTool(t.Context(), "update_network_interface", approve(t, r1, "update_network_interface", migrationArgs()))
+	if err != nil {
+		t.Fatalf("update_network_interface: %v", err)
+	}
+	handoff := decode(t, out)
+	tok, _ := handoff["checkin_token"].(string)
+	if tok == "" {
+		t.Fatalf("missing checkin_token in handoff: %s", out)
+	}
+
+	// Second instance pointed at the new address checks in with the token.
+	r2, _ := netRegistryForSim(t, sim, "192.0.2.32")
+	chkOut, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": tok})
+	if err != nil {
+		t.Fatalf("checkin_network_changes: %v", err)
+	}
+	chk := decode(t, chkOut)
+	if chk["status"] != "checked_in" || chk["checked_in_with_token"] != true {
+		t.Fatalf("unexpected check-in reply: %s", chkOut)
+	}
+	wantLast, _ := json.Marshal(chk["last_change"])
+	if len(wantLast) == 0 || string(wantLast) == "null" {
+		t.Fatalf("checkin_network_changes reply missing last_change: %s", chkOut)
+	}
+
+	// get_pending_network_changes on instance B must return the same checked_in last_change.
+	pendOut, err := r2.CallTool(t.Context(), "get_pending_network_changes", nil)
+	if err != nil {
+		t.Fatalf("get_pending_network_changes: %v", err)
+	}
+	pend := decode(t, pendOut)
+	gotLast, _ := json.Marshal(pend["last_change"])
+	if string(gotLast) != string(wantLast) {
+		t.Errorf("get_pending_network_changes last_change =\n%s\nwant\n%s", gotLast, wantLast)
+	}
+	if _, hasTok := pend["checkin_token"]; hasTok {
+		t.Errorf("get_pending_network_changes should not expose checkin_token after check-in: %s", pendOut)
+	}
+	if r2.ownsWaitingChange() {
+		t.Errorf("ownsWaitingChange() = true after completed token check-in, want false")
+	}
+}

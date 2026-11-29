@@ -761,7 +761,7 @@ func (r *Registry) registerNetworkInterfaceTools() {
 			Name: "get_pending_network_changes",
 			Description: "Show the state of the interface check-in window. `state` is awaiting_checkin (a committed change rolls back automatically in " +
 				"`remaining_seconds` unless checkin_network_changes is called), staged (saved but not applied, for example from the web UI) or none. " +
-				"`last_change` is the last change this server committed and its `outcome` (awaiting_checkin, connection_lost, checked_in, rolled_back, " +
+				"`last_change` is the last change this server committed or checked in with a `checkin_token` and its `outcome` (awaiting_checkin, connection_lost, checked_in, rolled_back, " +
 				"changed_elsewhere or unknown), worked out by comparing the interface with the values before and after the change. Needs an API key " +
 				"with the NETWORK_INTERFACE_WRITE role, because TrueNAS guards these methods with it.",
 			InputSchema: map[string]interface{}{
@@ -2660,8 +2660,16 @@ func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, cl
 			reply["message"] = "The automatic rollback ran before the check-in arrived; the interface has its previous configuration."
 			return "", replyError("the change was rolled back before the check-in arrived", reply)
 		}
-		if outcome == "checked_in" && own != nil && own.CommittedAt.Equal(c.CommittedAt) {
-			r.setNetOutcome(own.CommittedAt, outcome)
+		if outcome == "checked_in" {
+			if own != nil && own.CommittedAt.Equal(c.CommittedAt) && (tokenChange == nil || own.CheckinNonce == tokenChange.CheckinNonce) {
+				r.setNetOutcome(own.CommittedAt, outcome)
+			} else if tokenChange != nil && c == tokenChange {
+				stored := *tokenChange
+				stored.Outcome = outcome
+				stored.Verified = true
+				stored.CheckinToken = ""
+				r.setNetChange(&stored)
+			}
 		}
 		c.Outcome = outcome
 		reply["last_change"] = c.view()

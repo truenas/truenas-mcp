@@ -766,7 +766,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
 - **query_network_interfaces** - Interfaces with configured aliases and the addresses actually on them
   - Each applied address is marked `static`, `dynamic` (DHCP or SLAAC) or `link_local`; `this_server_connection` marks the interface this server uses
   - `name` returns one interface. `pending_changes` shows the check-in state when the key has the role to read it
-- **get_pending_network_changes** - Whether interface changes are staged or waiting for check-in, `remaining_seconds`, the active `checkin_token` when waiting, and the outcome of the last change this server made
+- **get_pending_network_changes** - Whether interface changes are staged or waiting for check-in, `remaining_seconds`, the active `checkin_token` when waiting, and the outcome of the last change this server committed or checked in with a `checkin_token`
 - **update_network_config** - Change gateways, nameservers, hostname or domain (**destructive**)
   - **Requires a `confirmation_token`**. Sends only the values that change
   - Applies immediately with no automatic rollback; the preview lists the previous values
