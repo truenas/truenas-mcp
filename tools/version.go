@@ -24,14 +24,14 @@ type VersionRange struct {
 var toolVersionMu sync.RWMutex
 var toolVersion = map[string]VersionRange{
 	// System
-	"system_info":     {Min: truenas.MinSupported},
-	"system_health":   {Min: truenas.MinSupported},
+	"system_info":        {Min: truenas.MinSupported},
+	"system_health":      {Min: truenas.MinSupported},
 	"get_ui_certificate": {Min: truenas.MinSupported},
-	"check_updates":   {Min: truenas.MinSupported},
-	"update_status":   {Min: truenas.MinSupported},
-	"download_update": {Min: truenas.MinSupported},
-	"apply_update":    {Min: truenas.MinSupported},
-	"system_reboot":   {Min: truenas.MinSupported},
+	"check_updates":      {Min: truenas.MinSupported},
+	"update_status":      {Min: truenas.MinSupported},
+	"download_update":    {Min: truenas.MinSupported},
+	"apply_update":       {Min: truenas.MinSupported},
+	"system_reboot":      {Min: truenas.MinSupported},
 	// Boot environments
 	"query_boot_environments":      {Min: truenas.MinSupported},
 	"get_current_boot_environment": {Min: truenas.MinSupported},

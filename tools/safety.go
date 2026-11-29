@@ -66,14 +66,14 @@ type Safety struct {
 // one-way change must be Destructive.
 var toolSafety = map[string]Safety{
 	// System
-	"system_info":     {Access: Read},
-	"system_health":   {Access: Read},
+	"system_info":        {Access: Read},
+	"system_health":      {Access: Read},
 	"get_ui_certificate": {Access: Read},
-	"check_updates":   {Access: Read},
-	"update_status":   {Access: Read},
-	"download_update": {Access: Write},
-	"apply_update":    {Access: Destructive},
-	"system_reboot":   {Access: Destructive},
+	"check_updates":      {Access: Read},
+	"update_status":      {Access: Read},
+	"download_update":    {Access: Write},
+	"apply_update":       {Access: Destructive},
+	"system_reboot":      {Access: Destructive},
 
 	// Boot environments
 	"query_boot_environments":      {Access: Read},

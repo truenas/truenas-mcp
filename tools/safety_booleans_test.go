@@ -145,10 +145,10 @@ func TestNonBooleanDryRunAndConfirmRejected(t *testing.T) {
 			map[string]interface{}{"name": fixtureTaskDataset},
 			map[string]interface{}{"id": "tank/apps/jellyfin/config", "name": "tank/apps/jellyfin/config", "type": "FILESYSTEM"},
 		},
-		"replication.query":        replicationTaskFixtures()["replication.query"],
-		"pool.snapshottask.query":  replicationTaskFixtures()["pool.snapshottask.query"],
-		"pool.snapshot.query":      replicationTaskFixtures()["pool.snapshot.query"],
-		"service.query":            registryServiceFixtures(),
+		"replication.query":       replicationTaskFixtures()["replication.query"],
+		"pool.snapshottask.query": replicationTaskFixtures()["pool.snapshottask.query"],
+		"pool.snapshot.query":     replicationTaskFixtures()["pool.snapshot.query"],
+		"service.query":           registryServiceFixtures(),
 	}))), nil)
 	fake.handle = uploadTargetAbsent(fake.handle)
 	r := NewRegistry(client, nil)

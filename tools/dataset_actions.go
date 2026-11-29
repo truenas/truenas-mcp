@@ -336,11 +336,11 @@ func (c *storageConsumers) all() []string {
 
 func (c *storageConsumers) previewMap() map[string]interface{} {
 	m := map[string]interface{}{
-		"smb_shares":       nonNilStrings(c.SMBShares),
-		"nfs_shares":       nonNilStrings(c.NFSShares),
-		"vms":              nonNilStrings(c.VMs),
-		"apps":             nonNilStrings(c.Apps),
-		"iscsi_extents":    nonNilStrings(c.ISCSI),
+		"smb_shares":        nonNilStrings(c.SMBShares),
+		"nfs_shares":        nonNilStrings(c.NFSShares),
+		"vms":               nonNilStrings(c.VMs),
+		"apps":              nonNilStrings(c.Apps),
+		"iscsi_extents":     nonNilStrings(c.ISCSI),
 		"nvmeof_namespaces": nonNilStrings(c.NVMeOF),
 	}
 	if c.AppsPool != "" {
@@ -744,21 +744,21 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	locked, _ := targetRow["locked"].(bool)
 
 	currentState := map[string]interface{}{
-		"name":                 name,
-		"type":                 dsType,
-		"mountpoint":           mountpoint,
-		"used":                 usedBytes,
-		"used_human":           formatBytes(usedBytes),
-		"used_by_dataset":      usedByDS,
-		"used_by_snapshots":    usedBySnaps,
-		"used_by_children":     usedByChildren,
-		"encrypted":            encrypted,
-		"locked":               locked,
-		"child_count":          len(childSummaries),
-		"children":             childSummaries,
-		"snapshot_count":       len(snapSummaries),
-		"snapshots":            snapSummaries,
-		"in_use":               nonNilStrings(inUse),
+		"name":              name,
+		"type":              dsType,
+		"mountpoint":        mountpoint,
+		"used":              usedBytes,
+		"used_human":        formatBytes(usedBytes),
+		"used_by_dataset":   usedByDS,
+		"used_by_snapshots": usedBySnaps,
+		"used_by_children":  usedByChildren,
+		"encrypted":         encrypted,
+		"locked":            locked,
+		"child_count":       len(childSummaries),
+		"children":          childSummaries,
+		"snapshot_count":    len(snapSummaries),
+		"snapshots":         snapSummaries,
+		"in_use":            nonNilStrings(inUse),
 	}
 
 	warnings := []string{
@@ -824,10 +824,10 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		TargetName:     name,
 		ConfirmSummary: newConfirmSummary(headline, facts...),
 		Result: map[string]interface{}{
-			"type":                   dsType,
-			"recursive":              recursive,
-			"force":                  force,
-			"deleted_children_count": len(childSummaries),
+			"type":                    dsType,
+			"recursive":               recursive,
+			"force":                   force,
+			"deleted_children_count":  len(childSummaries),
 			"deleted_snapshots_count": len(snapSummaries),
 		},
 	}, nil

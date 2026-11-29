@@ -2263,8 +2263,8 @@ func TestCreateVMDeviceCountAndNumbering(t *testing.T) {
 	env := newVMFakeEnv("27.0.0")
 	r, _, _ := env.buildRegistry(t, false)
 	args := map[string]interface{}{
-		"name":                       "numvm",
-		"memory":                     2048.0,
+		"name":                        "numvm",
+		"memory":                      2048.0,
 		"allow_wildcard_display_bind": true,
 		"devices": []interface{}{
 			map[string]interface{}{"dtype": "DISK", "path": "/dev/zvol/tank/vms/free0"},
