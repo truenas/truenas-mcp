@@ -1417,3 +1417,339 @@ func TestFetchAuthMePrivilegeSetRoles(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenVMConsoleAuthMeMalformedAndNullPrivilege(t *testing.T) {
+	t.Run("unknown privilege.roles shape errors and opens no shell", func(t *testing.T) {
+		fs := newVMConsoleFakeServer(t, "27.1.0-MASTER")
+		fs.authMe["privilege"].(map[string]interface{})["roles"] = map[string]interface{}{"unknown": []interface{}{"FULL_ADMIN"}}
+		r := fs.newRegistry(t, []string{"debian"})
+
+		_, err := r.CallTool(context.Background(), "open_vm_console", map[string]interface{}{"name": "debian"})
+		if err == nil {
+			t.Fatal("expected error when privilege.roles has unknown shape")
+		}
+		fs.mu.Lock()
+		handshakes := len(fs.handshakes)
+		fs.mu.Unlock()
+		if handshakes != 0 {
+			t.Errorf("expected no shell handshake, got %d", handshakes)
+		}
+	})
+
+	for _, version := range []string{"25.10.0", "26.04.0"} {
+		t.Run("privilege null fails closed on "+version, func(t *testing.T) {
+			fs := newVMConsoleFakeServer(t, version)
+			fs.authMe["privilege"] = nil
+			r := fs.newRegistry(t, []string{"debian"})
+
+			_, err := r.CallTool(context.Background(), "open_vm_console", map[string]interface{}{"name": "debian"})
+			if err == nil {
+				t.Fatal("expected blocked error when auth.me privilege is null")
+			}
+			if !strings.Contains(err.Error(), "TrueNAS auth.me did not report account privileges") {
+				t.Errorf("expected blocked reason about missing privileges, got: %v", err)
+			}
+			fs.mu.Lock()
+			handshakes := len(fs.handshakes)
+			fs.mu.Unlock()
+			if handshakes != 0 {
+				t.Errorf("expected no shell handshake, got %d", handshakes)
+			}
+		})
+	}
+}
+
+func TestVMConsoleNotFoundErrorWording(t *testing.T) {
+	fs := newVMConsoleFakeServer(t, "25.10.0")
+	r := fs.newRegistry(t, []string{"debian"})
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]interface{}
+	}{
+		{"read_vm_console", map[string]interface{}{"console_id": "vmcon_missing"}},
+		{"send_vm_console_keys", map[string]interface{}{"console_id": "vmcon_missing", "text": "x"}},
+		{"close_vm_console", map[string]interface{}{"console_id": "vmcon_missing"}},
+	} {
+		_, err := r.CallTool(context.Background(), tc.tool, tc.args)
+		if err == nil {
+			t.Fatalf("%s: expected error for unknown console_id", tc.tool)
+		}
+		if !strings.Contains(err.Error(), `console "vmcon_missing"`) {
+			t.Errorf("%s error = %q, want it to contain %q", tc.tool, err.Error(), `console "vmcon_missing"`)
+		}
+		if strings.Contains(err.Error(), "VM serial console session") {
+			t.Errorf("%s error still uses old phrasing: %q", tc.tool, err.Error())
+		}
+	}
+}
+
+func TestReadVMConsoleHighlights(t *testing.T) {
+	t.Run("plain screen omits highlights", func(t *testing.T) {
+		fs := newVMConsoleFakeServer(t, "25.10.0")
+		r := fs.newRegistry(t, []string{"debian"})
+		shell := newFakeVMShell()
+		sid := openFakeVMConsole(t, r, shell)
+		shell.frames <- []byte("plain text only\r\n")
+
+		out, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+			"console_id":      sid,
+			"wait_for":        "plain text only",
+			"timeout_seconds": 2,
+		})
+		if err != nil {
+			t.Fatalf("read_vm_console: %v", err)
+		}
+		var res map[string]interface{}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, exists := res["highlights"]; exists {
+			t.Errorf("expected highlights to be omitted on plain screen, got: %v", res["highlights"])
+		}
+	})
+
+	t.Run("reverse video and colored dialog selection reported without raw text", func(t *testing.T) {
+		fs := newVMConsoleFakeServer(t, "25.10.0")
+		r := fs.newRegistry(t, []string{"debian"})
+		shell := newFakeVMShell()
+		sid := openFakeVMConsole(t, r, shell)
+
+		// Row 0: plain header
+		// Row 1: unselected item with blue backdrop whitespace (backdrop spaces should be skipped)
+		// Row 2: reverse-video selected menu item
+		// Row 3: bold + blue background dialog highlight
+		shell.frames <- []byte(
+			"\x1b[2J\x1b[H" +
+				"Boot Menu\r\n" +
+				"\x1b[44m        \x1b[0m\r\n" +
+				"  \x1b[7m1. Install\x1b[0m\r\n" +
+				"  \x1b[1;44m2. Upgrade\x1b[0m\r\n",
+		)
+
+		out, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+			"console_id":      sid,
+			"wait_for":        "2. Upgrade",
+			"timeout_seconds": 2,
+		})
+		if err != nil {
+			t.Fatalf("read_vm_console: %v", err)
+		}
+		var res struct {
+			Highlights []map[string]interface{} `json:"highlights"`
+		}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal: %v\n%s", err, out)
+		}
+		if len(res.Highlights) != 2 {
+			t.Fatalf("got %d highlights (%+v), want 2", len(res.Highlights), res.Highlights)
+		}
+
+		h0 := res.Highlights[0]
+		if h0["row"] != 2.0 || h0["col_start"] != 2.0 || h0["col_end"] != 12.0 {
+			t.Errorf("highlight[0] span = %+v, want row=2 col_start=2 col_end=12", h0)
+		}
+		if _, hasText := h0["text"]; hasText {
+			t.Errorf("highlight[0] must not include raw text field: %+v", h0)
+		}
+		attrs0, _ := h0["attrs"].([]interface{})
+		if len(attrs0) != 1 || attrs0[0] != "reverse" {
+			t.Errorf("highlight[0] attrs = %v, want [reverse]", attrs0)
+		}
+
+		h1 := res.Highlights[1]
+		if h1["row"] != 3.0 || h1["col_start"] != 2.0 || h1["col_end"] != 12.0 {
+			t.Errorf("highlight[1] span = %+v, want row=3 col_start=2 col_end=12", h1)
+		}
+		if h1["bg"] != "blue" {
+			t.Errorf("highlight[1] bg = %v, want blue", h1["bg"])
+		}
+		attrs1, _ := h1["attrs"].([]interface{})
+		if len(attrs1) != 2 || attrs1[0] != "bold" || attrs1[1] != "bg" {
+			t.Errorf("highlight[1] attrs = %v, want [bold bg]", attrs1)
+		}
+	})
+}
+
+func TestReadVMConsoleScrollbackAndOutputAge(t *testing.T) {
+	fs := newVMConsoleFakeServer(t, "25.10.0")
+	r := fs.newRegistry(t, []string{"debian"})
+	shell := newFakeVMShell()
+	sid := openFakeVMConsole(t, r, shell)
+
+	// Push 35 lines into a 24-row terminal so at least 10 lines enter scrollback.
+	var sb strings.Builder
+	for i := 1; i <= 35; i++ {
+		fmt.Fprintf(&sb, "boot-line-%02d\r\n", i)
+	}
+	shell.frames <- []byte(sb.String())
+
+	// Default read omits scrollback text but reports scrollback_available_lines and last_output_age_seconds.
+	out, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+		"console_id":      sid,
+		"wait_for":        "boot-line-35",
+		"timeout_seconds": 2,
+	})
+	if err != nil {
+		t.Fatalf("read_vm_console default: %v", err)
+	}
+	var def map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &def); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, hasSB := def["scrollback"]; hasSB {
+		t.Errorf("default read should omit scrollback text: %s", out)
+	}
+	avail, _ := def["scrollback_available_lines"].(float64)
+	if avail < 5 {
+		t.Fatalf("scrollback_available_lines = %v, want >= 5", avail)
+	}
+	if age, ok := def["last_output_age_seconds"].(float64); !ok || age < 0 {
+		t.Errorf("last_output_age_seconds = %v (ok=%v), want >= 0", def["last_output_age_seconds"], ok)
+	}
+
+	// Request last 5 scrollback lines.
+	outSB, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+		"console_id":       sid,
+		"scrollback_lines": 5,
+	})
+	if err != nil {
+		t.Fatalf("read_vm_console scrollback_lines=5: %v", err)
+	}
+	var sbRes struct {
+		Scrollback          string `json:"scrollback"`
+		ScrollbackLines     int    `json:"scrollback_lines"`
+		ScrollbackTruncated bool   `json:"scrollback_truncated"`
+	}
+	if err := json.Unmarshal([]byte(outSB), &sbRes); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, outSB)
+	}
+	if sbRes.ScrollbackLines != 5 || sbRes.ScrollbackTruncated {
+		t.Errorf("got scrollback_lines=%d truncated=%v, want 5, false", sbRes.ScrollbackLines, sbRes.ScrollbackTruncated)
+	}
+	lines := strings.Split(sbRes.Scrollback, "\n")
+	if len(lines) != 5 {
+		t.Fatalf("got %d scrollback lines (%q), want 5", len(lines), sbRes.Scrollback)
+	}
+	// Verify chronological ordering: each line number strictly increases.
+	for i := 1; i < len(lines); i++ {
+		if lines[i] <= lines[i-1] {
+			t.Errorf("scrollback lines not in chronological order: %q", lines)
+			break
+		}
+	}
+
+	// Out-of-range scrollback_lines is rejected.
+	if _, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+		"console_id":       sid,
+		"scrollback_lines": -1,
+	}); err == nil {
+		t.Error("expected error for scrollback_lines=-1")
+	}
+	if _, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+		"console_id":       sid,
+		"scrollback_lines": defaultVMConsoleScrollback + 1,
+	}); err == nil {
+		t.Error("expected error for scrollback_lines above cap")
+	}
+}
+
+func TestReadVMConsoleDetectsRestartAndStop(t *testing.T) {
+	t.Run("VM restart (PID change) ends stale session and frees slot", func(t *testing.T) {
+		fs := newVMConsoleFakeServer(t, "25.10.0")
+		r := fs.newRegistry(t, []string{"debian"})
+		sid := openVMConsoleViaTool(t, r, "debian")
+
+		// Simulate restart_vm: VM is RUNNING again, but with a new libvirt PID.
+		fs.mu.Lock()
+		fs.statuses[2] = map[string]interface{}{"state": "RUNNING", "pid": 9876.0, "domain_state": "RUNNING"}
+		fs.mu.Unlock()
+
+		out, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+			"console_id": sid,
+		})
+		if err != nil {
+			t.Fatalf("read_vm_console after restart: %v", err)
+		}
+		var res map[string]interface{}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if res["connected"] != false {
+			t.Errorf("connected = %v, want false", res["connected"])
+		}
+		reason, _ := res["close_reason"].(string)
+		if !strings.Contains(reason, "restarted") || !strings.Contains(reason, "open_vm_console") {
+			t.Errorf("close_reason = %q, want mention of restart and open_vm_console", reason)
+		}
+		if note, _ := res["note"].(string); !strings.Contains(note, "open_vm_console") {
+			t.Errorf("note = %q, want guidance to call open_vm_console", note)
+		}
+
+		// Slot must be freed immediately so opening a fresh console succeeds.
+		sid2 := openVMConsoleViaTool(t, r, "debian")
+		if sid2 == sid {
+			t.Errorf("expected a new console_id after reopen, got same %q", sid2)
+		}
+	})
+
+	t.Run("VM stopped ends stale session", func(t *testing.T) {
+		fs := newVMConsoleFakeServer(t, "25.10.0")
+		r := fs.newRegistry(t, []string{"debian"})
+		sid := openVMConsoleViaTool(t, r, "debian")
+
+		fs.mu.Lock()
+		fs.statuses[2] = map[string]interface{}{"state": "STOPPED", "pid": nil, "domain_state": "SHUTOFF"}
+		fs.mu.Unlock()
+
+		out, err := r.CallTool(context.Background(), "read_vm_console", map[string]interface{}{
+			"console_id": sid,
+		})
+		if err != nil {
+			t.Fatalf("read_vm_console after stop: %v", err)
+		}
+		var res map[string]interface{}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if res["connected"] != false {
+			t.Errorf("connected = %v, want false", res["connected"])
+		}
+		reason, _ := res["close_reason"].(string)
+		if !strings.Contains(reason, "STOPPED") || !strings.Contains(reason, "open_vm_console") {
+			t.Errorf("close_reason = %q, want mention of STOPPED and open_vm_console", reason)
+		}
+	})
+}
+
+func openVMConsoleViaTool(t *testing.T, r *Registry, vmName string) string {
+	t.Helper()
+	prevOut, err := r.CallTool(context.Background(), "open_vm_console", map[string]interface{}{"name": vmName})
+	if err != nil {
+		t.Fatalf("open_vm_console preview: %v", err)
+	}
+	var prev map[string]interface{}
+	if err := json.Unmarshal([]byte(prevOut), &prev); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	tok, _ := prev["confirmation_token"].(string)
+	if tok == "" {
+		t.Fatalf("missing confirmation_token in preview: %s", prevOut)
+	}
+	openOut, err := r.CallTool(context.Background(), "open_vm_console", map[string]interface{}{
+		"name":               vmName,
+		"confirmation_token": tok,
+	})
+	if err != nil {
+		t.Fatalf("open_vm_console execute: %v", err)
+	}
+	var opened map[string]interface{}
+	if err := json.Unmarshal([]byte(openOut), &opened); err != nil {
+		t.Fatalf("unmarshal open_vm_console: %v", err)
+	}
+	sid, _ := opened["console_id"].(string)
+	if sid == "" {
+		t.Fatalf("missing console_id: %s", openOut)
+	}
+	return sid
+}

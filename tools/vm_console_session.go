@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"image/color"
 	"io"
 	"log"
 	"regexp"
@@ -46,7 +47,25 @@ const (
 	// back to the guest. Replies beyond it are dropped so the emulator never
 	// stalls on a slow or broken connection.
 	vmConsoleReplyQueue = 16
+	// vmConsoleMaxHighlights caps the number of highlighted cell runs
+	// reported per snapshot.
+	vmConsoleMaxHighlights = 128
+
+	// Cell attribute bitmasks matching ultraviolet.AttrBold and AttrReverse.
+	vtAttrBold    uint8 = 1 << 0
+	vtAttrReverse uint8 = 1 << 5
 )
+
+// vmConsoleHighlight describes a contiguous highlighted run on a single row
+// of the rendered terminal screen (0-indexed row, half-open [col_start, col_end)).
+// Raw screen text is intentionally omitted so highlights never bypass screen redaction.
+type vmConsoleHighlight struct {
+	Row      int      `json:"row"`
+	ColStart int      `json:"col_start"`
+	ColEnd   int      `json:"col_end"`
+	Attrs    []string `json:"attrs"`
+	Bg       string   `json:"bg,omitempty"`
+}
 
 // vmShellConn is the subset of *truenas.ShellConn used by vmConsoleSession.
 type vmShellConn interface {
@@ -65,22 +84,29 @@ func defaultVMShellOpener(ctx context.Context, client *truenas.Client, vmID int)
 
 // vmConsoleSnapshot is a point-in-time view of a VM console's rendered screen.
 type vmConsoleSnapshot struct {
-	ConsoleID      string
-	VMID           int
-	VMName         string
-	Cols           int
-	Rows           int
-	CursorRow      int
-	CursorCol      int
-	CursorHidden   bool
-	AltScreen      bool
-	CursorKeysMode string
-	Screen         string
-	Truncated      bool
-	Matched        bool
-	TimedOut       bool
-	Connected      bool
-	CloseReason    string
+	ConsoleID            string
+	VMID                 int
+	VMName               string
+	Cols                 int
+	Rows                 int
+	CursorRow            int
+	CursorCol            int
+	CursorHidden         bool
+	AltScreen            bool
+	CursorKeysMode       string
+	Screen               string
+	Truncated            bool
+	Highlights           []vmConsoleHighlight
+	HasOutput            bool
+	LastOutputAgeSeconds int
+	ScrollbackAvailable  int
+	Scrollback           string
+	ScrollbackLines      int
+	ScrollbackTruncated  bool
+	Matched              bool
+	TimedOut             bool
+	Connected            bool
+	CloseReason          string
 }
 
 type vmConsoleSession struct {
@@ -88,6 +114,7 @@ type vmConsoleSession struct {
 	vmID     int
 	vmName   string
 	domain   string
+	vmPID    int64 // QEMU PID recorded at open (0 if unavailable)
 	cols     int
 	rows     int
 	shell    vmShellConn
@@ -100,6 +127,7 @@ type vmConsoleSession struct {
 
 	mu            sync.Mutex
 	lastActivity  time.Time
+	lastOutputAt  time.Time
 	appCursorKeys bool
 	changed       chan struct{}
 	closed        bool
@@ -245,7 +273,42 @@ func (s *vmConsoleSession) feedEmulator(data []byte) {
 	defer s.mu.Unlock()
 	if !s.closed {
 		_, _ = s.emu.Write(data)
+		s.lastOutputAt = time.Now()
 		s.notifyLocked()
+	}
+}
+
+// checkVMStatus verifies that the backing VM is still running with the same
+// process ID recorded when the session opened. If the VM stopped or restarted
+// (leaving an orphaned virsh console stream), it ends the session and frees
+// its VM slot immediately. Transient vm.status errors are ignored.
+func (s *vmConsoleSession) checkVMStatus(ctx context.Context, client *truenas.Client) {
+	if client == nil {
+		return
+	}
+	s.mu.Lock()
+	closed := s.closed
+	vmID := s.vmID
+	vmPID := s.vmPID
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+
+	statusObj, err := fetchVMStatus(ctx, client, vmID)
+	if err != nil {
+		return
+	}
+	state, _ := statusObj["state"].(string)
+	state = strings.ToUpper(state)
+	if state != "" && state != "RUNNING" {
+		s.endSession(fmt.Sprintf("VM is now %s; console session ended; call open_vm_console again after starting the VM", state))
+		return
+	}
+	if vmPID > 0 {
+		if newPID, ok := extractZFSInt64(statusObj["pid"]); ok && newPID > 0 && newPID != vmPID {
+			s.endSession("VM restarted; console session ended; call open_vm_console again")
+		}
 	}
 }
 
@@ -343,7 +406,7 @@ func (s *vmConsoleSession) waitInitialSettle(ctx context.Context, d time.Duratio
 	for {
 		s.mu.Lock()
 		if s.closed {
-			snap := s.renderLocked()
+			snap := s.renderLocked(0)
 			s.mu.Unlock()
 			return snap
 		}
@@ -363,35 +426,208 @@ func (s *vmConsoleSession) waitInitialSettle(ctx context.Context, d time.Duratio
 func (s *vmConsoleSession) snapshotLockedCopy(matched, timedOut bool) vmConsoleSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	snap := s.renderLocked()
+	snap := s.renderLocked(0)
 	snap.Matched = matched
 	snap.TimedOut = timedOut
 	return snap
 }
 
-func (s *vmConsoleSession) renderLocked() vmConsoleSnapshot {
+func (s *vmConsoleSession) renderLocked(scrollbackLines int) vmConsoleSnapshot {
 	raw := strings.ReplaceAll(s.emu.String(), "\r\n", "\n")
 	screen, truncated := truncateUTF8Bytes(raw, vmConsoleMaxOutputBytes)
 	pos := s.emu.CursorPosition()
-	return vmConsoleSnapshot{
-		ConsoleID:      s.id,
-		VMID:           s.vmID,
-		VMName:         s.vmName,
-		Cols:           s.cols,
-		Rows:           s.rows,
-		CursorRow:      pos.Y,
-		CursorCol:      pos.X,
-		CursorHidden:   s.emu.CursorHidden(),
-		AltScreen:      s.emu.IsAltScreen(),
-		CursorKeysMode: vmConsoleCursorKeysModeName(s.appCursorKeys),
-		Screen:         screen,
-		Truncated:      truncated,
-		Connected:      !s.closed,
-		CloseReason:    s.closeReason,
+	snap := vmConsoleSnapshot{
+		ConsoleID:           s.id,
+		VMID:                s.vmID,
+		VMName:              s.vmName,
+		Cols:                s.cols,
+		Rows:                s.rows,
+		CursorRow:           pos.Y,
+		CursorCol:           pos.X,
+		CursorHidden:        s.emu.CursorHidden(),
+		AltScreen:           s.emu.IsAltScreen(),
+		CursorKeysMode:      vmConsoleCursorKeysModeName(s.appCursorKeys),
+		Screen:              screen,
+		Truncated:           truncated,
+		Highlights:          extractVMConsoleHighlights(s.emu),
+		ScrollbackAvailable: s.emu.ScrollbackLen(),
+		Connected:           !s.closed,
+		CloseReason:         s.closeReason,
+	}
+	if !s.lastOutputAt.IsZero() {
+		snap.HasOutput = true
+		age := int(time.Since(s.lastOutputAt) / time.Second)
+		if age < 0 {
+			age = 0
+		}
+		snap.LastOutputAgeSeconds = age
+	}
+	if scrollbackLines > 0 {
+		snap.Scrollback, snap.ScrollbackLines, snap.ScrollbackTruncated = s.readScrollbackLocked(scrollbackLines)
+	}
+	return snap
+}
+
+func (s *vmConsoleSession) readScrollbackLocked(maxLines int) (string, int, bool) {
+	sb := s.emu.Scrollback()
+	if sb == nil || maxLines <= 0 {
+		return "", 0, false
+	}
+	total := sb.Len()
+	if total == 0 {
+		return "", 0, false
+	}
+	start := total - maxLines
+	if start < 0 {
+		start = 0
+	}
+
+	// Collect lines from most recent backward so any byte cap drops the
+	// oldest lines rather than the ones closest to the current screen.
+	var rev []string
+	usedBytes := 0
+	truncated := false
+	for i := total - 1; i >= start; i-- {
+		line := strings.ReplaceAll(sb.Line(i).String(), "\r\n", "\n")
+		sep := 0
+		if len(rev) > 0 {
+			sep = 1
+		}
+		if usedBytes+sep+len(line) > vmConsoleMaxOutputBytes {
+			if len(rev) == 0 {
+				cut, _ := truncateUTF8Bytes(line, vmConsoleMaxOutputBytes)
+				rev = append(rev, cut)
+			}
+			truncated = true
+			break
+		}
+		rev = append(rev, line)
+		usedBytes += sep + len(line)
+	}
+
+	for l, r := 0, len(rev)-1; l < r; l, r = l+1, r-1 {
+		rev[l], rev[r] = rev[r], rev[l]
+	}
+	return strings.Join(rev, "\n"), len(rev), truncated
+}
+
+var vtBasicColorNames = [16]string{
+	"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+	"bright_black", "bright_red", "bright_green", "bright_yellow",
+	"bright_blue", "bright_magenta", "bright_cyan", "bright_white",
+}
+
+func formatVTColor(c color.Color) string {
+	if c == nil {
+		return ""
+	}
+	switch v := c.(type) {
+	case ansi.BasicColor:
+		if int(v) < len(vtBasicColorNames) {
+			return vtBasicColorNames[v]
+		}
+		return fmt.Sprintf("indexed:%d", uint8(v))
+	case ansi.IndexedColor:
+		if int(v) < len(vtBasicColorNames) {
+			return vtBasicColorNames[v]
+		}
+		return fmt.Sprintf("indexed:%d", uint8(v))
+	case ansi.RGBColor:
+		return fmt.Sprintf("#%02x%02x%02x", v.R, v.G, v.B)
+	default:
+		r, g, b, _ := c.RGBA()
+		return fmt.Sprintf("#%02x%02x%02x", uint8(r>>8), uint8(g>>8), uint8(b>>8))
 	}
 }
 
+func extractVMConsoleHighlights(emu *vt.Emulator) []vmConsoleHighlight {
+	type hlKey struct {
+		reverse bool
+		bold    bool
+		bg      string
+	}
+	var out []vmConsoleHighlight
+	rows, cols := emu.Height(), emu.Width()
+	for y := 0; y < rows && len(out) < vmConsoleMaxHighlights; y++ {
+		var (
+			active      bool
+			curKey      hlKey
+			startCol    int
+			hasNonSpace bool
+		)
+		flush := func(endCol int) {
+			if !active {
+				return
+			}
+			active = false
+			// Skip pure-whitespace non-reverse runs (such as ncurses/dialog
+			// colored backdrops) so highlighted menu items stand out clearly.
+			if !curKey.reverse && !hasNonSpace {
+				return
+			}
+			if len(out) >= vmConsoleMaxHighlights {
+				return
+			}
+			attrs := make([]string, 0, 3)
+			if curKey.reverse {
+				attrs = append(attrs, "reverse")
+			}
+			if curKey.bold {
+				attrs = append(attrs, "bold")
+			}
+			if curKey.bg != "" {
+				attrs = append(attrs, "bg")
+			}
+			out = append(out, vmConsoleHighlight{
+				Row:      y,
+				ColStart: startCol,
+				ColEnd:   endCol,
+				Attrs:    attrs,
+				Bg:       curKey.bg,
+			})
+		}
+
+		for x := 0; x < cols; x++ {
+			cell := emu.CellAt(x, y)
+			if cell == nil {
+				flush(x)
+				continue
+			}
+			// Wide-character continuation cell inherits the preceding cell's run.
+			if cell.Width == 0 && cell.Content == "" {
+				continue
+			}
+			rev := cell.Style.Attrs&vtAttrReverse != 0
+			bold := cell.Style.Attrs&vtAttrBold != 0
+			bg := formatVTColor(cell.Style.Bg)
+			if !rev && !bold && bg == "" {
+				flush(x)
+				continue
+			}
+			key := hlKey{reverse: rev, bold: bold, bg: bg}
+			nonSpace := strings.TrimSpace(cell.Content) != ""
+			if active && key == curKey {
+				if nonSpace {
+					hasNonSpace = true
+				}
+				continue
+			}
+			flush(x)
+			active = true
+			curKey = key
+			startCol = x
+			hasNonSpace = nonSpace
+		}
+		flush(cols)
+	}
+	return out
+}
+
 func (s *vmConsoleSession) readScreen(ctx context.Context, waitFor string, waitRe *regexp.Regexp, timeout time.Duration) (vmConsoleSnapshot, error) {
+	return s.readScreenWithScrollback(ctx, waitFor, waitRe, timeout, 0)
+}
+
+func (s *vmConsoleSession) readScreenWithScrollback(ctx context.Context, waitFor string, waitRe *regexp.Regexp, timeout time.Duration, scrollbackLines int) (vmConsoleSnapshot, error) {
 	waiting := waitFor != "" || waitRe != nil
 	var timer *time.Timer
 	var timerCh <-chan time.Time
@@ -404,7 +640,7 @@ func (s *vmConsoleSession) readScreen(ctx context.Context, waitFor string, waitR
 	for {
 		s.mu.Lock()
 		s.lastActivity = time.Now()
-		snap := s.renderLocked()
+		snap := s.renderLocked(scrollbackLines)
 		matched := false
 		if waitFor != "" {
 			matched = strings.Contains(snap.Screen, waitFor)
@@ -435,7 +671,7 @@ func (s *vmConsoleSession) readScreen(ctx context.Context, waitFor string, waitR
 		case <-timerCh:
 			s.mu.Lock()
 			s.lastActivity = time.Now()
-			finalSnap := s.renderLocked()
+			finalSnap := s.renderLocked(scrollbackLines)
 			if waitFor != "" {
 				finalSnap.Matched = strings.Contains(finalSnap.Screen, waitFor)
 			} else if waitRe != nil {
@@ -665,7 +901,7 @@ func (m *vmConsoleManager) getSession(consoleID string) (*vmConsoleSession, erro
 	defer m.mu.Unlock()
 	s, ok := m.sessions[consoleID]
 	if !ok {
-		return nil, fmt.Errorf("VM serial console session %q not found (it may have closed or timed out)", consoleID)
+		return nil, fmt.Errorf("console %q not found (it may have closed or timed out)", consoleID)
 	}
 	return s, nil
 }
@@ -682,7 +918,7 @@ func (m *vmConsoleManager) closeSession(consoleID, reason string) (*vmConsoleSes
 	m.mu.Unlock()
 
 	if s == nil {
-		return nil, fmt.Errorf("VM serial console session %q not found (it may already be closed or timed out)", consoleID)
+		return nil, fmt.Errorf("console %q not found (it may already be closed or timed out)", consoleID)
 	}
 	s.Close(reason)
 	return s, nil

@@ -3095,13 +3095,20 @@
   },
   {
     "name": "read_vm_console",
-    "description": "Read the current rendered VT100/xterm screen text, cursor position, and tracked cursor_keys_mode (normal or application) of an open VM serial console session. Optionally waits (without busy polling) until wait_for (substring) or wait_for_regex (RE2 regex) appears on the rendered screen, or until timeout_seconds elapses. If the console opened while a full-screen menu was already on screen, cursor_keys_mode may still read normal; if arrow keys do not respond in a full-screen menu, retry send_vm_console_keys with cursor_keys=application.",
+    "description": "Read the current rendered VT100/xterm screen text, cursor position, highlighted regions (highlights, when reverse-video, bold, or non-default-background runs are present), tracked cursor_keys_mode (normal or application), last_output_age_seconds, and optional scrollback of an open VM serial console session. Optionally waits (without busy polling) until wait_for (substring) or wait_for_regex (RE2 regex) appears on the rendered screen, or until timeout_seconds elapses. Full-screen text UIs (such as installers) can appear incomplete until redrawn: send keys=[\"Ctrl+L\"] with send_vm_console_keys, then read again. If the console opened while a full-screen TUI that uses DECCKM was already on screen, cursor_keys_mode may still read normal; only use cursor_keys=application for those apps (keep auto/normal at the GRUB boot menu). Detects if the VM stopped or restarted and marks the session ended (connected=false) so you can call open_vm_console again.",
     "inputSchema": {
       "properties": {
         "console_id": {
           "description": "Opaque console_id returned by open_vm_console",
           "minLength": 1,
           "type": "string"
+        },
+        "scrollback_lines": {
+          "default": 0,
+          "description": "Optional: Include up to N most recent scrolled-off lines above the current screen (0-200, default 0)",
+          "maximum": 200,
+          "minimum": 0,
+          "type": "integer"
         },
         "timeout_seconds": {
           "description": "Optional: Maximum seconds to wait when wait_for or wait_for_regex is set (0-60, default 10 when waiting, 0 otherwise)",
@@ -3526,7 +3533,7 @@
   },
   {
     "name": "send_vm_console_keys",
-    "description": "Send literal text and/or named keys to an open VM serial console session. Literal text is sent first as UTF-8 bytes, followed by any named keys (Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up, Down, Left, Right, Home, End, Insert, Delete, PageUp, PageDown, F1-F12, Ctrl+\u003cA-Z|@|[|\\|]|^|_|?\u003e, Alt+\u003cchar|key\u003e). By default (cursor_keys=auto), arrow keys and Home/End follow the session's tracked DECCKM mode; if arrows do not respond in a full-screen menu, retry with cursor_keys=application. Payload is capped at 4096 bytes and 256 keys per call. Input is NEVER echoed in responses or written to server logs; set sensitive=true for passwords or passphrases to also omit byte and key counts from the response. Note: Ctrl+] detaches virsh console on TrueNAS; use close_vm_console to end a session cleanly.",
+    "description": "Send literal text and/or named keys to an open VM serial console session. Literal text is sent first as UTF-8 bytes, followed by any named keys (Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up, Down, Left, Right, Home, End, Insert, Delete, PageUp, PageDown, F1-F12, Ctrl+\u003cA-Z|@|[|\\|]|^|_|?\u003e, Alt+\u003cchar|key\u003e). By default (cursor_keys=auto), arrow keys and Home/End follow the session's tracked DECCKM mode. Use cursor_keys=application only for full-screen apps (such as ncurses/dialog installers) that enable DECCKM; keep auto or normal (ESC [ ...) at the GRUB boot menu, because application mode (ESC O ...) drops GRUB to its command prompt (send Esc to return to the GRUB menu). Send keys=[\"Ctrl+L\"] to redraw incomplete full-screen installer or TUI screens before reading. Warning: do not run 'exit' at the GRUB command prompt, as it can trigger a UEFI firmware exception and hang the VM (use Esc to return to the menu, 'reboot' to restart from GRUB, or recover with stop_vm force=true followed by start_vm). Payload is capped at 4096 bytes and 256 keys per call. Input is NEVER echoed in responses or written to server logs; set sensitive=true for passwords or passphrases to also omit byte and key counts from the response. Note: Ctrl+] detaches virsh console on TrueNAS; use close_vm_console to end a session cleanly.",
     "inputSchema": {
       "properties": {
         "console_id": {
@@ -3536,7 +3543,7 @@
         },
         "cursor_keys": {
           "default": "auto",
-          "description": "Optional: Override encoding of arrow keys (Up, Down, Left, Right) and Home/End for this call only: auto (default, use tracked DECCKM mode), normal (CSI: ESC [ ...), or application (SS3: ESC O ...). If arrows do not respond in a full-screen menu, retry with cursor_keys=application.",
+          "description": "Optional: Override encoding of arrow keys (Up, Down, Left, Right) and Home/End for this call only: auto (default, use tracked DECCKM mode), normal (CSI: ESC [ ...), or application (SS3: ESC O ...). Use application only for full-screen apps that turn on DECCKM; keep auto/normal at GRUB (SS3 drops GRUB to its command prompt; Esc returns to the menu).",
           "enum": [
             "auto",
             "normal",
@@ -3545,7 +3552,7 @@
           "type": "string"
         },
         "keys": {
-          "description": "Optional: Named keys to send after text (e.g. Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up/Down/Left/Right, Home/End, Insert/Delete, PageUp/PageDown, F1-F12, Ctrl+C, Alt+F2)",
+          "description": "Optional: Named keys to send after text (e.g. Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up/Down/Left/Right, Home/End, Insert/Delete, PageUp/PageDown, F1-F12, Ctrl+C, Ctrl+L, Alt+F2)",
           "items": {
             "type": "string"
           },
