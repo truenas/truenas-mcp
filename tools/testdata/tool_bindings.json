@@ -42,7 +42,8 @@
   {
     "name": "create_dataset",
     "handler": "handleCreateDataset",
-    "plan": "planCreateDataset"
+    "plan": "planCreateDataset",
+    "execute": "executeCreateDataset"
   },
   {
     "name": "create_group",
@@ -74,7 +75,8 @@
   {
     "name": "create_snapshot",
     "handler": "(*Registry).handleCreateSnapshotWithDryRun",
-    "plan": "planCreateSnapshot"
+    "plan": "planCreateSnapshot",
+    "execute": "executeCreateSnapshot"
   },
   {
     "name": "create_user",

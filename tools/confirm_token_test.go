@@ -40,12 +40,13 @@ func tokenArgs(base map[string]interface{}, extra map[string]interface{}) map[st
 	return out
 }
 
-// The forty-five destructive tools, update_app included, are gated by a
+// The forty-six destructive tools, update_app included, are gated by a
 // confirmation token.
 func TestConfirmTokenDestructiveTools(t *testing.T) {
 	want := []string{"system_reboot", "apply_update", "delete_boot_environment", "delete_app", "stop_app",
 		"upgrade_app", "update_app", "configure_directory_service", "leave_directory_service", "delete_scrub_schedule",
-		"run_snapshot_task", "run_replication", "update_network_config", "update_network_interface", "release_snapshot",
+		"run_snapshot_task", "run_replication", "update_network_config", "update_network_interface",
+		"create_dataset", "release_snapshot",
 		"control_service", "rollback_snapshot", "delete_snapshot",
 		"create_user", "update_user", "create_group", "update_group", "delete_user", "delete_group",
 		"update_smb_share", "delete_smb_share", "update_nfs_share", "delete_nfs_share", "set_share_acl", "set_filesystem_acl",
@@ -260,8 +261,8 @@ func TestNonDestructiveWritesNeedNoToken(t *testing.T) {
 			t.Errorf("%s did not run directly: calls %v, out %s", name, seen[name], out)
 		}
 		props := r.tools[name].Definition.InputSchema["properties"].(map[string]interface{})
-		if _, ok := props["confirmation_token"]; ok {
-			t.Errorf("write tool %s declares confirmation_token", name)
+		if _, ok := props["confirmation_token"]; ok != (confirmWhen[name] != nil) {
+			t.Errorf("write tool %s: confirmation_token declared = %v", name, ok)
 		}
 	}
 }

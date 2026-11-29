@@ -88,7 +88,7 @@ func (r *Registry) registerReplicationRunTools() {
 	r.tools["create_snapshot"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "create_snapshot",
-			Description: "Create a ZFS snapshot of a dataset now, for example before changing it. Returns the resulting snapshot name and, for a recursive snapshot, the datasets it was taken on. No retention applies unless the name matches a periodic snapshot task's naming schema; the preview warns about that, about replications that may ship it, and about replication targets. Refused if a snapshot with that name already exists on any dataset it would cover. Use dry_run to preview.",
+			Description: "Create a ZFS snapshot of a dataset now, for example before changing it. Returns the resulting snapshot name and, for a recursive snapshot, the datasets it was taken on. No retention applies unless the name matches a periodic snapshot task's naming schema; the preview warns about that, about replications that may ship it, and about replication targets. Refused if a snapshot with that name already exists on any dataset it would cover. A snapshot of one dataset runs directly; recursive=true needs confirmation: without a confirmation_token it returns a preview and a token bound to the covered datasets and creates nothing. Use dry_run to preview.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -102,7 +102,7 @@ func (r *Registry) registerReplicationRunTools() {
 					},
 					"recursive": map[string]interface{}{
 						"type":        "boolean",
-						"description": "Optional: Also snapshot every child dataset, atomically (default: false)",
+						"description": "Optional: Also snapshot every child dataset, atomically (default: false); needs confirmation",
 						"default":     false,
 					},
 					"dry_run": dryRunSchema("Optional: Preview without creating (default: false)"),
@@ -112,6 +112,7 @@ func (r *Registry) registerReplicationRunTools() {
 		},
 		Handler: r.handleCreateSnapshotWithDryRun,
 		Plan:    planCreateSnapshot,
+		Execute: executeCreateSnapshot,
 	}
 }
 
@@ -984,6 +985,11 @@ func planCreateSnapshot(ctx context.Context, client *truenas.Client, args map[st
 
 	full := dataset + "@" + name
 	params := map[string]interface{}{"dataset": dataset, "name": name, "recursive": recursive}
+	facts := []string{
+		confirmFact("snapshot", full),
+		confirmFact("recursive", fmt.Sprint(recursive)),
+		confirmFact("datasets", fmt.Sprintf("%d", len(covered))),
+	}
 	return &writePlan{
 		Tool:        "create_snapshot",
 		Method:      snapshotCreateMethod,
@@ -1001,7 +1007,11 @@ func planCreateSnapshot(ctx context.Context, client *truenas.Client, args map[st
 			"The snapshot keeps the blocks it references: space they use is not freed while it exists",
 		}, snapshotTaskInteractionWarnings(ctx, client, covered, name)...),
 		Blocked: blocked,
-		Result:  map[string]interface{}{"covered": covered},
+		Bind: map[string]interface{}{
+			"covered": covered,
+		},
+		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Create snapshot %s on %d dataset(s)", full, len(covered)), facts...),
+		Result:         map[string]interface{}{"covered": covered},
 	}, nil
 }
 
@@ -1118,10 +1128,13 @@ func (r *Registry) handleCreateSnapshotWithDryRun(ctx context.Context, client *t
 	if dryRun, ok := args["dry_run"].(bool); ok && dryRun {
 		return plan.marshalDryRun()
 	}
-	return executeCreateSnapshot(ctx, client, plan)
+	return executeCreateSnapshot(ctx, client, args, plan)
 }
 
-func executeCreateSnapshot(ctx context.Context, client *truenas.Client, plan *writePlan) (string, error) {
+func executeCreateSnapshot(ctx context.Context, client *truenas.Client, _ map[string]interface{}, plan *writePlan) (string, error) {
+	if err := plan.blockedReply(); err != nil {
+		return "", err
+	}
 	result, err := callPlan(ctx, client, plan)
 	if err != nil {
 		return "", fmt.Errorf("failed to create snapshot: %w", err)

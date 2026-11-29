@@ -98,7 +98,19 @@ func TestIntegrationReplicationRunCycle(t *testing.T) {
 	}
 	cleanup("pool.dataset.delete", root, map[string]interface{}{"recursive": true})
 
-	out, err := r.CallTool(t.Context(), "create_snapshot", map[string]interface{}{"dataset": src, "name": "mcp-it-manual", "recursive": true})
+	snapArgs := map[string]interface{}{"dataset": src, "name": "mcp-it-manual", "recursive": true}
+	snapPreview, err := r.CallTool(t.Context(), "create_snapshot", snapArgs)
+	dumpToolResult(t, "create_snapshot-cycle-preview", snapPreview, err)
+	if err != nil {
+		t.Fatalf("create_snapshot preview: %v", err)
+	}
+	var snapPreviewBody map[string]interface{}
+	_ = json.Unmarshal([]byte(snapPreview), &snapPreviewBody)
+	snapTok, _ := snapPreviewBody["confirmation_token"].(string)
+	if snapTok == "" {
+		t.Fatalf("create_snapshot preview returned no confirmation_token:\n%s", snapPreview)
+	}
+	out, err := r.CallTool(t.Context(), "create_snapshot", mergeArgs(snapArgs, map[string]interface{}{"confirmation_token": snapTok}))
 	dumpToolResult(t, "create_snapshot-cycle", out, err)
 	if err != nil {
 		t.Fatalf("create_snapshot: %v", err)

@@ -17,7 +17,6 @@ import (
 // onto the shared plan in this PR.
 var issue111iPlanBackedWriteTools = []string{
 	"install_app",
-	"create_dataset",
 	"create_smb_share",
 	"create_nfs_share",
 }
@@ -384,7 +383,20 @@ func TestCreateDatasetSharesPlanPayload(t *testing.T) {
 	if n := len(fake.called("pool.dataset.create")); n != 0 {
 		t.Errorf("dry-run called pool.dataset.create %d times", n)
 	}
+	// Unconfirmed call returns a confirmation preview and does not create.
 	out, err = r.CallTool(t.Context(), "create_dataset", args)
+	if err != nil {
+		t.Fatalf("unconfirmed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, `"status": "confirmation_required"`) {
+		t.Errorf("expected confirmation_required, got:\n%s", out)
+	}
+	if n := len(fake.called("pool.dataset.create")); n != 0 {
+		t.Errorf("unconfirmed call invoked pool.dataset.create %d times", n)
+	}
+
+	approved := approve(t, r, "create_dataset", args)
+	out, err = r.CallTool(t.Context(), "create_dataset", approved)
 	if err != nil {
 		t.Fatalf("execute: %v\n%s", err, out)
 	}
@@ -398,6 +410,34 @@ func TestCreateDatasetSharesPlanPayload(t *testing.T) {
 		"create_ancestors": true,
 	}}
 	assertJSONValueEqual(t, calls[0].Params, want)
+}
+
+func TestCreateDatasetConfirmTokenBindsAncestors(t *testing.T) {
+	var existing []interface{}
+	r, fake := issue111iDatasetRegistry(t, nil)
+	fake.handle = func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+		if method == "pool.dataset.query" {
+			return datasetQueryLikeMiddleware(t, params, existing), nil, true
+		}
+		if method == "pool.query" {
+			return issue111iPools(), nil, true
+		}
+		return nil, nil, false
+	}
+
+	args := map[string]interface{}{"name": "tank/parent/child"}
+	approved := approve(t, r, "create_dataset", args)
+
+	// Ancestor created between preview and confirm invalidates the token.
+	existing = []interface{}{
+		map[string]interface{}{"id": "tank/parent", "name": "tank/parent", "type": "FILESYSTEM"},
+	}
+	if _, err := r.CallTool(t.Context(), "create_dataset", approved); err == nil || !strings.Contains(err.Error(), "changed since the preview") {
+		t.Fatalf("expected stale-token refusal after ancestor appeared, got err=%v", err)
+	}
+	if n := len(fake.called("pool.dataset.create")); n != 0 {
+		t.Errorf("pool.dataset.create called %d times on stale token, want 0", n)
+	}
 }
 
 func TestCreateDatasetPreflightOnExecute(t *testing.T) {

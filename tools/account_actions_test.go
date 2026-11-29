@@ -21,6 +21,9 @@ type accountWriteFake struct {
 	nextUser   int
 	smbGuest   string // smb.config guest; "" serves nobody
 	smbNoGuest bool   // smb.config reports no guest field
+	// keepPrimaryGroup makes user.delete with delete_group keep the
+	// primary group, as middleware does when its group.delete fails.
+	keepPrimaryGroup bool
 	// ownerLookup, when set, answers the personal-group owner lookup
 	// (user.query filtered on group.id) in place of the fixture rows.
 	ownerLookup func() (interface{}, map[string]interface{})
@@ -198,6 +201,9 @@ func (f *accountWriteFake) handle(method string, params json.RawMessage) (interf
 		for i, row := range *rows {
 			if n, _ := intID(row["id"]); n == id {
 				*rows = append((*rows)[:i], (*rows)[i+1:]...)
+				if opts, _ := p[1].(map[string]interface{}); method == "user.delete" && opts["delete_group"] == true {
+					f.deletePrimaryGroup(row)
+				}
 				return id, nil, true
 			}
 		}
@@ -213,6 +219,42 @@ func (f *accountWriteFake) handle(method string, params json.RawMessage) (interf
 		return map[string]interface{}{"guest": guest}, nil, true
 	}
 	return nil, nil, false
+}
+
+// deletePrimaryGroup removes the deleted user's primary group as
+// user.delete with delete_group does: only when the group has no
+// supplementary members (the user's own membership counts, since
+// middleware checks before removing the user) and no remaining user has it
+// as primary group. Otherwise the group is kept silently.
+func (f *accountWriteFake) deletePrimaryGroup(user map[string]interface{}) {
+	pg, _ := user["group"].(map[string]interface{})
+	gid, _ := intID(pg["id"])
+	uid, _ := intID(user["id"])
+	if f.keepPrimaryGroup {
+		return
+	}
+	for _, g := range user["groups"].([]interface{}) {
+		if n, _ := intID(g); n == gid {
+			return
+		}
+	}
+	for _, u := range f.users {
+		g, _ := u["group"].(map[string]interface{})
+		if n, _ := intID(g["id"]); n == gid {
+			return
+		}
+	}
+	for i, g := range f.groups {
+		if n, _ := intID(g["id"]); n == gid {
+			for _, m := range g["users"].([]interface{}) {
+				if n, _ := intID(m); n != uid {
+					return
+				}
+			}
+			f.groups = append(f.groups[:i], f.groups[i+1:]...)
+			return
+		}
+	}
 }
 
 // set changes field of the named user (or group, when user is false).
@@ -530,9 +572,37 @@ func TestCreateUserPasswordDisabled(t *testing.T) {
 	}
 }
 
+func TestCreateUserRandomPasswordDefaultHidden(t *testing.T) {
+	r, fake, _ := accountRegistry(t)
+	args := map[string]interface{}{"username": "carol", "full_name": "Carol", "password_mode": "random", "smb": true, "home": "/mnt/tank/home"}
+	preview, out := confirmAndRun(t, r, fake, "create_user", userCreateMethod, args)
+	if !strings.Contains(previewText(t, preview), "not returned in the result") {
+		t.Errorf("preview does not state random password is not returned: %s", previewText(t, preview))
+	}
+	resp := decodeObj(t, out)
+	if resp["generated_password"] != nil {
+		t.Fatalf("default random password returned generated_password: %s", out)
+	}
+	msg, _ := resp["message"].(string)
+	if !strings.Contains(msg, "not returned") {
+		t.Errorf("message = %q, want note that password was not returned", msg)
+	}
+	payload := writePayload(t, fake, userCreateMethod, 0)
+	pw, _ := payload["password"].(string)
+	if len(pw) < 20 || payload["password_disabled"] != false {
+		t.Errorf("payload = %v", payload)
+	}
+	if strings.Contains(out, pw) {
+		t.Error("hidden random password leaked into result")
+	}
+	if r.TakeOneTimeSecret(pw) {
+		t.Error("hidden random password should not be registered for one-time output")
+	}
+}
+
 func TestCreateUserRandomPasswordShownOnce(t *testing.T) {
 	r, fake, af := accountRegistry(t)
-	args := map[string]interface{}{"username": "carol", "full_name": "Carol", "password_mode": "random", "smb": true, "home": "/mnt/tank/home"}
+	args := map[string]interface{}{"username": "carol", "full_name": "Carol", "password_mode": "random", "return_password": true, "smb": true, "home": "/mnt/tank/home"}
 	dry, err := r.CallTool(t.Context(), "create_user", mergeArgs(args, map[string]interface{}{"dry_run": true}))
 	if err != nil {
 		t.Fatal(err)
@@ -540,6 +610,9 @@ func TestCreateUserRandomPasswordShownOnce(t *testing.T) {
 	first, err := r.CallTool(t.Context(), "create_user", args)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(previewText(t, first), "returned once in its result") {
+		t.Errorf("preview does not state random password will be returned: %s", previewText(t, first))
 	}
 	tok := replyToken(t, first)
 	if tok == "" {
@@ -589,7 +662,7 @@ func TestCreateUserRandomPasswordShownOnce(t *testing.T) {
 	n := len(af.users)
 	af.mu.Unlock()
 	_, out2 := confirmAndRun(t, r, fake, "create_user", "none",
-		map[string]interface{}{"username": "dan", "full_name": "Dan", "password_mode": "random"})
+		map[string]interface{}{"username": "dan", "full_name": "Dan", "password_mode": "random", "return_password": true})
 	if pw2, _ := decodeObj(t, out2)["generated_password"].(string); pw2 == "" || pw2 == pw {
 		t.Errorf("second password %q", pw2)
 	}
@@ -641,6 +714,9 @@ func TestCreateUserSuppliedPasswordNeverEchoed(t *testing.T) {
 		{"username": "erin", "full_name": "E", "password": userSuppliedPassword},
 		{"username": "erin", "full_name": "E", "password_mode": "random", "password": userSuppliedPassword},
 		{"username": "erin", "full_name": "E", "password_mode": "set", "password": "short"},
+		{"username": "erin", "full_name": "E", "return_password": true},
+		{"username": "erin", "full_name": "E", "password_mode": "disabled", "return_password": true},
+		{"username": "erin", "full_name": "E", "password_mode": "set", "password": userSuppliedPassword, "return_password": true},
 	} {
 		_, err := r.CallTool(t.Context(), "create_user", bad)
 		if err == nil || strings.Contains(err.Error(), userSuppliedPassword) {
@@ -659,9 +735,26 @@ func TestUpdateUserPasswordModes(t *testing.T) {
 		t.Errorf("keep: payload = %v", payload)
 	}
 
-	// random on a user with password login disabled enables it.
+	// random without return_password sets a random password without returning it.
+	r2a, fake2a, _ := accountRegistry(t)
+	preview, out := confirmAndRun(t, r2a, fake2a, "update_user", userUpdateMethod, map[string]interface{}{"username": "alice", "password_mode": "random"})
+	if !strings.Contains(previewText(t, preview), "not returned in the result") {
+		t.Errorf("default random preview: %s", previewText(t, preview))
+	}
+	if decodeObj(t, out)["generated_password"] != nil {
+		t.Errorf("default random update returned generated_password: %s", out)
+	}
+	payload = writePayload(t, fake2a, userUpdateMethod, 1)
+	if pwHidden, _ := payload["password"].(string); len(pwHidden) < 20 || payload["password_disabled"] != false || strings.Contains(out, pwHidden) {
+		t.Errorf("default random update: payload=%v out=%s", payload, out)
+	}
+
+	// random with return_password=true returns the generated password once.
 	r2, fake2, _ := accountRegistry(t)
-	preview, out := confirmAndRun(t, r2, fake2, "update_user", userUpdateMethod, map[string]interface{}{"username": "alice", "password_mode": "random"})
+	preview, out = confirmAndRun(t, r2, fake2, "update_user", userUpdateMethod, map[string]interface{}{"username": "alice", "password_mode": "random", "return_password": true})
+	if !strings.Contains(previewText(t, preview), "returned once in its result") {
+		t.Errorf("return_password preview: %s", previewText(t, preview))
+	}
 	pw, _ := decodeObj(t, out)["generated_password"].(string)
 	if pw == "" || strings.Count(out, pw) != 1 || strings.Contains(previewText(t, preview), pw) {
 		t.Errorf("random: result %s", out)
@@ -669,6 +762,17 @@ func TestUpdateUserPasswordModes(t *testing.T) {
 	payload = writePayload(t, fake2, userUpdateMethod, 1)
 	if payload["password"] != pw || payload["password_disabled"] != false {
 		t.Errorf("random: payload = %v", payload)
+	}
+
+	// return_password=true is rejected outside password_mode=random.
+	for _, bad := range []map[string]interface{}{
+		{"username": "bob", "return_password": true},
+		{"username": "bob", "password_mode": "disabled", "return_password": true},
+		{"username": "bob", "password_mode": "set", "password": userSuppliedPassword, "return_password": true},
+	} {
+		if _, err := r2.CallTool(t.Context(), "update_user", bad); err == nil || !strings.Contains(err.Error(), "return_password") {
+			t.Errorf("%v: err = %v, want return_password refusal", bad, err)
+		}
 	}
 
 	// set sends the caller's password, never shown.
