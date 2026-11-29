@@ -323,26 +323,28 @@ without the token instead (nothing is executed).
 
 The only other exemption is the top-level `generated_password` of a
 successful `create_user` or `update_user` result with `password_mode`
-`random`. The password is generated from a cryptographically secure random
-source only when the call executes, after confirmation, so it is never in a
-preview, an elicitation message or a confirmation token. The server lets it
-through once: the registry keeps only a SHA-256 of it, for at most a
-minute, and forgets it when the result is sent, so the same value in any
-later output is redacted. A password supplied with `password_mode` `set` is
-never returned; it is redacted in debug logs like any other `password`
-value and removed from TrueNAS error messages. Like every other argument
-it is part of the argument hash a confirmation token is bound to, so the
-confirming call must repeat it unchanged.
+`random` and `return_password: true`. By default (`return_password: false`),
+a random password is set without returning it in the result. When
+`return_password: true` is passed, the password is generated from a
+cryptographically secure random source only when the call executes, after
+confirmation, so it is never in a preview, an elicitation message or a
+confirmation token. The server lets it through once: the registry keeps only
+a SHA-256 of it, for at most a minute, and forgets it when the result is
+sent, so the same value in any later output is redacted. A password supplied
+with `password_mode` `set` is never returned; it is redacted in debug logs
+like any other `password` value and removed from TrueNAS error messages.
+Like every other argument, `return_password` and `password` are part of the
+argument hash a confirmation token is bound to, so the confirming call must
+repeat them unchanged.
 
-**Passwords pass through the assistant.** Not returning a password again
-does not keep it private: a password supplied with `password_mode` `set`
-is an argument the AI assistant writes, and a `random` password is in the
-result the assistant reads. Both pass through the assistant and appear in
-the MCP client's chat transcript, and in whatever the client or its
-provider keeps of it. Treat such a password as known to anyone who can read
-that transcript; use `password_mode` `disabled` and set the password in
-the TrueNAS web UI when that is not acceptable, or have the user change it
-after first sign-in.
+**Passwords in transcripts.** Not returning a password again does not keep
+it private: a password supplied with `password_mode` `set` is an input
+argument, and a `random` password with `return_password: true` is in the
+tool result. Both appear in the MCP client's transcript, and in whatever the
+client keeps of it. Treat such a password as known to anyone who can read
+that transcript; use `password_mode` `disabled` (or `random` without
+`return_password: true`) and set the password in the TrueNAS web UI when
+that is not acceptable, or have the user change it after first sign-in.
 
 **A lost random password.** The account is created (or its password
 changed) before the result is returned. If that result never reaches the

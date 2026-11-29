@@ -199,13 +199,14 @@ func (r *Registry) registerAccountActionTools() {
 	r.tools["create_user"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "create_user",
-			Description: "Create a local user account. password_mode chooses how it signs in: 'disabled' (the default: no password login), 'random' (TrueNAS-strength random password generated when the call executes and returned once, in the result only) or 'set' (the password argument). The primary group is a new group named after the user unless group names an existing one. Never grants sudo, TrueNAS roles or membership of built-in or administrative groups (such as builtin_administrators, wheel or root); those groups, and groups with roles or sudo, are refused as group or in add_groups, and sudo or role arguments are refused outright. Another user's primary group (such as the group created with that user) is refused as group or in add_groups, since membership grants that user's group file access. Refused for root, admin, truenas_admin, names that already exist (as a user, or as a group when group is omitted) and uids below 1000. With home, a new directory home/<username> is created; it is refused if that path already exists. The preview shows every field that will be set; it never shows a password. A set or generated password passes through the AI assistant and appears in the client's chat transcript. If the result of a random-password call is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
+			Description: "Create a local user account. password_mode chooses how it signs in: 'disabled' (the default: no password login), 'random' (TrueNAS-strength random password generated when the call executes; not returned in the result unless return_password is true, in which case it is returned once as generated_password) or 'set' (the password argument). The primary group is a new group named after the user unless group names an existing one. Never grants sudo, TrueNAS roles or membership of built-in or administrative groups (such as builtin_administrators, wheel or root); those groups, and groups with roles or sudo, are refused as group or in add_groups, and sudo or role arguments are refused outright. Another user's primary group (such as the group created with that user) is refused as group or in add_groups, since membership grants that user's group file access. Refused for root, admin, truenas_admin, names that already exist (as a user, or as a group when group is omitted) and uids below 1000. With home, a new directory home/<username> is created; it is refused if that path already exists. The preview shows every field that will be set and whether a random password will be returned; it never shows a password. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"username":             withDesc(username, "Required: Name of the new user (letters, digits, '_', '.', '-'; not starting with '.' or '-'; at most 32 characters)"),
 					"full_name":            map[string]interface{}{"type": "string", "minLength": 1, "maxLength": 256, "description": "Required: Full name or description of the account"},
-					"password_mode":        map[string]interface{}{"type": "string", "enum": []string{passwordDisabled, passwordRandom, passwordSet}, "default": passwordDisabled, "description": "Optional: 'disabled' (no password login, the default), 'random' (generated when the call executes, returned once in the result) or 'set' (use password)"},
+					"password_mode":        map[string]interface{}{"type": "string", "enum": []string{passwordDisabled, passwordRandom, passwordSet}, "default": passwordDisabled, "description": "Optional: 'disabled' (no password login, the default), 'random' (generated when the call executes; set return_password=true to return it once in the result) or 'set' (use password)"},
+					"return_password":      map[string]interface{}{"type": "boolean", "default": false, "description": "Optional: Only with password_mode 'random'. When true, return the generated password once as generated_password; when false (the default), set the random password without returning it"},
 					"password":             password,
 					"group":                str("Optional: Existing local group to use as the primary group. Omit to create a new group named after the user"),
 					"add_groups":           names("Optional: Existing local groups (names) to add the user to as secondary groups"),
@@ -229,7 +230,7 @@ func (r *Registry) registerAccountActionTools() {
 	r.tools["update_user"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "update_user",
-			Description: "Change a local user account: full name, email, shell, SMB and SSH password login, locked, password (password_mode 'disabled', 'random' or 'set'; a random password is generated when the call executes and returned once, in the result only), primary group and secondary groups (add_groups, remove_groups). Refused for root, admin, truenas_admin and other built-in accounts, the account this server signs in as, directory service users, and users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel). Never changes sudo, roles, the uid or the username; built-in and administrative groups, and groups with roles or sudo, are refused in group, add_groups and remove_groups. Another user's primary group (such as the group created with that user) is refused in group and add_groups; leaving one with remove_groups is allowed. home can only be set for a user without a home directory, and creates a new directory home/<username>; moving an existing home directory is refused. The preview shows each change with its current value and never shows a password; the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Any other local account, service accounts (such as replication or rsync users) included, can have its password reset, SSH password login turned on or shell changed. A set or generated password passes through the AI assistant and appears in the client's chat transcript. If the result of a random-password call is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
+			Description: "Change a local user account: full name, email, shell, SMB and SSH password login, locked, password (password_mode 'disabled', 'random' or 'set'; a random password is generated when the call executes and is not returned unless return_password is true, in which case it is returned once as generated_password), primary group and secondary groups (add_groups, remove_groups). Refused for root, admin, truenas_admin and other built-in accounts, the account this server signs in as, directory service users, and users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel). Never changes sudo, roles, the uid or the username; built-in and administrative groups, and groups with roles or sudo, are refused in group, add_groups and remove_groups. Another user's primary group (such as the group created with that user) is refused in group and add_groups; leaving one with remove_groups is allowed. home can only be set for a user without a home directory, and creates a new directory home/<username>; moving an existing home directory is refused. The preview shows each change with its current value (including whether a random password will be returned) and never shows a password; the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Any other local account, service accounts (such as replication or rsync users) included, can have its password reset, SSH password login turned on or shell changed. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -240,7 +241,8 @@ func (r *Registry) registerAccountActionTools() {
 					"smb":                  boolean("Optional: Allow SMB authentication. Turning it on needs a new password (password_mode 'set' or 'random')"),
 					"ssh_password_enabled": boolean("Optional: Allow SSH password login. Needs password login and a home directory"),
 					"locked":               boolean("Optional: Lock or unlock the account"),
-					"password_mode":        map[string]interface{}{"type": "string", "enum": []string{passwordKeep, passwordDisabled, passwordRandom, passwordSet}, "default": passwordKeep, "description": "Optional: 'keep' (the default: no change), 'disabled' (turn password login off), 'random' (new password generated when the call executes, returned once in the result) or 'set' (use password)"},
+					"password_mode":        map[string]interface{}{"type": "string", "enum": []string{passwordKeep, passwordDisabled, passwordRandom, passwordSet}, "default": passwordKeep, "description": "Optional: 'keep' (the default: no change), 'disabled' (turn password login off), 'random' (new password generated when the call executes; set return_password=true to return it once in the result) or 'set' (use password)"},
+					"return_password":      map[string]interface{}{"type": "boolean", "default": false, "description": "Optional: Only with password_mode 'random'. When true, return the generated password once as generated_password; when false (the default), set the random password without returning it"},
 					"password":             password,
 					"group":                str("Optional: Existing local group to make the primary group"),
 					"add_groups":           names("Optional: Existing local groups (names) to add the user to"),
@@ -781,31 +783,38 @@ func validateEmail(s string) error {
 	return nil
 }
 
-// passwordModeArg returns the password mode and checks that password is
-// given exactly when the mode is set. The password value is never echoed.
-func passwordModeArg(args map[string]interface{}, def string) (string, error) {
+// passwordModeArg returns the password mode and return_password opt-in and
+// checks that password and return_password match the mode. The password
+// value is never echoed.
+func passwordModeArg(args map[string]interface{}, def string) (string, bool, error) {
 	mode, _ := args["password_mode"].(string)
 	if mode == "" {
 		mode = def
 	}
 	pw, _ := args["password"].(string)
+	returnPassword, _ := args["return_password"].(bool)
 	switch {
 	case mode == passwordSet && pw == "":
-		return "", fmt.Errorf("password_mode 'set' needs password")
+		return "", false, fmt.Errorf("password_mode 'set' needs password")
 	case mode != passwordSet && pw != "":
-		return "", fmt.Errorf("password is only used with password_mode 'set' (password_mode is '%s')", mode)
+		return "", false, fmt.Errorf("password is only used with password_mode 'set' (password_mode is '%s')", mode)
 	case mode == passwordSet && strings.TrimSpace(pw) != pw:
-		return "", fmt.Errorf("password must not start or end with whitespace")
+		return "", false, fmt.Errorf("password must not start or end with whitespace")
+	case returnPassword && mode != passwordRandom:
+		return "", false, fmt.Errorf("return_password is only used with password_mode 'random' (password_mode is '%s')", mode)
 	}
-	return mode, nil
+	return mode, returnPassword, nil
 }
 
-func loginModeText(mode string) string {
+func loginModeText(mode string, returnPassword bool) string {
 	switch mode {
 	case passwordDisabled:
 		return "password login disabled"
 	case passwordRandom:
-		return "random password, generated when the call executes and returned once in its result"
+		if returnPassword {
+			return "random password, generated when the call executes and returned once in its result"
+		}
+		return "random password, generated when the call executes (not returned in the result)"
 	case passwordSet:
 		return "password supplied with this call (not shown)"
 	}
@@ -958,7 +967,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 	if err := validateFullName(fullName); err != nil {
 		return nil, err
 	}
-	mode, err := passwordModeArg(args, passwordDisabled)
+	mode, returnPassword, err := passwordModeArg(args, passwordDisabled)
 	if err != nil {
 		return nil, err
 	}
@@ -1117,7 +1126,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 		payload["email"] = email
 	}
 	bind := map[string]interface{}{
-		"login_mode": mode, "username_free": len(existing) == 0, "groups": groupBinds,
+		"login_mode": mode, "return_password": returnPassword, "username_free": len(existing) == 0, "groups": groupBinds,
 		"primary_group_owners": owners,
 	}
 	homeText := "none (" + defaultHomePath + ")"
@@ -1144,7 +1153,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 	view := map[string]interface{}{
 		"username": username, "full_name": fullName, "uid": uidText,
 		"primary_group": primaryText, "secondary_groups": secondaryText,
-		"login_mode": loginModeText(mode), "smb": smb, "ssh_password_enabled": sshPassword,
+		"login_mode": loginModeText(mode, returnPassword), "smb": smb, "ssh_password_enabled": sshPassword,
 		"locked": locked, "home": homeText, "shell": shellText,
 		"sudo": "none", "roles": "none",
 	}
@@ -1157,7 +1166,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 		confirmFact("uid", uidText),
 		confirmFact("primary group", primaryText),
 		confirmFact("secondary groups", strings.Join(secondaryText, ", ")),
-		confirmFact("login", loginModeText(mode)),
+		confirmFact("login", loginModeText(mode, returnPassword)),
 		confirmFact("smb", fmt.Sprint(smb)),
 		confirmFact("ssh password login", fmt.Sprint(sshPassword)),
 		confirmFact("home", homeText),
@@ -1166,7 +1175,11 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 	}
 	var warnings []string
 	if mode == passwordRandom {
-		warnings = append(warnings, "The random password is shown only once, in the result of the call that creates the user; store it then")
+		if returnPassword {
+			warnings = append(warnings, "The random password is shown only once, in the result of the call that creates the user; store it then")
+		} else {
+			warnings = append(warnings, "A random password will be set and will not be returned in the result; set return_password=true to receive it once, or reset it later with update_user or in the TrueNAS web UI")
+		}
 	}
 	if smb {
 		warnings = append(warnings, "TrueNAS adds SMB users to the builtin_users group")
@@ -1183,7 +1196,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 		CurrentState: map[string]interface{}{"username": username, "exists": len(existing) > 0},
 		Actions: []PlannedAction{{
 			Step:        1,
-			Description: fmt.Sprintf("Create local user '%s' (%s)", username, loginModeText(mode)),
+			Description: fmt.Sprintf("Create local user '%s' (%s)", username, loginModeText(mode, returnPassword)),
 			Operation:   "create",
 			Target:      username,
 			Details:     view,
@@ -1192,7 +1205,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 		Blocked:        blocked,
 		Bind:           bind,
 		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Create user %s", username), facts...),
-		Result:         map[string]interface{}{"login_mode": mode, "group_names": groupNames},
+		Result:         map[string]interface{}{"login_mode": mode, "return_password": returnPassword, "group_names": groupNames},
 	}, nil
 }
 
@@ -1242,11 +1255,16 @@ func (r *Registry) executeCreateUser(ctx context.Context, client *truenas.Client
 	} else {
 		response["note"] = "The user was created, but user.create returned no user entry; check query_users"
 	}
-	msg := fmt.Sprintf("Created user %s (%s)", plan.TargetName, loginModeText(mode))
+	returnPassword, _ := plan.Result["return_password"].(bool)
+	msg := fmt.Sprintf("Created user %s (%s)", plan.TargetName, loginModeText(mode, returnPassword))
 	if mode == passwordRandom {
-		r.oneTimeSecrets.add(pw)
-		response[mcp.GeneratedPasswordKey] = pw
-		msg = fmt.Sprintf("Created user %s. Its random password is in generated_password and is shown only this once: store it now", plan.TargetName)
+		if returnPassword {
+			r.oneTimeSecrets.add(pw)
+			response[mcp.GeneratedPasswordKey] = pw
+			msg = fmt.Sprintf("Created user %s. Its random password is in generated_password and is shown only this once: store it now", plan.TargetName)
+		} else {
+			msg = fmt.Sprintf("Created user %s. A random password was set and was not returned in the result", plan.TargetName)
+		}
 	}
 	response["message"] = msg
 	return marshalJSON(response)
@@ -1263,7 +1281,7 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 	if why := protectedUserRefusal(username, apiUser); why != "" {
 		return nil, fmt.Errorf("%s; nothing was changed", why)
 	}
-	mode, err := passwordModeArg(args, passwordKeep)
+	mode, returnPassword, err := passwordModeArg(args, passwordKeep)
 	if err != nil {
 		return nil, err
 	}
@@ -1418,10 +1436,10 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 			finalDisabled = false
 			change("password_disabled", true, false)
 		}
-		changes = append(changes, "login: "+loginModeText(mode))
+		changes = append(changes, "login: "+loginModeText(mode, returnPassword))
 	}
 
-	bind := map[string]interface{}{"user": u.bind(), "login_mode": mode}
+	bind := map[string]interface{}{"user": u.bind(), "login_mode": mode, "return_password": returnPassword}
 	homeText := u.Home
 	if hasHome {
 		switch {
@@ -1545,7 +1563,11 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 	}
 	var warnings []string
 	if mode == passwordRandom {
-		warnings = append(warnings, "The random password is shown only once, in the result of the call that sets it; store it then")
+		if returnPassword {
+			warnings = append(warnings, "The random password is shown only once, in the result of the call that sets it; store it then")
+		} else {
+			warnings = append(warnings, "A new random password will be set and will not be returned in the result; set return_password=true to receive it once, or reset it later with update_user or in the TrueNAS web UI")
+		}
 	}
 	if mode == passwordRandom || mode == passwordSet || mode == passwordDisabled {
 		warnings = append(warnings, fmt.Sprintf("'%s' can no longer sign in with the old password", username))
@@ -1574,7 +1596,7 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 		Blocked:        blocked,
 		Bind:           bind,
 		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Change user %s", username), facts...),
-		Result:         map[string]interface{}{"login_mode": mode, "group_names": groupNames, "changes": changes},
+		Result:         map[string]interface{}{"login_mode": mode, "return_password": returnPassword, "group_names": groupNames, "changes": changes},
 	}, nil
 }
 
@@ -1646,11 +1668,16 @@ func (r *Registry) executeUpdateUser(ctx context.Context, client *truenas.Client
 	} else {
 		response["note"] = "The change was sent, but user.update returned no user entry; check query_users"
 	}
+	returnPassword, _ := plan.Result["return_password"].(bool)
 	msg := fmt.Sprintf("Updated user %s", plan.TargetName)
 	if mode == passwordRandom {
-		r.oneTimeSecrets.add(pw)
-		response[mcp.GeneratedPasswordKey] = pw
-		msg += ". Its new random password is in generated_password and is shown only this once: store it now"
+		if returnPassword {
+			r.oneTimeSecrets.add(pw)
+			response[mcp.GeneratedPasswordKey] = pw
+			msg += ". Its new random password is in generated_password and is shown only this once: store it now"
+		} else {
+			msg += ". A new random password was set and was not returned in the result"
+		}
 	}
 	response["message"] = msg
 	return marshalJSON(response)
