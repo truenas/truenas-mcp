@@ -918,10 +918,11 @@ func appNotFoundError(appName string) error {
 // isAppNotFoundErr reports whether err is the middleware's "app is not
 // installed" error for appName. On 25.10, 27 and master app.config raises
 // InstanceNotFound, which arrives as errname EINVAL with the reason
-// "[ENOENT] App <name> does not exist". The match is tied to that wording
-// and the app name, so other ENOENT-shaped failures (a missing
-// user_config.yaml is "[EINVAL] ... Errno 2", a metadata refusal is EFAULT,
-// the upgrade path's "Unable to locate <version>") keep their own error.
+// "[ENOENT] None: App <name> does not exist" (matching with or without the
+// "None:" prefix). The match is tied to that wording and the app name, so
+// other ENOENT-shaped failures (a missing user_config.yaml is "[EINVAL] ...
+// Errno 2", a metadata refusal is EFAULT, the upgrade path's "Unable to
+// locate <version>") keep their own error.
 func isAppNotFoundErr(err error, appName string) bool {
 	if appName == "" || !isENOENT(err) {
 		return false
@@ -950,7 +951,7 @@ func queryApp(ctx context.Context, client *truenas.Client, appName string) (map[
 		return nil, fmt.Errorf("failed to parse app query result: expected an array")
 	}
 	if len(apps) == 0 {
-		return nil, fmt.Errorf("%w; if query_apps lists no apps, the apps service may be stopped or not configured", appNotFoundError(appName))
+		return nil, fmt.Errorf("%w; if empty, the apps service may be stopped or unconfigured", appNotFoundError(appName))
 	}
 	if apps[0] == nil {
 		return nil, fmt.Errorf("failed to parse app query result: expected an object")

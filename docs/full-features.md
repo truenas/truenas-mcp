@@ -242,6 +242,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - `dismissed` and `include_dismissed` must be JSON booleans (`"true"` or `1` is rejected), and a contradictory combination such as `dismissed: true, include_dismissed: false` is rejected; in both cases the call fails before anything is queried
   - `datetime`, `last_occurrence` and other datetimes are ISO-8601 UTC strings
 - **dismiss_alert** / **restore_alert** - Manage system alerts (write operations; support dry-run mode)
+  - Refuses unknown UUIDs (including alerts hidden by a `NEVER` policy or already deleted when a one-shot alert is dismissed) and no-op state changes (dismissing an already-dismissed alert or restoring an already-active alert), and fails closed if `alert.list` errors
 
 ### Performance Metrics
 - **get_system_metrics** - Get CPU, memory, and load performance metrics

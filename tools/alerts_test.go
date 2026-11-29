@@ -55,6 +55,11 @@ func TestAlertActionsUnknownUUID(t *testing.T) {
 					if !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), tc.uuid) {
 						t.Errorf("err = %q, want not-found error naming %s", err.Error(), tc.uuid)
 					}
+					for _, want := range []string{"NEVER policy", "already deleted", "nothing was executed"} {
+						if !strings.Contains(err.Error(), want) {
+							t.Errorf("err = %q, want %q", err.Error(), want)
+						}
+					}
 					if strings.Contains(out, "null") || strings.Contains(err.Error(), "null") {
 						t.Errorf("unexpected null in result/error: out=%q err=%q", out, err.Error())
 					}

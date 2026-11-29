@@ -1795,7 +1795,7 @@
   },
   {
     "name": "dismiss_alert",
-    "description": "Dismiss a system alert by UUID",
+    "description": "Dismiss a system alert by UUID. Refuses unknown UUIDs and already-dismissed alerts, and fails closed without calling alert.dismiss if alert.list errors.",
     "inputSchema": {
       "properties": {
         "dry_run": {
@@ -3319,7 +3319,7 @@
   },
   {
     "name": "restore_alert",
-    "description": "Restore (un-dismiss) a previously dismissed alert by UUID",
+    "description": "Restore (un-dismiss) a previously dismissed alert by UUID. Refuses unknown UUIDs and already-active alerts, and fails closed without calling alert.restore if alert.list errors.",
     "inputSchema": {
       "properties": {
         "dry_run": {

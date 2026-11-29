@@ -90,7 +90,7 @@ func TestGetAppConfigExistingAppSucceeds(t *testing.T) {
 // installed on 25.10, 27 and master: InstanceNotFound, a ValidationError, so
 // errname is EINVAL and the ENOENT errno sits in the reason.
 func appConfigMissingErr(appName string) map[string]interface{} {
-	return middlewareError("EINVAL", "[ENOENT] App "+appName+" does not exist")
+	return middlewareError("EINVAL", "[ENOENT] None: App "+appName+" does not exist")
 }
 
 // appConfigOtherErrs are app.config failures for an installed app that must
@@ -207,7 +207,7 @@ func TestQueryAppEmptyHintsAtAppsService(t *testing.T) {
 	client, _ := newFakeClientWith(t, map[string]interface{}{"app.query": []interface{}{}}, nil)
 	r := NewRegistry(client, nil)
 	_, err := r.CallTool(t.Context(), "get_app_config", map[string]interface{}{"app_name": "plex"})
-	if err == nil || !strings.Contains(err.Error(), "apps service may be stopped or not configured") {
+	if err == nil || !strings.Contains(err.Error(), "apps service may be stopped or unconfigured") {
 		t.Errorf("error = %v, want an apps-service hint", err)
 	}
 }
@@ -359,9 +359,11 @@ func TestIsAppNotFoundErr(t *testing.T) {
 		t.Error("empty app name must not match")
 	}
 	for _, msg := range []string{
+		"[EINVAL] [ENOENT] None: App plex does not exist",
+		"[ENOENT] None: App plex does not exist",
 		"[EINVAL] [ENOENT] App plex does not exist",
 		"[ENOENT] App plex does not exist",
-		"[EINVAL] [ENOENT] app PLEX does not exist",
+		"[EINVAL] [ENOENT] None: app PLEX does not exist",
 	} {
 		if !isAppNotFoundErr(&truenas.APICallError{Message: msg}, "plex") {
 			t.Errorf("%q was not classified as app not found", msg)

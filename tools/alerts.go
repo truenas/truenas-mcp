@@ -41,7 +41,7 @@ func (r *Registry) registerAlertTools() {
 	r.tools["dismiss_alert"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "dismiss_alert",
-			Description: "Dismiss a system alert by UUID",
+			Description: "Dismiss a system alert by UUID. Refuses unknown UUIDs and already-dismissed alerts, and fails closed without calling alert.dismiss if alert.list errors.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -66,7 +66,7 @@ func (r *Registry) registerAlertTools() {
 	r.tools["restore_alert"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "restore_alert",
-			Description: "Restore (un-dismiss) a previously dismissed alert by UUID",
+			Description: "Restore (un-dismiss) a previously dismissed alert by UUID. Refuses unknown UUIDs and already-active alerts, and fails closed without calling alert.restore if alert.list errors.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
