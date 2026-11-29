@@ -116,7 +116,7 @@ func TestMigrationUnappliedChangeIsNotCheckedInAfterDrop(t *testing.T) {
 
 		_, err = r.CallTool(t.Context(), "checkin_network_changes", nil)
 		body := replyBody(t, err)
-		if body["status"] != "verification_failed" || body["checked_in"] != false || body["executed"] != false {
+		if body["status"] != "verification_failed" || body["checked_in"] != false || body["executed"] != false || body["rolled_back"] != true {
 			t.Errorf("token-less check-in of an unapplied change = %v", body)
 		}
 		if diffs := strings.Join(toStrings(body["differences"]), "; "); !strings.Contains(diffs, "ipv4_dhcp: requested false, configured true") {
@@ -904,5 +904,59 @@ func TestCheckinTokenExpiryCoversLateTimer(t *testing.T) {
 	}
 	if n := len(fake2.called("interface.checkin")); n != 1 {
 		t.Errorf("interface.checkin sent %d times, want 1", n)
+	}
+}
+
+func TestParseCheckinTokenLengthCap(t *testing.T) {
+	huge := checkinTokenPrefix + strings.Repeat("A", maxCheckinTokenLen) + ".sig"
+	if _, err := parseCheckinToken([]byte("0123456789abcdef0123456789abcdef"), huge); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("oversized token err = %v, want length refusal", err)
+	}
+}
+
+// Regression for #283: a migrating commit whose error arrives after
+// dropWaitCap still gets its quick migration probe (so if the old address
+// still answers on a retry, the server verifies it instead of handing off
+// an unverified change).
+func TestMigrationQuickProbeRunsAfterLateCommitError(t *testing.T) {
+	withFastProbe(t)
+	dropWaitCap = 30 * time.Millisecond
+
+	r, sim, fake := netRegistry(t)
+	dhcpMigrationSim(sim)
+
+	// Commit takes longer than dropWaitCap, drops without applying the change,
+	// and the first post-error probe fails before the second succeeds.
+	var committed atomic.Bool
+	var probeAttempts atomic.Int32
+	baseHandle := fake.handle
+	fake.drop = func(method string) bool { return method == "interface.commit" }
+	fake.handle = func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+		if method == "interface.commit" {
+			committed.Store(true)
+			time.Sleep(70 * time.Millisecond) // past dropWaitCap
+			sim.mu.Lock()
+			sim.timer = 60
+			sim.mu.Unlock()
+			return nil, nil, true
+		}
+		if method == "interface.checkin_waiting" && committed.Load() {
+			if probeAttempts.Add(1) == 1 {
+				return nil, rpcErr("temporary disconnect"), true
+			}
+		}
+		return baseHandle(method, params)
+	}
+
+	out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", migrationArgs()))
+	if err != nil {
+		t.Fatalf("update_network_interface failed: %v", err)
+	}
+	m := decode(t, out)
+	if m["status"] != "awaiting_checkin" || m["reconnected"] != true || m["verified"] != nil || m["connection_dropped"] != nil {
+		t.Fatalf("reply = %s, want reconnected+verified after quick probe (not unverified connection_dropped handoff)", out)
+	}
+	if n := probeAttempts.Load(); n < 2 {
+		t.Errorf("probeAttempts = %d, want at least 2 (quick probe must retry after late commit error)", n)
 	}
 }
