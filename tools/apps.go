@@ -1082,7 +1082,7 @@ func planDeleteApp(ctx context.Context, client *truenas.Client, args map[string]
 func queryAppConfig(ctx context.Context, client *truenas.Client, appName string) (map[string]interface{}, error) {
 	result, err := client.Call(ctx, "app.config", appName)
 	if err != nil {
-		if isAppNotFoundErr(err) {
+		if isAppNotFoundErr(err, appName) {
 			return nil, appNotFoundError(appName)
 		}
 		return nil, fmt.Errorf("failed to get app config: %w", err)
@@ -1623,7 +1623,7 @@ func cloneJSON(v interface{}) interface{} {
 func fetchAppConfig(ctx context.Context, client *truenas.Client, appName string) (map[string]interface{}, error) {
 	result, err := client.Call(ctx, "app.config", appName)
 	if err != nil {
-		if isAppNotFoundErr(err) {
+		if isAppNotFoundErr(err, appName) {
 			return nil, appNotFoundError(appName)
 		}
 		return nil, fmt.Errorf("failed to get current config: %w", err)

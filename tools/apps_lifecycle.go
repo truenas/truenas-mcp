@@ -915,20 +915,23 @@ func appNotFoundError(appName string) error {
 	return fmt.Errorf("app %q not found (use query_apps to see installed apps)", appName)
 }
 
-// isAppNotFoundErr reports whether err is a middleware error indicating that
-// the requested app is not installed (for example [ENOENT] Match not found
-// or Unable to locate '<app>' app).
-func isAppNotFoundErr(err error) bool {
-	if isENOENT(err) {
-		return true
+// isAppNotFoundErr reports whether err is the middleware's "app is not
+// installed" error for appName. On 25.10, 27 and master app.config raises
+// InstanceNotFound, which arrives as errname EINVAL with the reason
+// "[ENOENT] App <name> does not exist". The match is tied to that wording
+// and the app name, so other ENOENT-shaped failures (a missing
+// user_config.yaml is "[EINVAL] ... Errno 2", a metadata refusal is EFAULT,
+// the upgrade path's "Unable to locate <version>") keep their own error.
+func isAppNotFoundErr(err error, appName string) bool {
+	if appName == "" || !isENOENT(err) {
+		return false
 	}
 	var apiErr *truenas.APICallError
 	if !errors.As(err, &apiErr) {
 		return false
 	}
 	msg := strings.ToLower(apiErr.Message)
-	return strings.Contains(msg, "match not found") ||
-		strings.Contains(msg, "unable to locate")
+	return strings.Contains(msg, "app "+strings.ToLower(appName)+" does not exist")
 }
 
 func queryApp(ctx context.Context, client *truenas.Client, appName string) (map[string]interface{}, error) {
@@ -947,7 +950,7 @@ func queryApp(ctx context.Context, client *truenas.Client, appName string) (map[
 		return nil, fmt.Errorf("failed to parse app query result: expected an array")
 	}
 	if len(apps) == 0 {
-		return nil, appNotFoundError(appName)
+		return nil, fmt.Errorf("%w; if query_apps lists no apps, the apps service may be stopped or not configured", appNotFoundError(appName))
 	}
 	if apps[0] == nil {
 		return nil, fmt.Errorf("failed to parse app query result: expected an object")
@@ -1165,7 +1168,7 @@ func handleGetAppConfig(ctx context.Context, client *truenas.Client, args map[st
 
 	result, err := client.Call(ctx, "app.config", appName)
 	if err != nil {
-		if isAppNotFoundErr(err) {
+		if isAppNotFoundErr(err, appName) {
 			return "", appNotFoundError(appName)
 		}
 		return "", fmt.Errorf("failed to get app config: %w", err)
