@@ -318,6 +318,7 @@ type userInfo struct {
 	SMB              bool
 	SSHPassword      bool
 	Roles            []string
+	RolesOK          bool
 	Sudo             bool
 	LastPassword     interface{}
 	Row              map[string]interface{}
@@ -343,7 +344,7 @@ func parseUser(row map[string]interface{}) userInfo {
 	u.PasswordDisabled, _ = row["password_disabled"].(bool)
 	u.SMB, _ = row["smb"].(bool)
 	u.SSHPassword, _ = row["ssh_password_enabled"].(bool)
-	u.Roles, _ = roleList(row["roles"])
+	u.Roles, u.RolesOK = roleList(row["roles"])
 	sort.Strings(u.Roles)
 	u.Sudo = len(stringList(row["sudo_commands"]))+len(stringList(row["sudo_commands_nopasswd"])) > 0
 	return u
@@ -372,6 +373,7 @@ type groupInfo struct {
 	SMB       bool
 	Users     []int
 	Roles     []string
+	RolesOK   bool
 	Sudo      bool
 	Row       map[string]interface{}
 }
@@ -387,7 +389,7 @@ func parseGroup(row map[string]interface{}) groupInfo {
 	g.SMB, _ = row["smb"].(bool)
 	g.Users = intList(row["users"])
 	sort.Ints(g.Users)
-	g.Roles, _ = roleList(row["roles"])
+	g.Roles, g.RolesOK = roleList(row["roles"])
 	sort.Strings(g.Roles)
 	g.Sudo = len(stringList(row["sudo_commands"]))+len(stringList(row["sudo_commands_nopasswd"])) > 0
 	return g
@@ -638,6 +640,8 @@ func privilegedGroupReason(g groupInfo) string {
 		return "has gid 0"
 	case privilegedGroupNames[g.Name]:
 		return "is an administrative group"
+	case !g.RolesOK:
+		return "has roles that could not be read"
 	case len(g.Roles) > 0:
 		return fmt.Sprintf("grants TrueNAS roles (%s)", strings.Join(g.Roles, ", "))
 	case g.Sudo:
@@ -691,6 +695,8 @@ func userChangeRefusal(u userInfo, apiUser string, groups map[int]groupInfo) str
 		return fmt.Sprintf("user '%s' has the built-in administrator uid %d; these tools never change it", u.Username, adminUID)
 	case u.Builtin || u.Immutable:
 		return fmt.Sprintf("user '%s' is a built-in account; these tools never change it", u.Username)
+	case !u.RolesOK:
+		return fmt.Sprintf("user '%s' has roles that could not be read; privileged accounts are managed in the TrueNAS web UI", u.Username)
 	case len(u.Roles) > 0:
 		return fmt.Sprintf("user '%s' has TrueNAS roles (%s); privileged accounts are managed in the TrueNAS web UI", u.Username, strings.Join(u.Roles, ", "))
 	case u.Sudo:

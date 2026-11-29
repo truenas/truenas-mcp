@@ -898,3 +898,31 @@ func TestOneTimeSecretsExpireAndAreConsumed(t *testing.T) {
 		t.Errorf("entry %x kept", k)
 	}
 }
+
+func TestAccountMalformedRolesFailClosed(t *testing.T) {
+	t.Run("user with malformed roles is refused", func(t *testing.T) {
+		r, fake, af := accountRegistry(t)
+		af.set(true, "alice", "roles", map[string]interface{}{"unexpected": []interface{}{"FULL_ADMIN"}})
+
+		assertRefused(t, r, fake, "update_user", userUpdateMethod,
+			map[string]interface{}{"username": "alice", "full_name": "Alice B"}, "has roles that could not be read")
+		assertRefused(t, r, fake, "delete_user", userDeleteMethod,
+			map[string]interface{}{"username": "alice"}, "has roles that could not be read")
+		assertRefused(t, r, fake, "update_group", groupUpdateMethod,
+			map[string]interface{}{"name": "staff", "add_members": []interface{}{"alice"}}, "has roles that could not be read")
+	})
+
+	t.Run("group with malformed roles is refused", func(t *testing.T) {
+		r, fake, af := accountRegistry(t)
+		af.set(false, "staff", "roles", "FULL_ADMIN")
+
+		assertRefused(t, r, fake, "update_group", groupUpdateMethod,
+			map[string]interface{}{"name": "staff", "smb": true}, "has roles that could not be read")
+		assertRefused(t, r, fake, "delete_group", groupDeleteMethod,
+			map[string]interface{}{"name": "staff"}, "has roles that could not be read")
+		assertRefused(t, r, fake, "create_user", userCreateMethod,
+			map[string]interface{}{"username": "carol", "full_name": "Carol", "add_groups": []interface{}{"staff"}}, "has roles that could not be read")
+		assertRefused(t, r, fake, "update_user", userUpdateMethod,
+			map[string]interface{}{"username": "alice", "add_groups": []interface{}{"staff"}}, "has roles that could not be read")
+	})
+}

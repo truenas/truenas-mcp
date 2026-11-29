@@ -31,6 +31,7 @@ type fakeSetupNAS struct {
 	otpRawResult      interface{}            // override successful OTP_TOKEN result when non-nil
 	rawLoginRoles     interface{}            // override userInfo privilege.roles when non-nil
 	userQuerySetRoles bool                   // encode user.query roles as {"$set": [...]}
+	systemInfoRaw     interface{}            // override system.info result when non-nil
 	loginErr          map[string]interface{} // auth.login_ex PASSWORD_PLAIN error object
 	otpErr            map[string]interface{} // auth.login_ex_continue error object
 	createErr         map[string]interface{} // api_key.create error object
@@ -274,6 +275,9 @@ func (f *fakeSetupNAS) handle(st *fakeConnState, method string, params []json.Ra
 		st.authed = false
 		return true, nil
 	case "system.info":
+		if f.systemInfoRaw != nil {
+			return f.systemInfoRaw, nil
+		}
 		return map[string]interface{}{"version": f.version, "hostname": "nas"}, nil
 	case "user.query":
 		var filters [][]interface{}
