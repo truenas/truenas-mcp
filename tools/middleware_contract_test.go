@@ -125,6 +125,7 @@ var middlewareMethodContract = map[string]string{
 	"sharing.smb.setacl":              "25.10",
 	"sharing.smb.update":              "25.10",
 	"smb.config":                      "25.10",
+	"system.general.config":           "25.10",
 	"system.info":                     "25.10",
 	"system.reboot":                   "25.10",
 	"update.available_versions":       "25.10",

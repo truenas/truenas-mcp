@@ -26,6 +26,7 @@ var toolVersion = map[string]VersionRange{
 	// System
 	"system_info":     {Min: truenas.MinSupported},
 	"system_health":   {Min: truenas.MinSupported},
+	"get_ui_certificate": {Min: truenas.MinSupported},
 	"check_updates":   {Min: truenas.MinSupported},
 	"update_status":   {Min: truenas.MinSupported},
 	"download_update": {Min: truenas.MinSupported},

@@ -278,3 +278,61 @@ func TestSetupBoolFlagValueNotEchoed(t *testing.T) {
 		t.Error("checked past --")
 	}
 }
+
+func TestSetupConfirmCertificateVerificationGuidanceAndTOFUNote(t *testing.T) {
+	// Interactive acceptance prints verification instructions and marks tofuPin.
+	var stdout, stderr bytes.Buffer
+	s := &setup{
+		f: setupFlags{printConfig: "json"},
+		io: &setupIO{
+			stdout: &stdout,
+			stderr: &stderr,
+			isTTY:  true,
+			readVisible: func(prompt string) (string, error) {
+				return "yes", nil
+			},
+			executable: func() (string, error) { return "truenas-mcp", nil },
+		},
+		keyPath:      "/tmp/test-key",
+		pinPath:      "/tmp/test-pin",
+		endpointHost: "192.0.2.10",
+	}
+	ue := &truenas.UntrustedCertError{
+		Leaf: &x509.Certificate{Raw: []byte{1, 2, 3, 4}},
+		Err:  errors.New("x509: certificate signed by unknown authority"),
+	}
+	if err := s.confirmCertificate(ue); err != nil {
+		t.Fatalf("confirmCertificate: %v", err)
+	}
+	if !s.tofuPin || !s.savePin {
+		t.Fatalf("expected savePin=true and tofuPin=true, got savePin=%v tofuPin=%v", s.savePin, s.tofuPin)
+	}
+	promptOut := stderr.String()
+	for _, want := range []string{"Credentials > Certificates", "openssl s_client", ue.Fingerprint()} {
+		if !strings.Contains(promptOut, want) {
+			t.Errorf("confirmCertificate output missing %q:\n%s", want, promptOut)
+		}
+	}
+
+	// report() prints the TOFU verification note when accepted interactively.
+	stderr.Reset()
+	if err := s.report("admin", &apiKeyEntry{ID: 1, Name: "test-key"}, truenas.Version{Major: 25, Minor: 10}); err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	reportOut := stderr.String()
+	for _, want := range []string{"trusted on first use", "get_ui_certificate", ue.Fingerprint()} {
+		if !strings.Contains(reportOut, want) {
+			t.Errorf("TOFU report missing %q:\n%s", want, reportOut)
+		}
+	}
+
+	// Pre-verified --trust-fingerprint (tofuPin=false) does NOT print the TOFU note.
+	s.tofuPin = false
+	stderr.Reset()
+	if err := s.report("admin", &apiKeyEntry{ID: 1, Name: "test-key"}, truenas.Version{Major: 25, Minor: 10}); err != nil {
+		t.Fatalf("report pre-verified: %v", err)
+	}
+	if strings.Contains(stderr.String(), "trusted on first use") {
+		t.Errorf("pre-verified pin unexpectedly printed TOFU note:\n%s", stderr.String())
+	}
+}

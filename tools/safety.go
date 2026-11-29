@@ -68,6 +68,7 @@ var toolSafety = map[string]Safety{
 	// System
 	"system_info":     {Access: Read},
 	"system_health":   {Access: Read},
+	"get_ui_certificate": {Access: Read},
 	"check_updates":   {Access: Read},
 	"update_status":   {Access: Read},
 	"download_update": {Access: Write},
