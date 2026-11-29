@@ -106,6 +106,7 @@ var toolSafety = map[string]Safety{
 	// Creating a pool wipes and reformats every selected disk; it executes
 	// only after confirmation bound to the pool name, topology and disk state.
 	"create_pool":       {Access: Destructive},
+	"export_pool":       {Access: Destructive},
 	"query_datasets":    {Access: Read},
 	"query_snapshots":   {Access: Read},
 	"create_snapshot":   {Access: Write},
@@ -140,6 +141,8 @@ var toolSafety = map[string]Safety{
 	"send_vm_console_keys": {Access: Write},
 	"close_vm_console":     {Access: Write},
 	"create_dataset":       {Access: Write},
+	"update_dataset":       {Access: Destructive, Idempotent: true},
+	"delete_dataset":       {Access: Destructive},
 	"create_smb_share":     {Access: Write},
 	"create_nfs_share":     {Access: Write},
 	// Changing or deleting a share, or replacing its share ACL, can cut

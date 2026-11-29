@@ -49,6 +49,9 @@ func toolArgsForSafetyFlagTest(name string) map[string]interface{} {
 		"create_scrub_schedule": {"pool": "tank", "schedule": map[string]interface{}{"minute": "00", "hour": "00", "dom": "*", "dow": "7", "month": "*"}},
 		"run_scrub":             {"pool": "tank"},
 		"create_dataset":        {"name": "tank/x"},
+		"update_dataset":        {"name": "tank/apps/jellyfin/config", "compression": "LZ4"},
+		"delete_dataset":        {"name": "tank/apps/jellyfin/config"},
+		"export_pool":           {"pool": "tank"},
 		"create_pool": {
 			"name": "newpool",
 			"topology": map[string]interface{}{
@@ -138,7 +141,10 @@ func TestNonBooleanDryRunAndConfirmRejected(t *testing.T) {
 		"directoryservices.status": map[string]interface{}{"type": "ACTIVEDIRECTORY", "status": "HEALTHY", "status_msg": nil},
 		"update.status":            updateStatusAvailable("25.10.1"),
 		"core.get_jobs":            []interface{}{},
-		"pool.dataset.query":       []interface{}{map[string]interface{}{"name": fixtureTaskDataset}},
+		"pool.dataset.query": []interface{}{
+			map[string]interface{}{"name": fixtureTaskDataset},
+			map[string]interface{}{"id": "tank/apps/jellyfin/config", "name": "tank/apps/jellyfin/config", "type": "FILESYSTEM"},
+		},
 		"replication.query":        replicationTaskFixtures()["replication.query"],
 		"pool.snapshottask.query":  replicationTaskFixtures()["pool.snapshottask.query"],
 		"pool.snapshot.query":      replicationTaskFixtures()["pool.snapshot.query"],

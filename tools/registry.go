@@ -124,6 +124,7 @@ func (r *Registry) registerTools() {
 	r.registerDirectoryServiceTools()
 
 	r.registerPoolTools()
+	r.registerPoolExportTools()
 
 	r.registerDiskTools()
 	r.registerDiskActionTools()
@@ -142,6 +143,7 @@ func (r *Registry) registerTools() {
 	r.registerAccountDeleteTools()
 
 	r.registerDatasetTools()
+	r.registerDatasetActionTools()
 
 	r.registerSMBShareTools()
 

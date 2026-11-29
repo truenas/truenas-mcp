@@ -245,7 +245,8 @@ func TestWriteToolsMatchExpectedList(t *testing.T) {
 		"update_app": Destructive, "run_snapshot_task": Destructive, "run_replication": Destructive,
 		"download_update": Write, "install_app": Write,
 		"start_app": Write, "refresh_directory_cache": Write,
-		"create_dataset": Write, "create_pool": Destructive, "create_smb_share": Write, "create_nfs_share": Write,
+		"create_dataset": Write, "update_dataset": Destructive, "delete_dataset": Destructive,
+		"create_pool": Destructive, "export_pool": Destructive, "create_smb_share": Write, "create_nfs_share": Write,
 		"create_scrub_schedule": Write, "run_scrub": Write, "dismiss_alert": Write, "restore_alert": Write,
 		"create_snapshot": Write, "clone_snapshot": Write, "hold_snapshot": Write, "release_snapshot": Destructive,
 		"rollback_snapshot": Destructive, "delete_snapshot": Destructive,
@@ -276,8 +277,8 @@ func TestWriteToolsMatchExpectedList(t *testing.T) {
 			destructive++
 		}
 	}
-	if destructive != 45 {
-		t.Errorf("%d destructive tools, want 45; update docs/safety.md and docs/full-features.md too", destructive)
+	if destructive != 48 {
+		t.Errorf("%d destructive tools, want 48; update docs/safety.md and docs/full-features.md too", destructive)
 	}
 	for name, s := range toolSafety {
 		if s.Overwrites {
@@ -585,6 +586,9 @@ func TestDestructiveDryRunsAgainstFakeTrueNAS(t *testing.T) {
 			"configuration": map[string]interface{}{"domain": "example.com", "hostname": "nas"},
 		},
 		"open_vm_console": {"id": 1.0},
+		"delete_dataset":  {"name": "tank/data"},
+		"update_dataset":  {"name": "tank/data", "compression": "LZ4"},
+		"export_pool":     {"pool": "tank"},
 	}
 	modes := []struct {
 		name     string

@@ -63,6 +63,7 @@ var toolVersion = map[string]VersionRange{
 	// Storage and shares
 	"query_pools":               {Min: truenas.MinSupported},
 	"create_pool":               {Min: truenas.MinSupported},
+	"export_pool":               {Min: truenas.MinSupported},
 	"query_datasets":            {Min: truenas.MinSupported},
 	"query_snapshots":           {Min: truenas.MinSupported},
 	"query_shares":              {Min: truenas.MinSupported},
@@ -82,6 +83,8 @@ var toolVersion = map[string]VersionRange{
 	"send_vm_console_keys":      {Min: truenas.MinSupported},
 	"close_vm_console":          {Min: truenas.MinSupported},
 	"create_dataset":            {Min: truenas.MinSupported},
+	"update_dataset":            {Min: truenas.MinSupported},
+	"delete_dataset":            {Min: truenas.MinSupported},
 	"create_smb_share":          {Min: truenas.MinSupported},
 	"create_nfs_share":          {Min: truenas.MinSupported},
 	"update_smb_share":          {Min: truenas.MinSupported},
