@@ -154,12 +154,18 @@ func newFakeClientWith(t *testing.T, results map[string]interface{}, fallback in
 // newFakeClientFrom serves fake (configured before any call) to a client.
 func newFakeClientFrom(t *testing.T, fake *fakeMiddleware) (*truenas.Client, *fakeMiddleware) {
 	t.Helper()
+	return newFakeClientFromKey(t, fake, "1-testkey")
+}
+
+// newFakeClientFromKey is newFakeClientFrom with the given API key.
+func newFakeClientFromKey(t *testing.T, fake *fakeMiddleware, apiKey string) (*truenas.Client, *fakeMiddleware) {
+	t.Helper()
 	srv := httptest.NewTLSServer(http.HandlerFunc(fake.serve))
 	t.Cleanup(srv.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
 	endpoint := "wss" + strings.TrimPrefix(srv.URL, "https") + "/api/current"
-	client, err := truenas.NewClientWithOptions(endpoint, "1-testkey", &tls.Config{RootCAs: roots}, truenas.Options{APIUser: "svc"})
+	client, err := truenas.NewClientWithOptions(endpoint, apiKey, &tls.Config{RootCAs: roots}, truenas.Options{APIUser: "svc"})
 	if err != nil {
 		t.Fatal(err)
 	}

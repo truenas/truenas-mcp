@@ -2,6 +2,12 @@ package tools
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +47,9 @@ const (
 // How long, how often and with what per-try timeout the server tries to
 // reach TrueNAS again after its connection dropped during a commit.
 var (
+	// migrationProbeBudget is how long the server tries the original
+	// address after a migrating commit dropped the session.
+	migrationProbeBudget = 5 * time.Second
 	networkProbeBudget   = 20 * time.Second
 	networkProbeInterval = time.Second
 	networkProbeTimeout  = 5 * time.Second
@@ -165,6 +174,8 @@ func parseNewAlias(s string) (ifaceAlias, error) {
 
 // ifaceSetting is the part of an interface's configuration this server
 // changes, used to tell whether a committed change was kept or rolled back.
+// Aliases are kept in TrueNAS's saved configuration (DB) order: the first
+// alias is the interface's own address and is not applied while DHCP is on.
 type ifaceSetting struct {
 	Aliases  []string `json:"aliases"`
 	IPv4DHCP bool     `json:"ipv4_dhcp"`
@@ -172,15 +183,48 @@ type ifaceSetting struct {
 }
 
 func (s ifaceSetting) equal(o ifaceSetting) bool {
-	return s.IPv4DHCP == o.IPv4DHCP && s.IPv6Auto == o.IPv6Auto && slices.Equal(s.Aliases, o.Aliases)
+	return s.IPv4DHCP == o.IPv4DHCP && s.IPv6Auto == o.IPv6Auto && aliasesEqual(s.Aliases, o.Aliases)
+}
+
+// aliasesEqual compares two configured alias lists using TrueNAS's DB
+// semantics: the first (primary) alias must match in position 0, while
+// secondary aliases are compared as a set.
+func aliasesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	if a[0] != b[0] {
+		return false
+	}
+	if len(a) == 1 {
+		return true
+	}
+	restA := append([]string(nil), a[1:]...)
+	restB := append([]string(nil), b[1:]...)
+	sort.Strings(restA)
+	sort.Strings(restB)
+	return slices.Equal(restA, restB)
+}
+
+func sameAliasSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sa := append([]string(nil), a...)
+	sb := append([]string(nil), b...)
+	sort.Strings(sa)
+	sort.Strings(sb)
+	return slices.Equal(sa, sb)
 }
 
 func settingOf(aliases []ifaceAlias, ipv4DHCP, ipv6Auto bool) ifaceSetting {
-	s := ifaceSetting{Aliases: []string{}, IPv4DHCP: ipv4DHCP, IPv6Auto: ipv6Auto}
+	s := ifaceSetting{Aliases: make([]string, 0, len(aliases)), IPv4DHCP: ipv4DHCP, IPv6Auto: ipv6Auto}
 	for _, a := range aliases {
 		s.Aliases = append(s.Aliases, a.cidr())
 	}
-	sort.Strings(s.Aliases)
 	return s
 }
 
@@ -198,10 +242,162 @@ func settingDiffs(desired, actual ifaceSetting) []string {
 	if desired.IPv6Auto != actual.IPv6Auto {
 		diffs = append(diffs, fmt.Sprintf("ipv6_auto: requested %t, configured %t", desired.IPv6Auto, actual.IPv6Auto))
 	}
-	if !slices.Equal(desired.Aliases, actual.Aliases) {
-		diffs = append(diffs, fmt.Sprintf("aliases: requested %v, configured %v", desired.Aliases, actual.Aliases))
+	if !aliasesEqual(desired.Aliases, actual.Aliases) {
+		if sameAliasSet(desired.Aliases, actual.Aliases) && len(desired.Aliases) > 0 && len(actual.Aliases) > 0 && desired.Aliases[0] != actual.Aliases[0] {
+			diffs = append(diffs, fmt.Sprintf("primary alias: requested %s, configured %s (aliases: requested %v, configured %v)",
+				desired.Aliases[0], actual.Aliases[0], desired.Aliases, actual.Aliases))
+		} else {
+			diffs = append(diffs, fmt.Sprintf("aliases: requested %v, configured %v", desired.Aliases, actual.Aliases))
+		}
 	}
 	return diffs
+}
+
+const (
+	// checkinTokenPrefix marks a signed (version 2) check-in token:
+	// prefix, base64url payload, ".", base64url HMAC-SHA256 tag.
+	checkinTokenPrefix = "tnchk2."
+	checkinNonceBytes  = 16
+	// checkinKeyLabel is the HKDF label of the check-in token signing key
+	// derived from the configured API key.
+	checkinKeyLabel = "truenas-mcp checkin token v1"
+)
+
+// errCheckinSignature is returned for a token whose signature does not
+// verify with this server's key.
+var errCheckinSignature = errors.New("checkin_token signature does not verify: it was altered, or it was issued by an MCP server configured with a different TrueNAS API key. " +
+	"Check in from a server instance configured with the same API key as the one that committed the change, or use rollback_network_changes to revert it; otherwise TrueNAS rolls it back when the window ends")
+
+// checkinTokenPayload is the bound payload carried in a cross-instance
+// check-in token. It is signed with HMAC-SHA256 under a key derived from
+// the API key, so only a server configured with the same API key can mint
+// or verify it. That server also checks system identity, interface
+// configuration and expiry before calling interface.checkin.
+type checkinTokenPayload struct {
+	Version     int          `json:"v"`
+	SystemID    string       `json:"sys"`
+	Interface   string       `json:"iface"`
+	Desired     ifaceSetting `json:"desired"`
+	Previous    ifaceSetting `json:"previous"`
+	CommittedAt int64        `json:"committed_at"`
+	ExpiresAt   int64        `json:"expires_at"`
+	Nonce       string       `json:"nonce"`
+}
+
+// checkinTokenMAC is the HMAC-SHA256 tag over the token prefix and its
+// encoded payload.
+func checkinTokenMAC(key []byte, encodedPayload string) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(checkinTokenPrefix))
+	m.Write([]byte(encodedPayload))
+	return m.Sum(nil)
+}
+
+func mintCheckinToken(key []byte, sysID, iface string, desired, previous ifaceSetting, committedAt, rollbackAt time.Time) (tok, nonce string, err error) {
+	if len(key) == 0 {
+		return "", "", errors.New("could not generate checkin token: no signing key (API key not set)")
+	}
+	buf := make([]byte, checkinNonceBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("could not generate checkin token: %w", err)
+	}
+	nonce = hex.EncodeToString(buf)
+	payload := checkinTokenPayload{
+		Version:     2,
+		SystemID:    sysID,
+		Interface:   iface,
+		Desired:     desired,
+		Previous:    previous,
+		CommittedAt: committedAt.UTC().Unix(),
+		ExpiresAt:   rollbackAt.UTC().Add(checkinGrace).Unix(),
+		Nonce:       nonce,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", "", fmt.Errorf("could not encode checkin token: %w", err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString(raw)
+	return checkinTokenPrefix + enc + "." + base64.RawURLEncoding.EncodeToString(checkinTokenMAC(key, enc)), nonce, nil
+}
+
+// parseCheckinToken checks the token's format and signature, then decodes
+// its payload. A signature that does not verify returns
+// errCheckinSignature; the payload is not read before the signature
+// checks out.
+func parseCheckinToken(key []byte, tok string) (*checkinTokenPayload, error) {
+	if !strings.HasPrefix(tok, checkinTokenPrefix) {
+		return nil, fmt.Errorf("unrecognized checkin_token format")
+	}
+	enc, sig, ok := strings.Cut(strings.TrimPrefix(tok, checkinTokenPrefix), ".")
+	if !ok || enc == "" || sig == "" {
+		return nil, fmt.Errorf("malformed checkin_token")
+	}
+	mac, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil || len(mac) != sha256.Size {
+		return nil, fmt.Errorf("malformed checkin_token signature")
+	}
+	if len(key) == 0 {
+		return nil, errCheckinSignature
+	}
+	if !hmac.Equal(mac, checkinTokenMAC(key, enc)) {
+		return nil, errCheckinSignature
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return nil, fmt.Errorf("malformed checkin_token")
+	}
+	var p checkinTokenPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, fmt.Errorf("malformed checkin_token payload")
+	}
+	if p.Version != 2 || p.SystemID == "" || p.Interface == "" || p.Nonce == "" || p.ExpiresAt <= 0 {
+		return nil, fmt.Errorf("incomplete checkin_token")
+	}
+	return &p, nil
+}
+
+// checkinKey is the check-in token signing key for client's API key.
+func checkinKey(client *truenas.Client) []byte {
+	return client.DeriveKey(checkinKeyLabel)
+}
+
+// readSystemIdentity returns a stable fingerprint of the connected TrueNAS
+// system and interface MAC address, used to bind a cross-instance check-in
+// token to the same system.
+func readSystemIdentity(ctx context.Context, client *truenas.Client, linkAddr string) (string, error) {
+	raw, err := client.Call(ctx, "system.info")
+	if err != nil {
+		return "", fmt.Errorf("could not read system.info: %w", err)
+	}
+	var info map[string]interface{}
+	if err := json.Unmarshal(raw, &info); err != nil || info == nil {
+		return "", fmt.Errorf("could not parse system.info")
+	}
+	str := func(k string) string {
+		s, _ := info[k].(string)
+		return strings.TrimSpace(s)
+	}
+	h, ser, prod := str("hostname"), str("system_serial"), str("system_product")
+	mac := strings.ToLower(strings.TrimSpace(linkAddr))
+	if h == "" && ser == "" && prod == "" && mac == "" {
+		return "", fmt.Errorf("system identity could not be determined from system.info or interface link_address")
+	}
+	ident, err := json.Marshal(struct {
+		Hostname string `json:"hostname"`
+		Serial   string `json:"system_serial"`
+		Product  string `json:"system_product"`
+		LinkAddr string `json:"link_address"`
+	}{
+		Hostname: h,
+		Serial:   ser,
+		Product:  prod,
+		LinkAddr: mac,
+	})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(ident)
+	return hex.EncodeToString(sum[:16]), nil
 }
 
 // networkChange is the last interface change this server committed. It is
@@ -216,6 +412,13 @@ type networkChange struct {
 	// Outcome is awaiting_checkin, connection_lost, checked_in,
 	// rolled_back, changed_elsewhere, verification_failed or unknown.
 	Outcome string
+	// Verified is set once the configured state was read back after the
+	// commit and matched Desired. An unverified change (the connection
+	// dropped before it could be read) is compared again before a
+	// token-less check-in.
+	Verified     bool
+	CheckinToken string
+	CheckinNonce string
 }
 
 func (c *networkChange) view() map[string]interface{} {
@@ -255,6 +458,75 @@ func (r *Registry) setNetOutcome(committedAt time.Time, outcome string) {
 	if r.netChange != nil && r.netChange.CommittedAt.Equal(committedAt) {
 		r.netChange.Outcome = outcome
 	}
+}
+
+func changeAwaitingCheckin(c *networkChange) bool {
+	if c == nil {
+		return false
+	}
+	switch c.Outcome {
+	case "awaiting_checkin", "connection_lost", "unknown":
+	default:
+		return false
+	}
+	return time.Now().Before(c.RollbackAt.Add(checkinGrace))
+}
+
+// IsCheckinToken reports whether tok is the live cross-instance check-in
+// token this registry issued for its pending interface change
+// (mcp.CheckinTokens).
+func (r *Registry) IsCheckinToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	r.netMu.Lock()
+	defer r.netMu.Unlock()
+	if !changeAwaitingCheckin(r.netChange) || r.netChange.CheckinToken == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(r.netChange.CheckinToken), []byte(tok)) == 1
+}
+
+func (r *Registry) isCheckinNonceUsed(nonce string) bool {
+	if nonce == "" {
+		return false
+	}
+	r.netMu.Lock()
+	defer r.netMu.Unlock()
+	now := time.Now()
+	for k, exp := range r.usedCheckinNonces {
+		if !now.Before(exp) {
+			delete(r.usedCheckinNonces, k)
+		}
+	}
+	if _, used := r.usedCheckinNonces[nonce]; used {
+		return true
+	}
+	if r.netChange != nil && r.netChange.CheckinNonce == nonce && !changeAwaitingCheckin(r.netChange) {
+		return true
+	}
+	return false
+}
+
+func (r *Registry) markCheckinNonceUsed(nonce string, expiresAt time.Time) {
+	if nonce == "" {
+		return
+	}
+	r.netMu.Lock()
+	defer r.netMu.Unlock()
+	if r.usedCheckinNonces == nil {
+		r.usedCheckinNonces = map[string]time.Time{}
+	}
+	now := time.Now()
+	for k, exp := range r.usedCheckinNonces {
+		if !now.Before(exp) {
+			delete(r.usedCheckinNonces, k)
+		}
+	}
+	if expiresAt.Before(now.Add(time.Minute)) {
+		expiresAt = now.Add(time.Minute)
+	}
+	r.usedCheckinNonces[nonce] = expiresAt
 }
 
 func interfaceHasPendingChanges(ctx context.Context, client *truenas.Client) (bool, error) {
@@ -407,7 +679,8 @@ func (r *Registry) registerNetworkInterfaceTools() {
 		Definition: mcp.Tool{
 			Name: "query_network_interfaces",
 			Description: "List network interfaces with their saved configuration and the addresses actually on them. `configured_aliases` are the static " +
-				"aliases saved in TrueNAS; `applied_addresses` are read from the running system, each with `source` static, dynamic (SLAAC, DHCP or temporary) " +
+				"aliases saved in TrueNAS in saved configuration (DB) order (the first alias is the interface's own address and is not applied while DHCP is on); " +
+				"`applied_addresses` are read from the running system in kernel order, each with `source` static, dynamic (SLAAC, DHCP or temporary) " +
 				"or link_local. `ipv6_auto` is IPv6 autoconfiguration (SLAAC). `this_server_connection` marks the interface carrying this server's own " +
 				"connection. `pending_changes` shows whether an interface change is staged or waiting for check-in (see get_pending_network_changes).",
 			InputSchema: map[string]interface{}{
@@ -442,17 +715,19 @@ func (r *Registry) registerNetworkInterfaceTools() {
 	r.tools["update_network_interface"] = Tool{
 		Definition: mcp.Tool{
 			Name: "update_network_interface",
-			Description: "Add or remove static IPv4/IPv6 aliases on one interface and turn IPv4 DHCP (`ipv4_dhcp`) or IPv6 autoconfiguration (`ipv6_auto`, SLAAC) on or off. " +
+			Description: "Add or remove static IPv4/IPv6 aliases on one interface, choose the primary (first) saved alias (`primary_alias`), and turn IPv4 DHCP (`ipv4_dhcp`) or IPv6 autoconfiguration (`ipv6_auto`, SLAAC) on or off. " +
 				"TrueNAS saves the first static alias as the interface's own address and does not apply it while DHCP is on (the other aliases are applied). Adding aliases " +
 				"to a DHCP interface therefore requires `ipv4_dhcp: false` in the same call, turning `ipv4_dhcp` off with no static IPv4 alias left is refused, and " +
 				"turning DHCP on is refused when this server is connected through the first static alias. Static aliases cannot be changed while both `ipv4_dhcp` and " +
-				"`ipv6_auto` are on, because TrueNAS then does not report the first one. The change is staged (interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back " +
+				"`ipv6_auto` are on, because TrueNAS then does not report the first one. `add_aliases` preserves the given order (and `primary_alias` places the chosen alias first in the saved list); " +
+				"live `applied_addresses` still follow Linux kernel subnet primary/secondary order. The change is staged (interface.update) and applied with interface.commit with rollback on. **TrueNAS then rolls it back " +
 				"automatically after checkin_timeout_seconds (default 60) unless it is checked in.** After commit the interface is re-read to verify that the requested configuration " +
-				"took effect before reporting `status` awaiting_checkin (with `remaining_seconds` and `rollback_at`); if it does not match, pending changes are rolled back and an " +
+				"(including the first saved alias) took effect before reporting `status` awaiting_checkin (with `remaining_seconds`, `rollback_at` and a `checkin_token`); if it does not match, pending changes are rolled back and an " +
 				"error is returned instead. Within the check-in window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call " +
-				"checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. If this server's connection drops during the " +
-				"commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface " +
-				"changes are pending, and when the change would remove the address this server is connected through. Only one change can be pending at a time.",
+				"checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. By default, changes that would remove the address this server is connected through are refused; " +
+				"set `migrate_connection: true` to opt in when the new static configuration leaves at least one applied IPv4 address on the same interface, then reconnect to the new address and call `checkin_network_changes` with the returned `checkin_token` (from an instance configured with the same API key) before `rollback_at`. " +
+				"If this server's connection drops unexpectedly during a non-migration commit it reconnects and reports the state; if it cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface " +
+				"changes are pending. Only one change can be pending at a time.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -462,7 +737,7 @@ func (r *Registry) registerNetworkInterfaceTools() {
 					},
 					"add_aliases": map[string]interface{}{
 						"type":        "array",
-						"description": "Optional: static addresses to add, each address/prefix, e.g. 2001:db8::10/64 or 192.0.2.10/24",
+						"description": "Optional: static addresses to add in order, each address/prefix, e.g. 2001:db8::10/64 or 192.0.2.10/24",
 						"items":       map[string]interface{}{"type": "string"},
 						"maxItems":    maxAliasChanges,
 					},
@@ -472,6 +747,10 @@ func (r *Registry) registerNetworkInterfaceTools() {
 						"items":       map[string]interface{}{"type": "string"},
 						"maxItems":    maxAliasChanges,
 					},
+					"primary_alias": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional: static alias (address/prefix or address) to place first in the interface's saved alias list (the interface's own address, not applied while ipv4_dhcp is on). Must be in the resulting static aliases",
+					},
 					"ipv4_dhcp": map[string]interface{}{
 						"type":        "boolean",
 						"description": "Optional: turn IPv4 DHCP on or off; omit to keep it as it is. Set to false in the same call when adding static aliases to a DHCP interface",
@@ -479,6 +758,11 @@ func (r *Registry) registerNetworkInterfaceTools() {
 					"ipv6_auto": map[string]interface{}{
 						"type":        "boolean",
 						"description": "Optional: turn IPv6 autoconfiguration (SLAAC) on or off; omit to keep it as it is",
+					},
+					"migrate_connection": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Optional: allow removing the address this server is connected through when the new static configuration keeps at least one applied IPv4 address on the same interface (for example moving from DHCP to a static address in one step). Check in from the new address with the returned checkin_token before the timeout (default: false)",
+						"default":     false,
 					},
 					"checkin_timeout_seconds": map[string]interface{}{
 						"type":        "integer",
@@ -507,11 +791,17 @@ func (r *Registry) registerNetworkInterfaceTools() {
 			Description: "Keep the interface change committed by update_network_interface: calls interface.checkin, which cancels TrueNAS's automatic " +
 				"rollback. Call it only after verifying the new configuration, and before `remaining_seconds` (60 by default) runs out. Refused when " +
 				"nothing is waiting for check-in, including changes that are only staged, and when the waiting change was not committed by this server " +
-				"(for example one made in the web UI). A successful call also shows that this server can still reach " +
-				"TrueNAS over the new configuration.",
+				"(for example one made in the web UI) unless the matching `checkin_token` returned by update_network_interface is provided from an instance " +
+				"connected to the same TrueNAS system and configured with the same API key (the token is signed with a key derived from it). A change from this server " +
+				"that could not be verified after its commit (the connection dropped) is re-read first; if it does not match the request it is refused and rolled back. " +
+				"A successful call also shows that this server can still reach TrueNAS over the new configuration.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
+					"checkin_token": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional: check-in token returned by update_network_interface, allowing another server instance connected to the same TrueNAS system with the same API key (for example over a migrated address) to check in that pending change",
+					},
 					"dry_run": map[string]interface{}{
 						"type":        "boolean",
 						"description": "Optional: show what is waiting for check-in without checking it in (default: false)",
@@ -649,6 +939,9 @@ func (r *Registry) handleGetPendingNetworkChanges(ctx context.Context, client *t
 			r.setNetOutcome(c.CommittedAt, c.Outcome)
 		}
 		out["last_change"] = c.view()
+		if state == "awaiting_checkin" && changeAwaitingCheckin(c) && c.CheckinToken != "" {
+			out["checkin_token"] = c.CheckinToken
+		}
 		if iface, err := queryInterface(ctx, client, c.Interface); err == nil {
 			localIP, _ := websocketLocalIP(ctx, client)
 			out["interface"] = interfaceView(iface, localIP)
@@ -683,10 +976,13 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	}
 	adds := trimmedStrings(args["add_aliases"])
 	removes := trimmedStrings(args["remove_aliases"])
+	primaryAlias, _ := args["primary_alias"].(string)
+	primaryAlias = strings.TrimSpace(primaryAlias)
 	wantDHCP, hasDHCP := args["ipv4_dhcp"].(bool)
 	wantAuto, hasAuto := args["ipv6_auto"].(bool)
-	if len(adds) == 0 && len(removes) == 0 && !hasDHCP && !hasAuto {
-		return nil, fmt.Errorf("give add_aliases, remove_aliases, ipv4_dhcp or ipv6_auto")
+	migrateConn, _ := args["migrate_connection"].(bool)
+	if len(adds) == 0 && len(removes) == 0 && !hasDHCP && !hasAuto && primaryAlias == "" {
+		return nil, fmt.Errorf("give add_aliases, remove_aliases, primary_alias, ipv4_dhcp or ipv6_auto")
 	}
 
 	iface, err := queryInterface(ctx, client, name)
@@ -702,11 +998,12 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	curAuto, _ := iface["ipv6_auto"].(bool)
 	state, _ := iface["state"].(map[string]interface{})
 	applied := parseAliases(state["aliases"])
+	linkAddr, _ := state["link_address"].(string)
 
 	next := append([]ifaceAlias{}, current...)
 	var notes []string
 	for _, s := range removes {
-		target, bits, err := parseRemoveAlias(s)
+		target, bits, err := parseAliasSelector("remove_aliases entry", s)
 		if err != nil {
 			return nil, err
 		}
@@ -748,6 +1045,28 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		}
 		next = append(next, a)
 	}
+	if primaryAlias != "" {
+		target, bits, err := parseAliasSelector("primary_alias", primaryAlias)
+		if err != nil {
+			return nil, err
+		}
+		idx := -1
+		for i, a := range next {
+			if addr, ok := a.addr(); ok && addr == target && (bits < 0 || a.Netmask == bits) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, fmt.Errorf("primary_alias %s is not in the resulting static aliases on %s; include it in add_aliases or omit it from remove_aliases", primaryAlias, name)
+		}
+		if idx > 0 {
+			chosen := next[idx]
+			rest := append([]ifaceAlias{}, next[:idx]...)
+			rest = append(rest, next[idx+1:]...)
+			next = append([]ifaceAlias{chosen}, rest...)
+		}
+	}
 	newDHCP := curDHCP
 	if hasDHCP {
 		newDHCP = wantDHCP
@@ -760,7 +1079,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	desired := settingOf(next, newDHCP, newAuto)
 
 	payload := map[string]interface{}{}
-	if !slices.Equal(previous.Aliases, desired.Aliases) {
+	if !aliasesEqual(previous.Aliases, desired.Aliases) {
 		// The alias list is replaced as a whole: an alias that could not be
 		// read would be dropped from it.
 		if bad := unreadableAliases(iface["aliases"]); len(bad) > 0 {
@@ -787,6 +1106,13 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	if len(removed) > 0 {
 		facts = append(facts, "remove: "+strings.Join(removed, ", "))
 	}
+	if len(desired.Aliases) > 0 && (len(previous.Aliases) == 0 || previous.Aliases[0] != desired.Aliases[0]) {
+		if len(previous.Aliases) > 0 {
+			facts = append(facts, fmt.Sprintf("primary alias: %s -> %s", previous.Aliases[0], desired.Aliases[0]))
+		} else {
+			facts = append(facts, "primary alias: "+desired.Aliases[0])
+		}
+	}
 	if newDHCP != curDHCP {
 		facts = append(facts, fmt.Sprintf("ipv4_dhcp: %t -> %t", curDHCP, newDHCP))
 	}
@@ -797,30 +1123,35 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	if localIP != "" {
 		facts = append(facts, "this server is connected to "+localIP)
 	}
+	currentState := map[string]interface{}{
+		"interface":           name,
+		"type":                iface["type"],
+		"ipv4_dhcp":           curDHCP,
+		"ipv6_auto":           curAuto,
+		"configured_aliases":  previous.Aliases,
+		"applied_addresses":   appliedAddresses(iface),
+		"connection_local_ip": localIP,
+	}
+	if len(previous.Aliases) > 0 {
+		currentState["primary_alias"] = previous.Aliases[0]
+	}
 	plan := &writePlan{
-		Tool:        "update_network_interface",
-		Method:      interfaceUpdateMethod,
-		CallParams:  []interface{}{id, payload},
-		Description: fmt.Sprintf("Stage the change to %s", name),
-		Operation:   "update",
-		CurrentState: map[string]interface{}{
-			"interface":           name,
-			"type":                iface["type"],
-			"ipv4_dhcp":           curDHCP,
-			"ipv6_auto":           curAuto,
-			"configured_aliases":  previous.Aliases,
-			"applied_addresses":   appliedAddresses(iface),
-			"connection_local_ip": localIP,
-		},
-		Warnings:   notes,
-		TargetName: name,
-		Bind:       map[string]interface{}{"previous": previous, "commit": commitOpts},
+		Tool:         "update_network_interface",
+		Method:       interfaceUpdateMethod,
+		CallParams:   []interface{}{id, payload},
+		Description:  fmt.Sprintf("Stage the change to %s", name),
+		Operation:    "update",
+		CurrentState: currentState,
+		Warnings:     notes,
+		TargetName:   name,
+		Bind:         map[string]interface{}{"previous": previous, "commit": commitOpts},
 		Result: map[string]interface{}{
-			"interface":   name,
-			"previous":    previous,
-			"desired":     desired,
-			"commit_opts": commitOpts,
-			"timeout":     timeout,
+			"interface":    name,
+			"previous":     previous,
+			"desired":      desired,
+			"commit_opts":  commitOpts,
+			"timeout":      timeout,
+			"link_address": linkAddr,
 		},
 		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Change network interface %s and apply it with a %d-second automatic rollback window", name, timeout), facts...),
 	}
@@ -868,10 +1199,15 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
 			"While DHCP is on, TrueNAS keeps %s saved as the interface's first address but does not apply it; the other static aliases are applied", next[0].cidr()))
 	}
+	if len(next) > 1 && (primaryAlias != "" || len(added) > 0) {
+		plan.Warnings = append(plan.Warnings, "Configured alias order sets TrueNAS's saved first (primary) alias (not applied while ipv4_dhcp is on); live applied_addresses (state.aliases) follow Linux kernel subnet primary/secondary order and may list addresses in a different order")
+	}
 	if curDHCP && !newDHCP {
 		plan.Warnings = append(plan.Warnings, dhcpOffRouteWarnings(ctx, client, name)...)
 	}
 
+	migratingConn := false
+	newStaticV4 := appliedStaticIPv4(next, newDHCP)
 	localAddr, localParseErr := netip.ParseAddr(localIP)
 	localAddr = localAddr.Unmap().WithZone("")
 	if localErr != nil || localIP == "" || localParseErr != nil {
@@ -883,13 +1219,41 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		}
 	} else if ip := localAddr; ifaceHasAddr(iface, ip) {
 		if !addrRemains(ip, next, applied, current, newAuto, newDHCP) {
-			if newDHCP && len(next) > 0 && sameIfaceAddr(next[0], ip) {
+			switch {
+			case migrateConn && len(newStaticV4) > 0:
+				migratingConn = true
+				newCIDRs := cidrList(newStaticV4)
+				facts = append(facts, fmt.Sprintf("migrate_connection: true (session drops %s; reconnect to %s and check in with checkin_token)", ip, strings.Join(newCIDRs, ", ")))
+				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+					"migrate_connection is enabled: this change removes %s (this server's connected address) on %s and replaces it with %s. "+
+						"This server's session will drop during interface.commit; reconnect to TrueNAS at %s and call checkin_network_changes with the returned checkin_token within %d seconds, "+
+						"or TrueNAS rolls the change back automatically",
+					ip, name, strings.Join(newCIDRs, ", "), newStaticV4[0].Address, timeout))
+				plan.Warnings = append(plan.Warnings, migrationNetworkWarnings(ctx, client, name, curDHCP, newDHCP, newStaticV4)...)
+				if oldP, newP, same := sameSubnetMigration(ip, applied, newStaticV4); same {
+					plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+						"Same-subnet primary/secondary risk: %s and %s are on the same subnet (%s). If net.ipv4.conf.%s.promote_secondaries is 0 on TrueNAS, "+
+							"removing the subnet's kernel-primary address (%s) can also remove the other addresses on that subnet that the kernel holds as its secondaries, "+
+							"which could leave %s unreachable until automatic rollback after %d seconds. "+
+							"To avoid removing the old primary in the same commit that adds the new address, keep the old address alongside the new one in a first commit and remove it in a second commit; "+
+							"otherwise keep a generous checkin_timeout_seconds and rely on automatic rollback as the safety net",
+						oldP, newP, oldP.Masked(), name, oldP, name, timeout))
+				}
+			case migrateConn:
+				plan.Blocked = append(plan.Blocked, fmt.Sprintf(
+					"migrate_connection cannot proceed on %s: removing %s leaves no applied static IPv4 address on %s to reconnect to. "+
+						"Pass add_aliases with a static IPv4 address/prefix and ipv4_dhcp: false", name, ip, name))
+			case newDHCP && len(next) > 0 && sameIfaceAddr(next[0], ip):
 				plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s, the first static alias on %s: TrueNAS saves it as the interface's "+
 					"own address and does not apply it while DHCP is on, so the connection would drop, this server could not check the change in, and TrueNAS would roll it "+
 					"back after %d seconds. Connect through another address first (for example a second static alias), or make this change in the web UI", ip, name, timeout))
-			} else {
+			default:
+				hint := ""
+				if len(newStaticV4) > 0 {
+					hint = ", or set migrate_connection: true to migrate the session to the new static IPv4 address and check in from it with the returned checkin_token"
+				}
 				plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s on %s, which this change removes: the connection would drop, "+
-					"this server could not check the change in, and TrueNAS would roll it back after %d seconds. Make this change in the web UI or connect through another address", ip, name, timeout))
+					"this server could not check the change in, and TrueNAS would roll it back after %d seconds. Make this change in the web UI, connect through another address%s", ip, name, timeout, hint))
 			}
 		} else {
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf("This server's connection uses %s on %s. The commit reconfigures the interface and the connection may drop briefly; "+
@@ -913,12 +1277,25 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 		fmt.Sprintf("After the commit, TrueNAS rolls the change back automatically in %d seconds unless checkin_network_changes is called", timeout),
 		"interface.commit re-applies the configuration of every interface and may restart services that listen on specific addresses")
 
+	plan.Bind = map[string]interface{}{"previous": previous, "commit": commitOpts, "migrate_connection": migratingConn}
+	plan.Result["migrating_connection"] = migratingConn
+	plan.Result["new_static_ipv4"] = cidrList(newStaticV4)
+	plan.ConfirmSummary = newConfirmSummary(fmt.Sprintf("Change network interface %s and apply it with a %d-second automatic rollback window", name, timeout), facts...)
+
+	stageDetails := map[string]interface{}{"interface": id, "aliases": desired.Aliases, "ipv4_dhcp": desired.IPv4DHCP, "ipv6_auto": desired.IPv6Auto}
+	if len(desired.Aliases) > 0 {
+		stageDetails["primary_alias"] = desired.Aliases[0]
+	}
+	step3Desc := "Verify, then keep it with checkin_network_changes or revert with rollback_network_changes; without a check-in TrueNAS rolls back by itself"
+	if migratingConn {
+		step3Desc = "Reconnect to TrueNAS on the new static IPv4 address, verify, and call checkin_network_changes with the returned checkin_token (or revert with rollback_network_changes); without a check-in TrueNAS rolls back by itself"
+	}
 	plan.Actions = []PlannedAction{
 		{Step: 1, Description: fmt.Sprintf("Stage the new configuration of %s (not applied yet)", name), Operation: "update", Target: interfaceUpdateMethod,
-			Details: map[string]interface{}{"interface": id, "aliases": desired.Aliases, "ipv4_dhcp": desired.IPv4DHCP, "ipv6_auto": desired.IPv6Auto}},
+			Details: stageDetails},
 		{Step: 2, Description: fmt.Sprintf("Apply it; TrueNAS starts a %d-second check-in window", timeout), Operation: "commit", Target: "interface.commit",
 			Details: commitOpts},
-		{Step: 3, Description: "Verify, then keep it with checkin_network_changes or revert with rollback_network_changes; without a check-in TrueNAS rolls back by itself",
+		{Step: 3, Description: step3Desc,
 			Operation: "checkin", Target: interfaceCheckinMethod},
 	}
 	plan.EstimatedTime = &EstimatedTime{MinSeconds: 1, MaxSeconds: 60,
@@ -926,19 +1303,125 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	return plan, nil
 }
 
-func parseRemoveAlias(s string) (netip.Addr, int, error) {
+func parseAliasSelector(field, s string) (netip.Addr, int, error) {
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
-			return netip.Addr{}, 0, fmt.Errorf("remove_aliases entry %q must be address/prefix or address", s)
+			return netip.Addr{}, 0, fmt.Errorf("%s %q must be address/prefix or address", field, s)
 		}
 		return p.Addr().WithZone(""), p.Bits(), nil
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
-		return netip.Addr{}, 0, fmt.Errorf("remove_aliases entry %q must be address/prefix or address", s)
+		return netip.Addr{}, 0, fmt.Errorf("%s %q must be address/prefix or address", field, s)
 	}
 	return addr.WithZone(""), -1, nil
+}
+
+// appliedStaticIPv4 returns the static IPv4 aliases in as that TrueNAS will
+// actually apply (the first alias is skipped while ipv4_dhcp is on).
+func appliedStaticIPv4(as []ifaceAlias, ipv4DHCP bool) []ifaceAlias {
+	var out []ifaceAlias
+	for i, a := range as {
+		if i == 0 && ipv4DHCP {
+			continue
+		}
+		if addr, ok := a.addr(); ok && addr.Is4() {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func cidrList(as []ifaceAlias) []string {
+	out := make([]string, 0, len(as))
+	for _, a := range as {
+		out = append(out, a.cidr())
+	}
+	return out
+}
+
+// sameSubnetMigration reports whether the dropped IPv4 address shares a
+// subnet with any of the new applied static IPv4 aliases.
+func sameSubnetMigration(dropped netip.Addr, applied, newStaticV4 []ifaceAlias) (oldPrefix, newPrefix netip.Prefix, ok bool) {
+	if !dropped.Is4() {
+		return netip.Prefix{}, netip.Prefix{}, false
+	}
+	var oldP netip.Prefix
+	for _, a := range applied {
+		if sameIfaceAddr(a, dropped) {
+			if p, valid := a.prefix(); valid && p.Addr().Is4() {
+				oldP = p
+				break
+			}
+		}
+	}
+	if !oldP.IsValid() {
+		return netip.Prefix{}, netip.Prefix{}, false
+	}
+	for _, a := range newStaticV4 {
+		p, valid := a.prefix()
+		if !valid || !p.Addr().Is4() {
+			continue
+		}
+		if oldP.Contains(p.Addr()) || p.Contains(oldP.Addr()) {
+			return oldP, p, true
+		}
+	}
+	return netip.Prefix{}, netip.Prefix{}, false
+}
+
+// migrationNetworkWarnings reports gateway and DNS implications when
+// migrate_connection moves the server's connection to newStaticV4.
+func migrationNetworkWarnings(ctx context.Context, client *truenas.Client, name string, curDHCP, newDHCP bool, newStaticV4 []ifaceAlias) []string {
+	raw, err := client.Call(ctx, "network.configuration.config")
+	if err != nil {
+		return []string{"Could not read global network configuration: verify that saved ipv4gateway and nameservers match the new address's network before migrating"}
+	}
+	var cfg map[string]interface{}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return nil
+	}
+	gw, _ := cfg["ipv4gateway"].(string)
+	gw = strings.TrimSpace(gw)
+	var ns []string
+	for _, k := range []string{"nameserver1", "nameserver2", "nameserver3"} {
+		if v, _ := cfg[k].(string); strings.TrimSpace(v) != "" {
+			ns = append(ns, strings.TrimSpace(v))
+		}
+	}
+	var out []string
+	if curDHCP && !newDHCP && gw != "" && len(ns) > 0 {
+		out = append(out, fmt.Sprintf("Gateway and DNS after leaving DHCP: saved IPv4 gateway %s and nameservers %s will be used (DHCP-supplied routes and DNS stop applying)", gw, strings.Join(ns, ", ")))
+	}
+	if gw != "" {
+		if gwAddr, err := netip.ParseAddr(gw); err == nil && gwAddr.Is4() {
+			var prefixes []netip.Prefix
+			for _, a := range newStaticV4 {
+				if p, ok := a.prefix(); ok {
+					prefixes = append(prefixes, p.Masked())
+				}
+			}
+			if ifaces, err := queryInterfaces(ctx, client, ""); err == nil {
+				for _, other := range ifaces {
+					if n, _ := other["name"].(string); n == name {
+						continue
+					}
+					op, _ := interfacePrefixes([]map[string]interface{}{other})
+					prefixes = append(prefixes, op...)
+				}
+			}
+			if !prefixContains(prefixes, gwAddr) {
+				out = append(out, fmt.Sprintf("Saved IPv4 default gateway %s is not inside the new static IPv4 subnet on %s (or any other interface): clients on other subnets will not be able to reach the new address to check in until the gateway is updated, and TrueNAS will roll back", gw, name))
+			}
+		}
+	} else if !curDHCP {
+		out = append(out, fmt.Sprintf("No saved IPv4 default gateway is configured: clients on other subnets will not be able to reach the new static address on %s", name))
+	}
+	if !curDHCP && len(ns) == 0 {
+		out = append(out, "No saved DNS nameservers are configured; verify DNS reachability if clients connect by hostname")
+	}
+	return out
 }
 
 // addrRemains reports whether ip is still expected on the interface after
@@ -1094,10 +1577,60 @@ func rollbackPending(ctx context.Context, client *truenas.Client) (bool, string)
 func networkNextSteps(remaining int) []string {
 	return []string{
 		"Verify: query_network_interfaces (applied_addresses) and get_network_config; if you can, check that the new address is reachable from outside",
-		fmt.Sprintf("Keep: call checkin_network_changes within %d seconds", remaining),
+		fmt.Sprintf("Keep: call checkin_network_changes within %d seconds (pass checkin_token if calling from another server instance)", remaining),
 		"Revert now: call rollback_network_changes",
 		"Do nothing: TrueNAS rolls the change back automatically at rollback_at",
 	}
+}
+
+func migrationNextSteps(newAddrs []string, remaining int) []string {
+	target := strings.Join(newAddrs, ", ")
+	return []string{
+		fmt.Sprintf("Reconnect: connect an MCP server instance to TrueNAS at %s", target),
+		"Verify: call query_network_interfaces (configured_aliases and applied_addresses) and get_network_config",
+		fmt.Sprintf("Keep: call checkin_network_changes with checkin_token within %d seconds", remaining),
+		"Revert now: call rollback_network_changes (or do nothing and TrueNAS rolls back automatically at rollback_at)",
+	}
+}
+
+// finishMigrationHandoff returns the migration reply when this server
+// cannot reach TrueNAS after a migrating commit: the change is recorded as
+// unverified (connection_lost), so checkin_network_changes without a token
+// re-reads and compares it before checking it in.
+func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sysID string, newStaticV4 []string, left int) (string, error) {
+	if left < 0 {
+		left = 0
+	}
+	tok, nonce, err := mintCheckinToken(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt)
+	if err != nil {
+		return "", err
+	}
+	change.Outcome = "connection_lost"
+	change.Verified = false
+	change.CheckinToken = tok
+	change.CheckinNonce = nonce
+	r.setNetChange(change)
+	reply := map[string]interface{}{
+		"status":                  "awaiting_checkin",
+		"executed":                true,
+		"migrating_connection":    true,
+		"connection_dropped":      true,
+		"verified":                false,
+		"interface":               change.Interface,
+		"checkin_token":           tok,
+		"checkin_timeout_seconds": change.Timeout,
+		"rollback_at":             change.RollbackAt.Format(time.RFC3339),
+		"previous":                change.Previous,
+		"desired":                 change.Desired,
+		"new_addresses":           newStaticV4,
+		"next_steps":              migrationNextSteps(newStaticV4, left),
+		"message": fmt.Sprintf(
+			"The connection to TrueNAS dropped during interface.commit as expected for migrate_connection on %s. "+
+				"Reconnect to TrueNAS at %s, verify the interface configuration, and call checkin_network_changes with checkin_token before %s (%d seconds); "+
+				"if nobody checks in before the timeout, TrueNAS rolls back automatically to the previous address.",
+			change.Interface, strings.Join(newStaticV4, ", "), change.RollbackAt.Format(time.RFC3339), left),
+	}
+	return marshalJSON(reply)
 }
 
 func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *truenas.Client, _ map[string]interface{}, plan *writePlan) (string, error) {
@@ -1109,6 +1642,9 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	desired, _ := plan.Result["desired"].(ifaceSetting)
 	timeout, _ := plan.Result["timeout"].(int)
 	commitOpts, _ := plan.Result["commit_opts"].(map[string]interface{})
+	migratingConn, _ := plan.Result["migrating_connection"].(bool)
+	newStaticV4, _ := plan.Result["new_static_ipv4"].([]string)
+	linkAddr, _ := plan.Result["link_address"].(string)
 
 	// One interface change at a time: the lock is held from the pending
 	// check through the commit, so two approved calls cannot both pass it.
@@ -1120,6 +1656,11 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		return "", fmt.Errorf("update_network_interface was NOT executed: could not check for pending interface changes: %w; nothing was changed", err)
 	} else if pending {
 		return "", fmt.Errorf("update_network_interface was NOT executed: interface changes are already pending; nothing was changed. See get_pending_network_changes")
+	}
+
+	sysID, err := readSystemIdentity(ctx, client, linkAddr)
+	if err != nil {
+		return "", fmt.Errorf("update_network_interface was NOT executed: could not read TrueNAS system identity: %w; nothing was changed", err)
 	}
 
 	gen0, _ := client.SessionGeneration(ctx)
@@ -1155,14 +1696,28 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		return "", replyError(msg, reply)
 	}
 
+	key := checkinKey(client)
+	secondsLeft := func() int { return int(time.Until(change.RollbackAt) / time.Second) }
+
 	reconnected := false
 	var remaining *int
 	if commitErr != nil {
 		change.Outcome = "connection_lost"
 		r.setNetChange(change)
 		deadline := probeDeadline(timeout)
+		probeUntil := deadline
+		if migratingConn {
+			// A migrating commit is expected to drop the session for
+			// good. Try the original address briefly anyway: if it still
+			// answers, the change may not have applied, so verify it as
+			// usual instead of handing off an unverified change.
+			probeUntil = migrationProbeDeadline(timeout)
+		}
 		var reached bool
-		remaining, reached = probeCheckinWaiting(ctx, client, deadline)
+		remaining, reached = probeCheckinWaiting(ctx, client, probeUntil)
+		if !reached && migratingConn {
+			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
+		}
 		if !reached {
 			reply := map[string]interface{}{
 				"status":      "connection_lost",
@@ -1186,6 +1741,9 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 			var pending bool
 			var pendErr error
 			remaining, pending, pendErr = waitForCheckinTimer(ctx, client, deadline)
+			if remaining == nil && migratingConn && pendErr != nil && !errors.As(pendErr, &apiErr) {
+				return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
+			}
 			if remaining == nil {
 				outcome := "unknown"
 				msg := "The connection dropped during interface.commit. After reconnecting, interface changes are still pending but TrueNAS is not (yet) waiting for check-in, " +
@@ -1235,6 +1793,9 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	localIP, _ := websocketLocalIP(ctx, client)
 	iface, readErr := queryInterface(ctx, client, name)
 	if readErr != nil {
+		if migratingConn && !errors.As(readErr, &apiErr) {
+			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, left)
+		}
 		rolledBack, rollbackNote := rollbackPending(ctx, client)
 		if rolledBack {
 			change.Outcome = "rolled_back"
@@ -1290,8 +1851,18 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		return "", replyError(msg, reply)
 	}
 
+	change.Verified = true
+	tok, nonce, tokErr := mintCheckinToken(key, sysID, name, desired, previous, committedAt, change.RollbackAt)
+	if tokErr == nil {
+		change.CheckinToken = tok
+		change.CheckinNonce = nonce
+	}
 	r.setNetChange(change)
 
+	nextSteps := networkNextSteps(left)
+	if migratingConn {
+		nextSteps = migrationNextSteps(newStaticV4, left)
+	}
 	reply := map[string]interface{}{
 		"status":                  "awaiting_checkin",
 		"executed":                true,
@@ -1302,10 +1873,17 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		"previous":                previous,
 		"desired":                 desired,
 		"reconnected":             reconnected,
-		"next_steps":              networkNextSteps(left),
+		"next_steps":              nextSteps,
 		"interface_now":           interfaceView(iface, localIP),
 		"message": fmt.Sprintf("Applied to %s. TrueNAS rolls it back automatically in %d seconds unless checkin_network_changes is called.", name, left) +
 			ifThen(reconnected, " The connection to TrueNAS dropped during the commit and was re-established."),
+	}
+	if tok != "" {
+		reply["checkin_token"] = tok
+	}
+	if migratingConn {
+		reply["migrating_connection"] = true
+		reply["new_addresses"] = newStaticV4
 	}
 	if remaining == nil {
 		reply["remaining_seconds_note"] = "interface.checkin_waiting could not be read; the window is counted from the commit on this server's clock"
@@ -1333,6 +1911,15 @@ func replyError(msg string, reply map[string]interface{}) error {
 // and never later than the check-in window.
 func probeDeadline(timeout int) time.Time {
 	budget := networkProbeBudget
+	if w := time.Duration(timeout) * time.Second; w < budget {
+		budget = w
+	}
+	return time.Now().Add(budget)
+}
+
+// migrationProbeDeadline is like probeDeadline with migrationProbeBudget.
+func migrationProbeDeadline(timeout int) time.Time {
+	budget := migrationProbeBudget
 	if w := time.Duration(timeout) * time.Second; w < budget {
 		budget = w
 	}
@@ -1398,24 +1985,73 @@ const checkinGrace = 30 * time.Second
 // last one this server committed: it is still unresolved and its window
 // has not ended.
 func (r *Registry) ownsWaitingChange() bool {
-	c := r.netChangeCopy()
-	if c == nil {
-		return false
-	}
-	switch c.Outcome {
-	case "awaiting_checkin", "connection_lost", "unknown":
-	default:
-		return false
-	}
-	return time.Now().Before(c.RollbackAt.Add(checkinGrace))
+	return changeAwaitingCheckin(r.netChangeCopy())
 }
 
-func (r *Registry) planCheckinNetworkChanges(ctx context.Context, client *truenas.Client, _ map[string]interface{}) (*writePlan, error) {
+// verifyCheckinToken validates a cross-instance check-in token against the
+// connected TrueNAS system, expiry window and pending interface configuration.
+func (r *Registry) verifyCheckinToken(ctx context.Context, client *truenas.Client, tok string) (*networkChange, time.Time, string) {
+	p, err := parseCheckinToken(checkinKey(client), tok)
+	if errors.Is(err, errCheckinSignature) {
+		return nil, time.Time{}, err.Error()
+	}
+	if err != nil {
+		return nil, time.Time{}, fmt.Sprintf("invalid checkin_token: %v", err)
+	}
+	if r.isCheckinNonceUsed(p.Nonce) {
+		return nil, time.Time{}, "checkin_token was already used or is for a change that is no longer awaiting check-in"
+	}
+	expiresAt := time.Unix(p.ExpiresAt, 0).UTC()
+	if time.Now().UTC().After(expiresAt) {
+		return nil, time.Time{}, "checkin_token has expired; if a change is still waiting for check-in, roll it back with rollback_network_changes or check it in where it was made"
+	}
+	iface, err := queryInterface(ctx, client, p.Interface)
+	if err != nil {
+		return nil, time.Time{}, fmt.Sprintf("checkin_token could not be verified: %v", err)
+	}
+	state, _ := iface["state"].(map[string]interface{})
+	linkAddr, _ := state["link_address"].(string)
+	actualSysID, err := readSystemIdentity(ctx, client, linkAddr)
+	if err != nil {
+		return nil, time.Time{}, fmt.Sprintf("checkin_token could not verify TrueNAS system identity: %v", err)
+	}
+	if actualSysID != p.SystemID {
+		return nil, time.Time{}, "checkin_token was issued for a different TrueNAS system and cannot be used here"
+	}
+	actual := ifaceSettingOf(iface)
+	if !actual.equal(p.Desired) {
+		diffs := settingDiffs(p.Desired, actual)
+		return nil, time.Time{}, fmt.Sprintf("the pending change on %s does not match checkin_token (%s); refusing to check in a different change. Use rollback_network_changes to revert it or let the window expire",
+			p.Interface, strings.Join(diffs, "; "))
+	}
+	rollbackAt := expiresAt.Add(-checkinGrace)
+	committedAt := time.Unix(p.CommittedAt, 0).UTC()
+	timeout := int(rollbackAt.Sub(committedAt) / time.Second)
+	if timeout < 0 {
+		timeout = 0
+	}
+	change := &networkChange{
+		Interface:    p.Interface,
+		Previous:     p.Previous,
+		Desired:      p.Desired,
+		CommittedAt:  committedAt,
+		Timeout:      timeout,
+		RollbackAt:   rollbackAt,
+		Outcome:      "awaiting_checkin",
+		CheckinNonce: p.Nonce,
+	}
+	return change, expiresAt, ""
+}
+
+func (r *Registry) planCheckinNetworkChanges(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
 	remaining, err := interfaceCheckinWaiting(ctx, client)
 	if err != nil {
 		return nil, fmt.Errorf("could not read the check-in window: %w", err)
 	}
 	pending, _ := interfaceHasPendingChanges(ctx, client)
+	tokStr, _ := args["checkin_token"].(string)
+	tokStr = strings.TrimSpace(tokStr)
+
 	current := map[string]interface{}{"remaining_seconds": remaining, "has_pending_changes": pending}
 	if c := r.netChangeCopy(); c != nil {
 		current["last_change"] = c.view()
@@ -1428,19 +2064,102 @@ func (r *Registry) planCheckinNetworkChanges(ctx context.Context, client *truena
 		Operation:    "checkin",
 		CurrentState: current,
 		TargetName:   "pending interface changes",
+		Result:       map[string]interface{}{},
 	}
 	switch {
 	case remaining == nil && pending:
 		plan.Blocked = append(plan.Blocked, "interface changes are staged but not committed, so there is nothing to check in; checking in now would keep them saved without applying them. Use rollback_network_changes to discard them")
 	case remaining == nil:
 		plan.Blocked = append(plan.Blocked, "nothing is waiting for check-in: no committed change is pending (it may already have been checked in or rolled back; see get_pending_network_changes)")
+	case tokStr != "":
+		change, expiresAt, reason := r.verifyCheckinToken(ctx, client, tokStr)
+		if reason != "" {
+			plan.Blocked = append(plan.Blocked, reason)
+		} else {
+			current["matched_change"] = change.view()
+			plan.Result["token_change"] = change
+			plan.Result["token_expires_at"] = expiresAt
+			plan.Warnings = append(plan.Warnings, fmt.Sprintf("%d seconds left before TrueNAS rolls back; after check-in there is no automatic rollback", *remaining))
+		}
 	case !r.ownsWaitingChange():
-		plan.Blocked = append(plan.Blocked, "the change waiting for check-in was not committed by this server (for example it was made in the web UI, or this server restarted since). "+
-			"This server only checks in its own changes: check it in where it was made, or use rollback_network_changes to revert it now; otherwise TrueNAS rolls it back when the window ends")
+		plan.Blocked = append(plan.Blocked, "the change waiting for check-in was not committed by this server (for example it was made in the web UI, committed by another server instance, or this server restarted since). "+
+			"This server only checks in its own changes unless given the checkin_token returned by update_network_interface: pass checkin_token, check it in where it was made, or use rollback_network_changes to revert it now; otherwise TrueNAS rolls it back when the window ends")
 	default:
+		if own := r.netChangeCopy(); own != nil && !own.Verified {
+			r.verifyOwnPendingChange(ctx, client, own, plan)
+			if len(plan.Blocked) > 0 {
+				return plan, nil
+			}
+		}
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf("%d seconds left before TrueNAS rolls back; after check-in there is no automatic rollback", *remaining))
 	}
 	return plan, nil
+}
+
+// verifyOwnPendingChange compares the live configured state with what an
+// unverified change from this server requested (its commit dropped the
+// connection before it could be read back). Reconnecting through the old
+// address works exactly when the change did not apply, so a token-less
+// check-in must not keep it unchecked. On a mismatch the plan is blocked
+// and records the differences; the handler then rolls the change back.
+func (r *Registry) verifyOwnPendingChange(ctx context.Context, client *truenas.Client, own *networkChange, plan *writePlan) {
+	iface, err := queryInterface(ctx, client, own.Interface)
+	if err != nil {
+		plan.Blocked = append(plan.Blocked, fmt.Sprintf("the change this server committed on %s was never verified (the connection dropped during the commit) and %s cannot be read now (%v); refusing to check in an unverified change. "+
+			"Call get_pending_network_changes and try again, or use rollback_network_changes; otherwise TrueNAS rolls it back when the window ends", own.Interface, own.Interface, err))
+		return
+	}
+	actual := ifaceSettingOf(iface)
+	if actual.equal(own.Desired) {
+		plan.Result["verified_own_change"] = true
+		if cs, ok := plan.CurrentState.(map[string]interface{}); ok {
+			cs["verified"] = "the configured state of " + own.Interface + " matches the requested change"
+		}
+		return
+	}
+	diffs := settingDiffs(own.Desired, actual)
+	plan.Blocked = append(plan.Blocked, fmt.Sprintf("the change waiting for check-in on %s does not match what this server requested (%s): the commit did not apply as requested. "+
+		"Refusing to check it in; when not a dry run, the pending change is rolled back with interface.rollback", own.Interface, strings.Join(diffs, "; ")))
+	plan.Result["own_mismatch"] = diffs
+	plan.Result["own_configured"] = actual
+	plan.Result["own_change"] = own
+}
+
+// refuseMismatchedOwnChange rolls back an unverified change from this
+// server whose configured state does not match the request, and returns
+// the refusal.
+func (r *Registry) refuseMismatchedOwnChange(ctx context.Context, client *truenas.Client, plan *writePlan) error {
+	diffs, _ := plan.Result["own_mismatch"].([]string)
+	actual, _ := plan.Result["own_configured"].(ifaceSetting)
+	own, _ := plan.Result["own_change"].(*networkChange)
+	rolledBack, rollbackNote := rollbackPending(ctx, client)
+	outcome := "verification_failed"
+	if rolledBack {
+		outcome = "rolled_back"
+	}
+	r.setNetOutcome(own.CommittedAt, outcome)
+	if own.CheckinNonce != "" {
+		r.markCheckinNonceUsed(own.CheckinNonce, own.RollbackAt.Add(checkinGrace))
+	}
+	reply := map[string]interface{}{
+		"status":      "verification_failed",
+		"executed":    false,
+		"checked_in":  false,
+		"interface":   own.Interface,
+		"requested":   own.Desired,
+		"configured":  actual,
+		"previous":    own.Previous,
+		"differences": diffs,
+		"rollback":    rollbackNote,
+		"message": fmt.Sprintf("Refused to check in: the change this server committed on %s was not verified after the connection dropped, and its configured state does not match the request (%s). %s.",
+			own.Interface, strings.Join(diffs, "; "), rollbackNote),
+	}
+	if iface, err := queryInterface(ctx, client, own.Interface); err == nil {
+		localIP, _ := websocketLocalIP(ctx, client)
+		reply["interface_now"] = interfaceView(iface, localIP)
+	}
+	msg := fmt.Sprintf("refused to check in the change on %s: it does not match the request (%s); %s", own.Interface, strings.Join(diffs, "; "), rollbackNote)
+	return replyError(msg, reply)
 }
 
 func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, client *truenas.Client, args map[string]interface{}) (string, error) {
@@ -1448,10 +2167,14 @@ func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, cl
 	if err != nil {
 		return "", err
 	}
+	dryRun, _ := args["dry_run"].(bool)
+	if _, mismatch := plan.Result["own_mismatch"]; mismatch && !dryRun {
+		return "", r.refuseMismatchedOwnChange(ctx, client, plan)
+	}
 	if err := plan.blockedReply(); err != nil {
 		return "", err
 	}
-	if dryRun, _ := args["dry_run"].(bool); dryRun {
+	if dryRun {
 		return plan.marshalDryRun()
 	}
 	if _, err := callPlan(ctx, client, plan); err != nil {
@@ -1470,17 +2193,33 @@ func (r *Registry) handleCheckinNetworkChangesWithDryRun(ctx context.Context, cl
 		"executed": true,
 		"message":  "TrueNAS keeps the change and the automatic rollback is cancelled. This call reached TrueNAS after the change was applied, so this server's connection works.",
 	}
-	if c := r.netChangeCopy(); c != nil {
+	tokenChange, _ := plan.Result["token_change"].(*networkChange)
+	tokenExpires, _ := plan.Result["token_expires_at"].(time.Time)
+	if tokenChange != nil {
+		r.markCheckinNonceUsed(tokenChange.CheckinNonce, tokenExpires)
+		reply["checked_in_with_token"] = true
+	}
+	own := r.netChangeCopy()
+	if own != nil && own.CheckinNonce != "" && (tokenChange == nil || own.CheckinNonce == tokenChange.CheckinNonce) {
+		r.markCheckinNonceUsed(own.CheckinNonce, own.RollbackAt.Add(checkinGrace))
+	}
+	c := own
+	if tokenChange != nil && (own == nil || own.CheckinNonce != tokenChange.CheckinNonce) {
+		c = tokenChange
+	}
+	if c != nil {
 		outcome := resolveOutcome(ctx, client, c)
 		if outcome == "rolled_back" {
-			r.setNetOutcome(c.CommittedAt, outcome)
+			if own != nil && own.CommittedAt.Equal(c.CommittedAt) {
+				r.setNetOutcome(own.CommittedAt, outcome)
+			}
 			reply["status"] = "rolled_back"
 			reply["executed"] = false
 			reply["message"] = "The automatic rollback ran before the check-in arrived; the interface has its previous configuration."
 			return "", replyError("the change was rolled back before the check-in arrived", reply)
 		}
-		if outcome == "checked_in" {
-			r.setNetOutcome(c.CommittedAt, outcome)
+		if outcome == "checked_in" && own != nil && own.CommittedAt.Equal(c.CommittedAt) {
+			r.setNetOutcome(own.CommittedAt, outcome)
 		}
 		c.Outcome = outcome
 		reply["last_change"] = c.view()
@@ -1550,6 +2289,9 @@ func (r *Registry) handleRollbackNetworkChangesWithDryRun(ctx context.Context, c
 		if c.Outcome == "awaiting_checkin" || c.Outcome == "connection_lost" || c.Outcome == "unknown" {
 			c.Outcome = resolveOutcome(ctx, client, c)
 			r.setNetOutcome(c.CommittedAt, c.Outcome)
+			if c.CheckinNonce != "" {
+				r.markCheckinNonceUsed(c.CheckinNonce, c.RollbackAt.Add(checkinGrace))
+			}
 		}
 		reply["last_change"] = c.view()
 		if iface, err := queryInterface(ctx, client, c.Interface); err == nil {

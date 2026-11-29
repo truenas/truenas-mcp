@@ -450,24 +450,28 @@ the change back by itself if none arrives. The window starts after approval,
 so the confirmation prompt does not use it up.
 
 After commit the server re-reads the interface to verify that the
-requested `ipv4_dhcp`, `ipv6_auto` and static aliases match what TrueNAS
-reports as configured. Only when they match does the reply report
-`status: "awaiting_checkin"` with `remaining_seconds`, `rollback_at` and
-the addresses now on the interface; on a mismatch, pending changes are
-rolled back and an error is returned instead. Verify with
+requested `ipv4_dhcp`, `ipv6_auto`, saved primary alias (first configured
+alias) and remaining static alias set match what TrueNAS reports as
+configured in `interface.query`. Verification checks the saved configuration
+(`configured_aliases`) rather than the live `applied_addresses` order, because
+Linux lists subnet primary addresses before secondaries regardless of the
+configured alias order. Only when they match does the reply report
+`status: "awaiting_checkin"` with `remaining_seconds`, `rollback_at`,
+`checkin_token` and the addresses now on the interface; on a mismatch,
+pending changes are rolled back and an error is returned instead. Verify with
 `query_network_interfaces` or `get_pending_network_changes`, then call
 `checkin_network_changes` to keep the change or `rollback_network_changes`
-to undo it. Those two need no token: they only end a change that was already
-approved, and a token round trip would eat into the window.
+to undo it. Those two need no confirmation token: they only end a change that
+was already approved, and a confirmation round trip would eat into the window.
 `get_pending_network_changes` reports `outcome` for the last change:
 `checked_in`, `rolled_back`, `changed_elsewhere`, `verification_failed` or
 `unknown`.
 
-If the connection drops during the commit, the server reconnects for up to
-20 seconds. When the change is waiting for check-in, it reports
-`awaiting_checkin` with `reconnected: true`. TrueNAS keeps applying the
-commit after the connection drops and arms the check-in timer only when the
-apply finishes, so while changes are pending without a timer the server
+If the connection drops during a normal (non-migrating) commit, the server
+reconnects for up to 20 seconds. When the change is waiting for check-in, it
+reports `awaiting_checkin` with `reconnected: true`. TrueNAS keeps applying
+the commit after the connection drops and arms the check-in timer only when
+the apply finishes, so while changes are pending without a timer the server
 keeps checking until the timer appears. If it does not appear within those
 20 seconds, the server reports `unknown` and rolls nothing back; call
 `get_pending_network_changes` to see the state. When nothing is pending any
@@ -475,20 +479,89 @@ more, it reports the outcome it finds (for example `rolled_back`). If it
 cannot reconnect, it returns `connection_lost` with the rollback time:
 TrueNAS reverts the change without a check-in.
 
-`checkin_network_changes` only checks in a change this server committed. A
-change waiting for check-in from elsewhere (for example the web UI) is
-refused: check it in where it was made, or revert it with
-`rollback_network_changes`.
+`update_network_interface` also supports an opt-in one-step address migration
+with `migrate_connection: true` when the change drops this server's current
+connection address (for example switching a DHCP interface to a static IPv4
+address) and leaves at least one applied static IPv4 address on the same
+interface. When the connection drops during a migrating commit, the server
+tries the original address for up to 5 seconds. If it answers, the change may
+not have applied, so the server verifies it as usual (rolling back on a
+mismatch). Otherwise it does not roll back; it returns
+`status: "awaiting_checkin"` with `migrating_connection: true`,
+`connection_dropped: true`, `verified: false`, `new_addresses`, `rollback_at`,
+and a `checkin_token`. The preview warns that the session moves to the new
+address and notes gateway and DNS implications. When the dropped address and
+a new static IPv4 address share a subnet, it also warns that if
+`net.ipv4.conf.<interface>.promote_secondaries` is 0, removing the subnet's
+kernel-primary address can also remove the addresses the kernel holds as its
+secondaries on that subnet, and recommends a two-commit flow: keep the old
+address during the first commit and remove it separately, with automatic
+rollback as the safety net.
+
+Without a `checkin_token`, `checkin_network_changes` only checks in a change
+this server committed; a change waiting for check-in from elsewhere (for
+example the web UI) is refused so it must be checked in where it was made or
+reverted with `rollback_network_changes`. A change from this server that was
+never verified after its commit (the connection dropped first) is re-read
+before a token-less check-in: reconnecting through the old address works
+exactly when the change did not apply, so if the configured state does not
+match the request, the check-in is refused and the pending change is rolled
+back with `interface.rollback` (a dry run only reports the refusal).
+
+When a `checkin_token` returned by `update_network_interface` (or
+`get_pending_network_changes`) is passed to `checkin_network_changes`,
+including from a new server instance reconnected to the new IP, the server
+verifies that the token's signature is valid, that it is not expired (the
+rollback time plus 30 seconds), not already used on this instance, bound to
+the same TrueNAS system (hostname, serial, product and the interface MAC
+address) and interface, and that the live configured state matches the
+token's desired state before calling `interface.checkin`.
+
+The token is signed with HMAC-SHA256 under a key derived (HKDF-SHA256, label
+`truenas-mcp checkin token v1`) from the API key the server is configured
+with. The key is never logged or returned by any tool. What this protects
+against:
+
+- **Accidental or foreign check-in.** A token is only accepted for a pending
+  change whose live configuration equals the one it was issued for, so it
+  cannot keep a different change, such as one being tested in the web UI.
+- **Forgery.** Everything in the token's payload can be read through tools,
+  but without the API key a valid signature cannot be made, so a token cannot
+  be built from those reads.
+- **Replay.** Each token is single-use on each server instance (its nonce is
+  remembered until it expires) and expires shortly after the rollback time.
+  Another instance with the same API key could still use a token once before
+  it expires, but only for a pending change with the same end state.
+
+It does not protect against someone who holds the API key: they can already
+call `interface.checkin` directly. Check-in also never changes configuration;
+it only keeps a pending change.
+
+**Multiple instances.** The instance that checks in must be configured with the
+same API key as the one that committed the change, for example the same key
+file copied to the instance reconnecting over the new address. An instance
+with a different key refuses the token and says that the same API key is
+required. Note that `truenas-mcp setup` creates a new key on each run (or
+resets an existing one with `--rotate`, which stops the old secret working),
+so two instances set up separately hold different keys; copy the key file
+instead of running setup again for the second instance.
+
+As with `confirmation_token`, only the top-level `checkin_token` returned by
+the server is exempt from output redaction (it is still redacted in `--debug`
+logs and in nested fields), and the reply fails closed if the 100 KiB output
+cap would cut it. If nobody checks in before the timeout, TrueNAS still rolls
+back automatically.
 
 The change is refused when interface changes are already pending (for
 example from the web UI), when that cannot be checked, when adding static
 aliases while `ipv4_dhcp` stays enabled, when turning `ipv4_dhcp` off with
 no static IPv4 alias left, when it would remove the address this server is
-connected through, and when that address is unknown and the change removes
-or replaces addresses. While DHCP is on, TrueNAS does not apply the first
-static alias (it is saved as the interface's own address), so turning DHCP
-on while connected through it is refused. While both `ipv4_dhcp` and
-`ipv6_auto` are on, TrueNAS does not report the first static alias at all,
+connected through (unless `migrate_connection: true` with at least one applied
+static IPv4 address on the interface), and when that address is unknown and
+the change removes or replaces addresses. While DHCP is on, TrueNAS does not
+apply the first static alias (it is saved as the interface's own address), so
+turning DHCP on while connected through it is refused. While both `ipv4_dhcp`
+and `ipv6_auto` are on, TrueNAS does not report the first static alias at all,
 so an interface in that state with static aliases is not changed, and a
 change that would leave it in that state with static aliases is refused.
 Only one `update_network_interface` call runs at a time.
