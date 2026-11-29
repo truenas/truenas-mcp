@@ -123,9 +123,8 @@ var accountRefusedArgs = func() map[string]map[string]string {
 		"new_name": "renaming a group is not supported by update_group",
 	})
 	deleteUser := map[string]string{
-		"delete_group": "the user's primary group is always kept (delete_group false); delete it afterwards with delete_group",
-		"delete_home":  "the home directory is never deleted by these tools",
-		"uid":          "name the user by username", "id": "name the user by username",
+		"delete_home": "the home directory is never deleted by these tools",
+		"uid":         "name the user by username", "id": "name the user by username",
 	}
 	deleteGroup := map[string]string{
 		"delete_users": "users whose primary group this is are never deleted (delete_users false)",

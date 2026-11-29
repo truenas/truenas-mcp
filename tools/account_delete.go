@@ -2,8 +2,9 @@ package tools
 
 // Local account delete tools (delete_user, delete_group). They follow the
 // refusal rules of the account write tools (tools/account_actions.go) and
-// never cascade: user.delete is sent with delete_group false, so the
-// primary group is kept, and group.delete with delete_users false. Home
+// never cascade by default: user.delete sends delete_group false unless
+// delete_group=true is explicitly passed for a user's unshared personal
+// group, and group.delete always sends delete_users false. Home
 // directories are never deleted; because user.delete always removes
 // <home>/.ssh, a user whose home directory holds one is refused.
 
@@ -35,12 +36,13 @@ func (r *Registry) registerAccountDeleteTools() {
 	r.tools["delete_user"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "delete_user",
-			Description: "Delete one local user account with user.delete. Nothing else is deleted: the user's primary group is kept (delete_group false is sent; delete it afterwards with delete_group if it is no longer needed), the home directory and every file the user owns are kept, and files keep the user's numeric uid as owner. Refused for root, admin, truenas_admin and other built-in accounts, uid 0 and the built-in administrator uid, the account this server signs in as, directory service users, users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel), the SMB guest account, and users whose home directory contains a .ssh directory (user.delete always removes <home>/.ssh, so move it away first). The preview shows the user, its groups, what is kept and what is removed (group memberships, the SMB password entry); the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Use dry_run to preview.",
+			Description: "Delete one local user account with user.delete. By default nothing else is deleted: the user's primary group is kept (delete_group false is sent; delete it afterwards with delete_group if it is no longer needed), the home directory and every file the user owns are kept, and files keep the user's numeric uid as owner. Passing delete_group=true opts in to also deleting the user's primary group, and is allowed only when that group is the user's personal group (same name as the user, not built-in or privileged, no other user has it as primary group, and it has no other members). Refused for root, admin, truenas_admin and other built-in accounts, uid 0 and the built-in administrator uid, the account this server signs in as, directory service users, users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel), the SMB guest account, and users whose home directory contains a .ssh directory (user.delete always removes <home>/.ssh, so move it away first). The preview shows the user, its groups, what is kept and what is removed (group memberships, the SMB password entry, and the personal primary group if delete_group is true); the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Use dry_run to preview.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
-					"username": name("Required: Name of the local user to delete"),
-					"dry_run":  dryRun("Optional: Preview without deleting the user (default: false)"),
+					"username":     name("Required: Name of the local user to delete"),
+					"delete_group": map[string]interface{}{"type": "boolean", "default": false, "description": "Optional: Also delete the user's primary group (default: false). Allowed only when the primary group is the user's personal group (same name as the user, no other primary-group owners or members, and not built-in or privileged)"},
+					"dry_run":      dryRun("Optional: Preview without deleting the user (default: false)"),
 				},
 				"required": []string{"username"},
 			},
@@ -141,6 +143,7 @@ func planDeleteUser(ctx context.Context, client *truenas.Client, args map[string
 		return nil, err
 	}
 
+	deleteGroup, _ := args["delete_group"].(bool)
 	var blocked []string
 	if why := userChangeRefusal(u, apiUser, groups); why != "" {
 		blocked = append(blocked, why)
@@ -148,7 +151,7 @@ func planDeleteUser(ctx context.Context, client *truenas.Client, args map[string
 	if guest == u.Username {
 		blocked = append(blocked, fmt.Sprintf("user '%s' is the SMB guest account; TrueNAS would reset the SMB service's guest account to nobody, so choose another guest account in the SMB service settings first", u.Username))
 	}
-	bind := map[string]interface{}{"user": u.bind(), "smb_guest": guest}
+	bind := map[string]interface{}{"user": u.bind(), "smb_guest": guest, "delete_group": deleteGroup}
 	sshDir := ""
 	if hasHomeDir(u.Home) {
 		sshDir = u.Home + "/.ssh"
@@ -169,6 +172,40 @@ func planDeleteUser(ctx context.Context, client *truenas.Client, args map[string
 	}
 	bind["groups"] = groupBinds
 
+	pg, hasPG := groups[u.PrimaryGroupID]
+	if deleteGroup {
+		owners, err := primaryGroupOwners(ctx, client, []int{u.PrimaryGroupID})
+		if err != nil {
+			return nil, err
+		}
+		bind["primary_group_owners"] = owners[u.PrimaryGroupID]
+		switch {
+		case !hasPG:
+			blocked = append(blocked, fmt.Sprintf("primary group id %d could not be read; cannot verify delete_group", u.PrimaryGroupID))
+		case pg.Name != u.Username:
+			blocked = append(blocked, fmt.Sprintf("delete_group is only allowed for the user's personal group (primary group '%s' is not named '%s'); omit delete_group to keep it", pg.Name, u.Username))
+		default:
+			if why := groupDeleteRefusal(pg); why != "" {
+				blocked = append(blocked, why)
+			}
+			var otherOwners []string
+			for _, o := range owners[pg.ID] {
+				if o != u.Username {
+					otherOwners = append(otherOwners, o)
+				}
+			}
+			if len(otherOwners) > 0 {
+				blocked = append(blocked, fmt.Sprintf("cannot delete group '%s': it is still the primary group of %s", pg.Name, strings.Join(otherOwners, ", ")))
+			}
+			for _, memberID := range pg.Users {
+				if memberID != u.ID {
+					blocked = append(blocked, fmt.Sprintf("cannot delete group '%s': it still has other members; remove them first or omit delete_group", pg.Name))
+					break
+				}
+			}
+		}
+	}
+
 	primary := groupNames[u.PrimaryGroupID]
 	if primary == "" {
 		primary = fmt.Sprintf("id %d", u.PrimaryGroupID)
@@ -184,12 +221,22 @@ func planDeleteUser(ctx context.Context, client *truenas.Client, args map[string
 		"password_disabled": u.PasswordDisabled, "primary_group": primary,
 		"groups": secondary, "builtin": u.Builtin, "roles": u.Roles, "sudo": u.Sudo,
 	}
-	kept := []string{fmt.Sprintf("primary group '%s' (delete_group is false)", primary)}
+	var kept []string
+	if !deleteGroup {
+		kept = append(kept, fmt.Sprintf("primary group '%s' (delete_group is false)", primary))
+	}
 	if hasHomeDir(u.Home) {
 		kept = append(kept, fmt.Sprintf("home directory %s and its files, except %s, which TrueNAS always removes", u.Home, sshDir))
 	}
 	kept = append(kept, fmt.Sprintf("every file owned by uid %d, which keeps that numeric owner", u.UID))
 	removed := []string{"the user account"}
+	if deleteGroup {
+		if hasPG {
+			removed = append(removed, fmt.Sprintf("personal primary group '%s' (gid %d, delete_group is true)", primary, pg.GID))
+		} else {
+			removed = append(removed, fmt.Sprintf("primary group '%s' (delete_group is true)", primary))
+		}
+	}
 	if len(secondary) > 0 {
 		removed = append(removed, "membership of "+strings.Join(secondary, ", "))
 	}
@@ -204,40 +251,51 @@ func planDeleteUser(ctx context.Context, client *truenas.Client, args map[string
 	if u.SMB {
 		warnings = append(warnings, fmt.Sprintf("SMB share ACL entries for the user's SID stop matching anyone, and '%s' can no longer connect over SMB", u.Username))
 	}
-	if g, ok := groups[u.PrimaryGroupID]; ok && g.Name == u.Username {
-		warnings = append(warnings, fmt.Sprintf("Group '%s' is kept; once no user has it as primary group it can be deleted with delete_group", g.Name))
+	if deleteGroup && hasPG {
+		warnings = append(warnings, fmt.Sprintf("Personal group '%s' (gid %d) will also be deleted; files with gid %d keep that numeric group", pg.Name, pg.GID, pg.GID))
+	} else if hasPG && pg.Name == u.Username {
+		warnings = append(warnings, fmt.Sprintf("Group '%s' is kept; once no user has it as primary group it can be deleted with delete_group, or pass delete_group=true to delete it together with the user", pg.Name))
 	}
 	warnings = append(warnings, "TrueNAS reloads the SSH and user services to apply the change")
+
+	actionDesc := fmt.Sprintf("Delete local user '%s' (uid %d); its primary group and home directory are kept", u.Username, u.UID)
+	summaryHeadline := fmt.Sprintf("Delete user %s; primary group and home directory are kept", u.Username)
+	primaryFactLabel := "primary group (kept)"
+	if deleteGroup {
+		actionDesc = fmt.Sprintf("Delete local user '%s' (uid %d) and its personal primary group '%s'; home directory is kept", u.Username, u.UID, primary)
+		summaryHeadline = fmt.Sprintf("Delete user %s and personal group %s; home directory is kept", u.Username, primary)
+		primaryFactLabel = "primary group (deleted)"
+	}
 
 	return &writePlan{
 		Tool:         "delete_user",
 		Method:       userDeleteMethod,
-		CallParams:   []interface{}{u.ID, map[string]interface{}{"delete_group": false}},
+		CallParams:   []interface{}{u.ID, map[string]interface{}{"delete_group": deleteGroup}},
 		ParamNames:   []string{"id", "options"},
 		TargetName:   u.Username,
 		CurrentState: current,
 		Actions: []PlannedAction{{
 			Step:        1,
-			Description: fmt.Sprintf("Delete local user '%s' (uid %d); its primary group and home directory are kept", u.Username, u.UID),
+			Description: actionDesc,
 			Operation:   "delete",
 			Target:      u.Username,
 			Details: map[string]interface{}{
 				"id": u.ID, "uid": u.UID, "removed": removed, "kept": kept,
-				"delete_group": false, "home_deleted": false,
+				"delete_group": deleteGroup, "home_deleted": false,
 			},
 		}},
 		Warnings: warnings,
 		Blocked:  blocked,
 		Bind:     bind,
-		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Delete user %s; primary group and home directory are kept", u.Username),
+		ConfirmSummary: newConfirmSummary(summaryHeadline,
 			confirmFact("user", u.Username),
 			confirmFact("uid", u.UID),
-			confirmFact("primary group (kept)", primary),
+			confirmFact(primaryFactLabel, primary),
 			confirmFact("home", homeText),
 			confirmFact("groups left", strings.Join(secondary, ", ")),
 			confirmFact("smb", u.SMB),
 		),
-		Result: map[string]interface{}{"uid": u.UID, "home": u.Home, "primary_group": primary},
+		Result: map[string]interface{}{"uid": u.UID, "home": u.Home, "primary_group": primary, "delete_group": deleteGroup},
 	}, nil
 }
 
@@ -268,14 +326,26 @@ func (r *Registry) executeDeleteUser(ctx context.Context, client *truenas.Client
 		return "", fmt.Errorf("user.delete returned an unexpected result; check whether user %s still exists with query_users before retrying", plan.TargetName)
 	}
 	home, _ := plan.Result["home"].(string)
+	deleteGroup, _ := plan.Result["delete_group"].(bool)
 	response := map[string]interface{}{
 		"deleted": true, "username": plan.TargetName, "uid": plan.Result["uid"],
-		"primary_group_kept": plan.Result["primary_group"], "home_deleted": false,
+		"home_deleted": false,
 	}
-	msg := fmt.Sprintf("Deleted user %s; its primary group '%v' is kept", plan.TargetName, plan.Result["primary_group"])
+	var msg string
+	if deleteGroup {
+		response["primary_group_deleted"] = plan.Result["primary_group"]
+		msg = fmt.Sprintf("Deleted user %s and its primary group '%v'", plan.TargetName, plan.Result["primary_group"])
+	} else {
+		response["primary_group_kept"] = plan.Result["primary_group"]
+		msg = fmt.Sprintf("Deleted user %s; its primary group '%v' is kept", plan.TargetName, plan.Result["primary_group"])
+	}
 	if hasHomeDir(home) {
 		response["home_kept"] = home
-		msg += fmt.Sprintf(" and its home directory %s is kept", home)
+		if deleteGroup {
+			msg += fmt.Sprintf("; its home directory %s is kept", home)
+		} else {
+			msg += fmt.Sprintf(" and its home directory %s is kept", home)
+		}
 	}
 	users, err := usersByName(ctx, client, []string{plan.TargetName})
 	switch {
