@@ -1675,11 +1675,11 @@ func (e *vmCreateEnv) planNICDevice(i int, dm map[string]interface{}, pd *planne
 				e.block("devices[%d] (NIC): trust_guest_rx_filters cannot be enabled on bridge interface %q", i, nicAttach)
 			}
 			if mode == "macvtap" {
-				e.warn("NIC %d attaches to non-bridge interface %q via macvtap (the guest will not be able to reach the TrueNAS host directly over that interface)", i, nicAttach)
+				e.warn("devices[%d] (NIC): attaches to non-bridge interface %q via macvtap (the guest will not be able to reach the TrueNAS host directly over that interface)", i, nicAttach)
 			}
 		}
 	} else {
-		e.warn("NIC %d has no nic_attach set; TrueNAS will choose a default host interface", i)
+		e.warn("devices[%d] (NIC): has no nic_attach set; TrueNAS will choose a default host interface", i)
 	}
 	if mac, ok := dm["mac"].(string); ok && mac != "" {
 		attrs["mac"] = strings.ToLower(mac)
@@ -1722,7 +1722,7 @@ func (e *vmCreateEnv) planDisplayDevice(spec *vmCreateSpec, i int, dm map[string
 		if !spec.AllowWildcardDisplayBind {
 			e.block("devices[%d] (DISPLAY): bind %q exposes the VM console on all host interfaces; bind to 127.0.0.1 or set allow_wildcard_display_bind=true", i, bindAddr)
 		} else {
-			e.warn("DISPLAY %d (%s) binds to %s, exposing the VM console on all host interfaces", i, dispType, bindAddr)
+			e.warn("devices[%d] (DISPLAY): %s binds to %s, exposing the VM console on all host interfaces", i, dispType, bindAddr)
 		}
 	}
 	if _, ok := e.BindChoices[bindAddr]; !ok {
@@ -1735,7 +1735,7 @@ func (e *vmCreateEnv) planDisplayDevice(spec *vmCreateSpec, i int, dm map[string
 		if e.vmPre27() {
 			e.block("devices[%d] (DISPLAY): TrueNAS %s requires a display password; set password", i, vmVersionLabel(e.HostLimits.Version))
 		} else {
-			e.warn("DISPLAY %d (%s) has no password set", i, dispType)
+			e.warn("devices[%d] (DISPLAY): %s has no password set", i, dispType)
 		}
 	}
 
@@ -1910,7 +1910,7 @@ func buildCreateVMPlan(spec *vmCreateSpec, env *vmCreateEnv, plannedDevices []pl
 		confirmFact("devices", fmt.Sprintf("%d", len(plannedDevices))),
 	}
 	for i, pd := range plannedDevices {
-		facts = append(facts, confirmFact(fmt.Sprintf("device %d", i+1), pd.Summary))
+		facts = append(facts, confirmFact(fmt.Sprintf("devices[%d]", i), pd.Summary))
 	}
 	headline := fmt.Sprintf("Create VM %q (%d vCPU, %d MiB RAM, %d device(s))", spec.Name, spec.TotalVCPUs, spec.Memory, len(plannedDevices))
 
@@ -2057,7 +2057,13 @@ func (r *Registry) executeCreateVM(ctx context.Context, client *truenas.Client, 
 		createdDevices = append(createdDevices, sanitizeCreatedDevice(devObj))
 	}
 
-	summary := simplifyVM(createdVM)
+	vmForSummary := copyMapShallow(createdVM)
+	ifaceDevices := make([]interface{}, len(createdDevices))
+	for i, d := range createdDevices {
+		ifaceDevices[i] = d
+	}
+	vmForSummary["devices"] = ifaceDevices
+	summary := simplifyVM(vmForSummary)
 	resp := map[string]interface{}{
 		"vm":           summary,
 		"devices":      createdDevices,
