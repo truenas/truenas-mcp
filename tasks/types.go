@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"context"
 	"time"
 )
 
@@ -79,6 +80,10 @@ type Task struct {
 	// outcome, set by WithJobOutcome, derives the status message and
 	// result of a successful job.
 	outcome func(job map[string]interface{}) (string, interface{})
+
+	// verifyJob, set by WithJobVerify, runs after the job reaches SUCCESS
+	// and can either complete or fail the task.
+	verifyJob func(ctx context.Context, job map[string]interface{}) (TaskStatus, string, interface{})
 
 	// App health check, set by WithAppHealthCheck: once the job succeeds the
 	// task only completes after this app reports RUNNING.

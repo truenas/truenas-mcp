@@ -107,6 +107,15 @@ func WithJobOutcome(outcome func(job map[string]interface{}) (message string, re
 	}
 }
 
+// WithJobVerify runs fn once the job reaches SUCCESS, allowing a post-job
+// check to either complete the task with a custom message and result or
+// fail it (for example when an uploaded file's size does not match).
+func WithJobVerify(fn func(ctx context.Context, job map[string]interface{}) (status TaskStatus, message string, result interface{})) TaskOption {
+	return func(t *Task) {
+		t.verifyJob = fn
+	}
+}
+
 // PollNow polls every active task once, outside the background schedule.
 func (m *Manager) PollNow() {
 	m.poller.pollAllTasks(m.ctx)

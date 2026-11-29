@@ -167,7 +167,11 @@ func TestUploadFileSlotReleased(t *testing.T) {
 			waitNoUploads(t, r)
 		}
 		for i := 0; i < 2; i++ {
-			_, out := confirmAndRun(t, r, &fakeMiddleware{}, "upload_file", filesystemPutMethod, urlUploadArgs(body))
+			args := urlUploadArgs(body)
+			if i > 0 {
+				args["overwrite"] = true
+			}
+			_, out := confirmAndRun(t, r, &fakeMiddleware{}, "upload_file", filesystemPutMethod, args)
 			if task := waitTask(t, mgr, startedTaskID(t, out), finished); task.Status != tasks.TaskStatusCompleted {
 				t.Fatalf("upload %d: task %s: %s", i, task.Status, task.StatusMessage)
 			}

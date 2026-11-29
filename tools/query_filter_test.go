@@ -445,13 +445,18 @@ func TestQueryPoolsAndSharesReturnCompleteRecords(t *testing.T) {
 	if len(pools) != 1 {
 		t.Fatalf("query_pools = %s", out)
 	}
-	for _, key := range []string{"id", "name", "status", "size", "allocated", "free", "healthy", "warning", "status_code", "status_detail", "path", "scan", "topology"} {
+	for _, key := range []string{"id", "name", "status", "raw_size_bytes", "raw_size", "raw_allocated_bytes", "raw_allocated", "raw_free_bytes", "raw_free", "capacity_note", "healthy", "warning", "status_code", "status_detail", "path", "scan", "topology"} {
 		if _, ok := pools[0][key]; !ok {
 			t.Errorf("query_pools missing %s: %s", key, out)
 		}
 	}
-	if _, isNum := pools[0]["size"].(float64); !isNum {
-		t.Errorf("query_pools size = %v (%T), want an integer as on main", pools[0]["size"], pools[0]["size"])
+	if _, isNum := pools[0]["raw_size_bytes"].(float64); !isNum {
+		t.Errorf("query_pools raw_size_bytes = %v (%T), want a number", pools[0]["raw_size_bytes"], pools[0]["raw_size_bytes"])
+	}
+	for _, legacy := range []string{"size", "allocated", "free", "size_str", "allocated_str", "free_str"} {
+		if _, ok := pools[0][legacy]; ok {
+			t.Errorf("query_pools should not return unlabeled/raw-byte %q: %s", legacy, out)
+		}
 	}
 	scan, _ := pools[0]["scan"].(map[string]interface{})
 	for _, key := range []string{"errors", "percentage", "end_time"} {

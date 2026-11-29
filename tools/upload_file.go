@@ -428,11 +428,10 @@ func (r *Registry) planUpload(ctx context.Context, client *truenas.Client, args 
 		"available_bytes": fs.Avail, "overwrite": exists && overwrite,
 		"method": filesystemPutMethod, "endpoint": "/_upload", "options": options,
 	}
-	verb := "Upload"
+	headline := fmt.Sprintf("Upload %s to %s", src.display(), p)
 	if exists && overwrite {
-		verb = "Upload and replace"
+		headline = fmt.Sprintf("Upload %s to %s, replacing the existing file", src.display(), p)
 	}
-	headline := fmt.Sprintf("%s %s to %s", verb, src.display(), p)
 	overwriteText := "no (new file)"
 	if exists {
 		overwriteText = fmt.Sprintf("yes: replaces the existing %s file", formatBytes(existingSize))
@@ -466,6 +465,7 @@ func (r *Registry) planUpload(ctx context.Context, client *truenas.Client, args 
 		),
 		Result: map[string]interface{}{
 			"source": src, "dataset": fs.Source, "available": fs.Avail, "credit": credit,
+			"existed": exists,
 		},
 	}, nil
 }
@@ -587,14 +587,73 @@ func (r *Registry) runUploadTask(client *truenas.Client, args map[string]interfa
 		return
 	}
 	target := plan.TargetName
-	outcome := func(map[string]interface{}) (string, interface{}) {
-		return fmt.Sprintf("Uploaded %s to %s (SHA-256 %s)", formatBytes(res.size), target, res.sha256),
-			map[string]interface{}{"path": target, "size": res.size, "sha256": res.sha256}
-	}
 	msg := fmt.Sprintf("All %s sent; waiting for job %d (filesystem.put) to finish writing %s", formatBytes(res.size), res.jobID, target)
-	if err := mgr.AttachJob(ctx, taskID, res.jobID, msg, tasks.WithJobOutcome(outcome)); err != nil {
+	if err := mgr.AttachJob(ctx, taskID, res.jobID, msg, tasks.WithJobVerify(verifyUploadedFile(client, target, res.jobID, res.size, res.sha256))); err != nil {
 		log.Printf("upload_file: task %s could not track job %d: %s", taskID, res.jobID, boundedErr(err))
 	}
+}
+
+func uploadStatSize(st map[string]interface{}) (int64, bool) {
+	if st == nil {
+		return 0, false
+	}
+	switch v := st["size"].(type) {
+	case float64:
+		if v < 0 {
+			return 0, false
+		}
+		return int64(v), true
+	case int64:
+		if v < 0 {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+// verifyUploadedFile runs once the filesystem.put job reports SUCCESS. It
+// stats target and compares its size with expectedSize so a truncated file
+// left behind by a job that still reported SUCCESS fails the task clearly.
+func verifyUploadedFile(client *truenas.Client, target string, jobID int, expectedSize int64, sha256Hex string) func(context.Context, map[string]interface{}) (tasks.TaskStatus, string, interface{}) {
+	return func(pollCtx context.Context, _ map[string]interface{}) (tasks.TaskStatus, string, interface{}) {
+		verifyCtx, cancel := context.WithTimeout(pollCtx, 15*time.Second)
+		defer cancel()
+		st, err := statACLPath(verifyCtx, client, target)
+		if err != nil {
+			if isENOENT(err) {
+				return tasks.TaskStatusFailed, fmt.Sprintf("Upload verification failed: filesystem.put job %d reported SUCCESS, but %s was not found (expected %s, %d bytes)", jobID, target, formatBytes(expectedSize), expectedSize), nil
+			}
+			return tasks.TaskStatusFailed, fmt.Sprintf("Upload verification failed: filesystem.put job %d reported SUCCESS, but %s could not be verified with filesystem.stat (%s); check that its size is %s (%d bytes) before using it", jobID, target, boundedErr(err), formatBytes(expectedSize), expectedSize), nil
+		}
+		if typ, _ := st["type"].(string); typ != "" && typ != "FILE" {
+			return tasks.TaskStatusFailed, fmt.Sprintf("Upload verification failed: filesystem.put job %d reported SUCCESS, but %s is a %s, not a regular file", jobID, target, typ), nil
+		}
+		actualSize, ok := uploadStatSize(st)
+		if !ok {
+			return tasks.TaskStatusFailed, fmt.Sprintf("Upload verification failed: filesystem.put job %d reported SUCCESS, but filesystem.stat returned no size for %s; check that its size is %s (%d bytes) before using it", jobID, target, formatBytes(expectedSize), expectedSize), nil
+		}
+		if actualSize != expectedSize {
+			return tasks.TaskStatusFailed, fmt.Sprintf("Upload verification failed: filesystem.put job %d reported SUCCESS, but %s is %s (%d bytes), expected %s (%d bytes). A partial file was left at %s; remove it or retry with overwrite=true", jobID, target, formatBytes(actualSize), actualSize, formatBytes(expectedSize), expectedSize, target), nil
+		}
+		return tasks.TaskStatusCompleted,
+			fmt.Sprintf("Uploaded %s to %s (SHA-256 %s)", formatBytes(expectedSize), target, sha256Hex),
+			map[string]interface{}{"path": target, "size": expectedSize, "sha256": sha256Hex}
+	}
+}
+
+// partialUploadDetail checks whether a partial file was left at target
+// after a client-side upload failure, using a short independent timeout so
+// a cancelled transfer context does not skip the check.
+func partialUploadDetail(client *truenas.Client, target string) (size int64, sizeKnown bool, exists bool) {
+	statCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := statACLPath(statCtx, client, target)
+	if err != nil {
+		return 0, false, false
+	}
+	sz, ok := uploadStatSize(st)
+	return sz, ok, true
 }
 
 type uploadResult struct {
@@ -702,6 +761,22 @@ func (r *Registry) runUpload(ctx context.Context, client *truenas.Client, args m
 		var se *truenas.UploadStatusError
 		if errors.As(err, &se) && se.NothingWritten() {
 			return res, fmt.Errorf("%s; nothing was written to %s", boundedErr(err), target)
+		}
+		if partialSize, sizeKnown, exists := partialUploadDetail(client, target); exists {
+			// With overwrite=true an early failure can leave the original file
+			// untouched (filesystem.put only truncates once its job opens the
+			// file), so never suggest removing a file that existed before.
+			if existed, _ := again.Result["existed"].(bool); existed {
+				now := ""
+				if sizeKnown {
+					now = fmt.Sprintf(" (now %s, %d bytes)", formatBytes(partialSize), partialSize)
+				}
+				return res, fmt.Errorf("%s after %s of %s were sent; %s existed before the upload and may be unchanged or partly overwritten%s. Verify it, for example by comparing its size with the expected %s (%d bytes), or retry the upload", boundedErr(err), formatBytes(sent.Load()), formatBytes(res.size), target, now, formatBytes(res.size), res.size)
+			}
+			if sizeKnown {
+				return res, fmt.Errorf("%s after %s of %s were sent; %s was left on TrueNAS (%s, %d bytes) and may be partly written — remove it or retry with overwrite=true", boundedErr(err), formatBytes(sent.Load()), formatBytes(res.size), target, formatBytes(partialSize), partialSize)
+			}
+			return res, fmt.Errorf("%s after %s of %s were sent; %s was left on TrueNAS and may be partly written — remove it or retry with overwrite=true", boundedErr(err), formatBytes(sent.Load()), formatBytes(res.size), target)
 		}
 		return res, fmt.Errorf("%s after %s of %s were sent; %s may be partly written, so check it before using it or retrying", boundedErr(err), formatBytes(sent.Load()), formatBytes(res.size), target)
 	}

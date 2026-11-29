@@ -67,6 +67,8 @@ var fakeResults = map[string]interface{}{
 	"sharing.smb.getacl": shareFixtureACL(),
 	// delete_user reads the SMB guest account.
 	"smb.config": map[string]interface{}{"guest": "nobody"},
+	// install_app checks that Apps has a pool selected.
+	"docker.config": map[string]interface{}{"pool": "tank"},
 }
 
 func (f *fakeMiddleware) serve(w http.ResponseWriter, r *http.Request) {

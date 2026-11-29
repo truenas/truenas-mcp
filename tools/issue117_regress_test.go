@@ -178,8 +178,10 @@ func TestIssue117PassthroughToolsAllowListOutput(t *testing.T) {
 		}
 		assertKeysAllowed(t, "query_pools", pools[0], []string{
 			"id", "name", "guid", "path", "status", "status_code", "status_detail",
-			"healthy", "warning", "size", "allocated", "free", "freeing",
-			"fragmentation", "size_str", "allocated_str", "free_str", "is_upgraded",
+			"healthy", "warning", "freeing",
+			"raw_size_bytes", "raw_size", "raw_allocated_bytes", "raw_allocated",
+			"raw_free_bytes", "raw_free", "capacity_note",
+			"fragmentation", "is_upgraded",
 			"autotrim", "scan", "topology", "expand",
 		})
 		if pools[0]["name"] != "tank" || pools[0]["autotrim"] != "off" {
