@@ -199,7 +199,7 @@ func (r *Registry) registerAccountActionTools() {
 	r.tools["create_user"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "create_user",
-			Description: "Create a local user account. password_mode chooses how it signs in: 'disabled' (the default: no password login), 'random' (TrueNAS-strength random password generated when the call executes; not returned in the result unless return_password is true, in which case it is returned once as generated_password) or 'set' (the password argument). The primary group is a new group named after the user unless group names an existing one. Never grants sudo, TrueNAS roles or membership of built-in or administrative groups (such as builtin_administrators, wheel or root); those groups, and groups with roles or sudo, are refused as group or in add_groups, and sudo or role arguments are refused outright. Another user's primary group (such as the group created with that user) is refused as group or in add_groups, since membership grants that user's group file access. Refused for root, admin, truenas_admin, names that already exist (as a user, or as a group when group is omitted) and uids below 1000. With home, a new directory home/<username> is created; it is refused if that path already exists. The preview shows every field that will be set and whether a random password will be returned; it never shows a password. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
+			Description: "Create a local user account. password_mode chooses how it signs in: 'disabled' (the default: no password login), 'random' (TrueNAS-strength random password generated when the call executes; not returned in the result unless return_password is true, in which case it is returned once as generated_password) or 'set' (the password argument). The primary group is a new group named after the user unless group names an existing one. Never grants sudo, TrueNAS roles or membership of built-in or administrative groups (such as builtin_administrators, wheel or root); those groups, and groups with roles or sudo, are refused as group or in add_groups, and sudo or role arguments are refused outright. Another user's personal group (a group whose name matches the sole user with it as primary group) is refused as group or in add_groups; shared groups that are other users' primary group are allowed with a preview warning. Refused for root, admin, truenas_admin, names that already exist (as a user, or as a group when group is omitted) and uids below 1000. With home, a new directory home/<username> is created; it is refused if that path already exists. The preview shows every field that will be set and whether a random password will be returned; it never shows a password. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -230,7 +230,7 @@ func (r *Registry) registerAccountActionTools() {
 	r.tools["update_user"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "update_user",
-			Description: "Change a local user account: full name, email, shell, SMB and SSH password login, locked, password (password_mode 'disabled', 'random' or 'set'; a random password is generated when the call executes and is not returned unless return_password is true, in which case it is returned once as generated_password), primary group and secondary groups (add_groups, remove_groups). Refused for root, admin, truenas_admin and other built-in accounts, the account this server signs in as, directory service users, and users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel). Never changes sudo, roles, the uid or the username; built-in and administrative groups, and groups with roles or sudo, are refused in group, add_groups and remove_groups. Another user's primary group (such as the group created with that user) is refused in group and add_groups; leaving one with remove_groups is allowed. home can only be set for a user without a home directory, and creates a new directory home/<username>; moving an existing home directory is refused. The preview shows each change with its current value (including whether a random password will be returned) and never shows a password; the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Any other local account, service accounts (such as replication or rsync users) included, can have its password reset, SSH password login turned on or shell changed. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
+			Description: "Change a local user account: full name, email, shell, SMB and SSH password login, locked, password (password_mode 'disabled', 'random' or 'set'; a random password is generated when the call executes and is not returned unless return_password is true, in which case it is returned once as generated_password), primary group and secondary groups (add_groups, remove_groups). Refused for root, admin, truenas_admin and other built-in accounts, the account this server signs in as, directory service users, and users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel). Never changes sudo, roles, the uid or the username; built-in and administrative groups, and groups with roles or sudo, are refused in group, add_groups and remove_groups. Another user's personal group (a group whose name matches the sole user with it as primary group) is refused in group and add_groups; shared groups that are other users' primary group are allowed with a preview warning, and leaving any group with remove_groups is allowed. home can only be set for a user without a home directory, and creates a new directory home/<username>; moving an existing home directory is refused. The preview shows each change with its current value (including whether a random password will be returned) and never shows a password; the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Any other local account, service accounts (such as replication or rsync users) included, can have its password reset, SSH password login turned on or shell changed. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -282,7 +282,7 @@ func (r *Registry) registerAccountActionTools() {
 	r.tools["update_group"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "update_group",
-			Description: "Change a local group: its SMB flag and its members (add_members, remove_members). Refused for built-in groups, administrative groups (such as builtin_administrators, wheel or root), groups with TrueNAS roles or sudo, and directory service groups. Never changes sudo, roles, the gid or the name. Members added or removed must be local users; root, admin, truenas_admin and other built-in accounts, the account this server signs in as, and users with roles or sudo are refused. Adding a member to a group that is another user's primary group (such as the group created with that user) is refused. The preview shows each change with the current members; the confirmation is bound to the group's current settings and members, so a change after the preview needs a new one.",
+			Description: "Change a local group: its SMB flag and its members (add_members, remove_members). Refused for built-in groups, administrative groups (such as builtin_administrators, wheel or root), groups with TrueNAS roles or sudo, and directory service groups. Never changes sudo, roles, the gid or the name. Members added or removed must be local users; root, admin, truenas_admin and other built-in accounts, the account this server signs in as, and users with roles or sudo are refused. Adding a member to another user's personal group (a group whose name matches the sole user with it as primary group) is refused; shared groups that are other users' primary group are allowed with a preview warning. Removing a user whose primary group is this group is refused because membership comes from the user's primary group; change it with update_user first. The preview shows each change with the current members; the confirmation is bound to the group's current settings and members, so a change after the preview needs a new one.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -621,16 +621,33 @@ func primaryGroupOwners(ctx context.Context, client *truenas.Client, ids []int) 
 // ---- refusal rules ----
 
 // personalGroupRefusal says why username may not be added to g, or "":
-// g is the primary group of another user (such as the group created with
-// that user), and membership would give username that user's group file
-// access.
+// g is another user's personal group (the sole user whose primary group it
+// is has the same username as the group), and membership would give username
+// that user's group file access. Shared groups that are other users' primary
+// group are allowed with a warning from sharedPrimaryGroupWarning.
 func personalGroupRefusal(g groupInfo, owners []string, username string) string {
-	for _, o := range owners {
-		if o != username {
-			return fmt.Sprintf("group '%s' is the primary group of user '%s'; these tools never add another account to a user's personal group, since that grants its file access (change it in the TrueNAS web UI)", g.Name, o)
-		}
+	if len(owners) == 1 && owners[0] == g.Name && owners[0] != username {
+		return fmt.Sprintf("group '%s' is the primary group of user '%s'; these tools never add another account to a user's personal group, since that grants its file access (change it in the TrueNAS web UI)", g.Name, owners[0])
 	}
 	return ""
+}
+
+// sharedPrimaryGroupWarning returns a warning when g is the primary group of
+// other local user(s) without being a single-user personal group, or "".
+func sharedPrimaryGroupWarning(g groupInfo, owners []string, username string) string {
+	if personalGroupRefusal(g, owners, username) != "" {
+		return ""
+	}
+	var others []string
+	for _, o := range owners {
+		if o != username {
+			others = append(others, o)
+		}
+	}
+	if len(others) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Group '%s' is the primary group of %s; membership grants access to files owned by that group", g.Name, strings.Join(others, ", "))
 }
 
 // privilegedGroupReason says why g is an administrative group, or "".
@@ -1066,6 +1083,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 	}
 	groupBinds := map[string]interface{}{}
 	groupNames := map[int]string{}
+	var sharedPrimaryWarnings []string
 	primaryText := fmt.Sprintf("new group '%s'", username)
 	if hasGroup {
 		g, ok := groups[groupName]
@@ -1077,6 +1095,8 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 		}
 		if why := personalGroupRefusal(g, owners[g.ID], username); why != "" {
 			blocked = append(blocked, why)
+		} else if warn := sharedPrimaryGroupWarning(g, owners[g.ID], username); warn != "" {
+			sharedPrimaryWarnings = append(sharedPrimaryWarnings, warn)
 		}
 		payload["group"] = g.ID
 		payload["group_create"] = false
@@ -1106,6 +1126,8 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 		}
 		if why := personalGroupRefusal(g, owners[g.ID], username); why != "" {
 			blocked = append(blocked, why)
+		} else if warn := sharedPrimaryGroupWarning(g, owners[g.ID], username); warn != "" {
+			sharedPrimaryWarnings = append(sharedPrimaryWarnings, warn)
 		}
 		secondary = append(secondary, g.ID)
 		secondaryText = append(secondaryText, name)
@@ -1187,6 +1209,7 @@ func planCreateUser(ctx context.Context, client *truenas.Client, args map[string
 	if mode == passwordDisabled {
 		warnings = append(warnings, "Password login is disabled: the user cannot sign in with a password until one is set with update_user")
 	}
+	warnings = append(warnings, sharedPrimaryWarnings...)
 
 	return &writePlan{
 		Tool:         "create_user",
@@ -1460,6 +1483,7 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 	}
 
 	groupBinds := map[string]interface{}{}
+	var notes []string
 	if hasGroup {
 		g := named[groupName]
 		if why := groupChangeRefusal(g); why != "" {
@@ -1469,6 +1493,8 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 		if g.ID != u.PrimaryGroupID {
 			if why := personalGroupRefusal(g, owners[g.ID], username); why != "" {
 				blocked = append(blocked, why)
+			} else if warn := sharedPrimaryGroupWarning(g, owners[g.ID], username); warn != "" {
+				notes = append(notes, warn)
 			}
 			payload["group"] = g.ID
 			change("primary_group", groupNames[u.PrimaryGroupID], g.Name)
@@ -1479,7 +1505,6 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 	for _, id := range u.Groups {
 		member[id] = true
 	}
-	var notes []string
 	for _, name := range addGroups {
 		g := named[name]
 		if why := groupChangeRefusal(g); why != "" {
@@ -1494,6 +1519,8 @@ func planUpdateUser(ctx context.Context, client *truenas.Client, args map[string
 		default:
 			if why := personalGroupRefusal(g, owners[g.ID], username); why != "" {
 				blocked = append(blocked, why)
+			} else if warn := sharedPrimaryGroupWarning(g, owners[g.ID], username); warn != "" {
+				notes = append(notes, warn)
 			}
 			newGroups = append(newGroups, g.ID)
 			member[g.ID] = true
@@ -1941,6 +1968,7 @@ func planUpdateGroup(ctx context.Context, client *truenas.Client, args map[strin
 	}
 	newUsers := append([]int{}, g.Users...)
 	var changes, notes []string
+	var addedNew []string
 	userBinds := map[string]interface{}{}
 	for _, n := range addMembers {
 		u := users[n]
@@ -1956,9 +1984,19 @@ func planUpdateGroup(ctx context.Context, client *truenas.Client, args map[strin
 		if why := personalGroupRefusal(g, owners[g.ID], n); why != "" {
 			blocked = append(blocked, why)
 		}
+		addedNew = append(addedNew, n)
 		newUsers = append(newUsers, u.ID)
 		member[u.ID] = true
 		changes = append(changes, "add member: "+n)
+	}
+	if len(addedNew) > 0 {
+		exclude := ""
+		if len(addedNew) == 1 {
+			exclude = addedNew[0]
+		}
+		if warn := sharedPrimaryGroupWarning(g, owners[g.ID], exclude); warn != "" {
+			notes = append(notes, warn)
+		}
 	}
 	for _, n := range removeMembers {
 		u := users[n]
@@ -1966,6 +2004,10 @@ func planUpdateGroup(ctx context.Context, client *truenas.Client, args map[strin
 		userBinds[n] = u.bind()
 		if why := userChangeRefusal(u, apiUser, memberGroups); why != "" {
 			blocked = append(blocked, why)
+		}
+		if u.PrimaryGroupID == g.ID {
+			blocked = append(blocked, fmt.Sprintf("cannot remove user '%s' from '%s' because it is their primary group (membership comes from the user's primary group); change the primary group of '%s' with update_user first", n, g.Name, n))
+			continue
 		}
 		if !member[u.ID] {
 			notes = append(notes, fmt.Sprintf("'%s' is not a member", n))
