@@ -247,7 +247,7 @@ func TestWriteToolsMatchExpectedList(t *testing.T) {
 		"start_app": Write, "refresh_directory_cache": Write,
 		"create_dataset": Destructive, "create_pool": Destructive, "create_smb_share": Write, "create_nfs_share": Write,
 		"create_scrub_schedule": Write, "run_scrub": Write, "dismiss_alert": Write, "restore_alert": Write,
-		"create_snapshot": Destructive, "clone_snapshot": Write, "hold_snapshot": Write, "release_snapshot": Destructive,
+		"create_snapshot": Write, "clone_snapshot": Write, "hold_snapshot": Write, "release_snapshot": Destructive,
 		"rollback_snapshot": Destructive, "delete_snapshot": Destructive,
 		"control_service": Destructive, "set_service_enabled": Write,
 		"update_network_config": Destructive, "update_network_interface": Destructive,
@@ -276,8 +276,8 @@ func TestWriteToolsMatchExpectedList(t *testing.T) {
 			destructive++
 		}
 	}
-	if destructive != 47 {
-		t.Errorf("%d destructive tools, want 47; update docs/safety.md and docs/full-features.md too", destructive)
+	if destructive != 46 {
+		t.Errorf("%d destructive tools, want 46; update docs/safety.md and docs/full-features.md too", destructive)
 	}
 	for name, s := range toolSafety {
 		if s.Overwrites {
@@ -468,7 +468,7 @@ func TestAnnotationsPresent(t *testing.T) {
 			t.Errorf("%s annotations %+v do not match %v", tool.Name, *a, s.Access)
 		}
 		props := tool.InputSchema["properties"].(map[string]interface{})
-		if _, ok := props["confirmation_token"]; ok != (s.Access == Destructive) {
+		if _, ok := props["confirmation_token"]; ok != (s.Access == Destructive || confirmWhen[tool.Name] != nil) {
 			t.Errorf("%s: confirmation_token parameter present=%v", tool.Name, ok)
 		}
 		if _, ok := props["confirm"]; ok {

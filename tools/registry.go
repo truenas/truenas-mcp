@@ -262,11 +262,11 @@ func (r *Registry) CallTool(ctx context.Context, name string, args map[string]in
 	if err := r.checkVersion(ctx, name); err != nil {
 		return "", err
 	}
-	if destructive {
+	if needsConfirmation(name, args) {
 		return r.callDestructive(ctx, name, tool, args, legacyConfirm)
 	}
 
-	return tool.Handler(ctx, r.client, args)
+	return tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
 }
 
 // withoutKeys returns a copy of args without the named keys.

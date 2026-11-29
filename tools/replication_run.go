@@ -88,7 +88,7 @@ func (r *Registry) registerReplicationRunTools() {
 	r.tools["create_snapshot"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "create_snapshot",
-			Description: "Create a ZFS snapshot of a dataset now, for example before changing it. Returns the resulting snapshot name and, for a recursive snapshot, the datasets it was taken on. No retention applies unless the name matches a periodic snapshot task's naming schema; the preview warns about that, about replications that may ship it, and about replication targets. Refused if a snapshot with that name already exists on any dataset it would cover. Use dry_run to preview.",
+			Description: "Create a ZFS snapshot of a dataset now, for example before changing it. Returns the resulting snapshot name and, for a recursive snapshot, the datasets it was taken on. No retention applies unless the name matches a periodic snapshot task's naming schema; the preview warns about that, about replications that may ship it, and about replication targets. Refused if a snapshot with that name already exists on any dataset it would cover. A snapshot of one dataset runs directly; recursive=true needs confirmation: without a confirmation_token it returns a preview and a token bound to the covered datasets and creates nothing. Use dry_run to preview.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -102,7 +102,7 @@ func (r *Registry) registerReplicationRunTools() {
 					},
 					"recursive": map[string]interface{}{
 						"type":        "boolean",
-						"description": "Optional: Also snapshot every child dataset, atomically (default: false)",
+						"description": "Optional: Also snapshot every child dataset, atomically (default: false); needs confirmation",
 						"default":     false,
 					},
 					"dry_run": dryRunSchema("Optional: Preview without creating (default: false)"),

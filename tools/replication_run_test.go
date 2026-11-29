@@ -488,6 +488,12 @@ func TestCreateSnapshot(t *testing.T) {
 		t.Errorf("response = %v", resp)
 	}
 
+	// A snapshot of one dataset runs directly, without a token.
+	resp = callTool(t, r, "create_snapshot", map[string]interface{}{"dataset": "tank/other", "name": "single"})
+	if resp["snapshot"] != "tank/other@single" || resp["created"] != true || len(fake.called("pool.snapshot.create")) != 2 {
+		t.Errorf("non-recursive create_snapshot = %v", resp)
+	}
+
 	// New child dataset appearing between preview and confirm rejects the token.
 	datasets2 := []string{"tank", "tank/data", "tank/data/a"}
 	snaps2 := []map[string]interface{}{}
@@ -519,7 +525,30 @@ func TestCreateSnapshot(t *testing.T) {
 			t.Errorf("%v: err = %v, want %q", tc.args, err, tc.want)
 		}
 	}
-	if n := len(fake.called("pool.snapshot.create")); n != 1 {
+	if n := len(fake.called("pool.snapshot.create")); n != 2 { // the recursive and the single-dataset create above
 		t.Errorf("refused creates still called pool.snapshot.create: %d calls", n)
+	}
+}
+
+// Under --require-human-confirm, a snapshot of one dataset still runs on a
+// client without elicitation; a recursive one is refused.
+func TestCreateSnapshotRecursiveOnlyNeedsConfirmation(t *testing.T) {
+	datasets := []string{"tank", "tank/data", "tank/data/a"}
+	snaps := []map[string]interface{}{}
+	r, fake, _ := newRunRegistry(t, nil, nil, datasets, &snaps, &runFake{})
+	if err := r.SetPolicy(Policy{RequireHumanConfirm: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CallTool(t.Context(), "create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "one", "recursive": false}); err != nil {
+		t.Fatalf("non-recursive: %v", err)
+	}
+	if n := len(fake.called("pool.snapshot.create")); n != 1 {
+		t.Fatalf("pool.snapshot.create calls = %d, want 1", n)
+	}
+	if _, err := r.CallTool(t.Context(), "create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "all", "recursive": true}); err == nil {
+		t.Error("recursive create_snapshot ran under --require-human-confirm without elicitation")
+	}
+	if n := len(fake.called("pool.snapshot.create")); n != 1 {
+		t.Errorf("pool.snapshot.create calls = %d after the refused recursive call, want 1", n)
 	}
 }

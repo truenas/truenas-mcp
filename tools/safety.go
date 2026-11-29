@@ -107,10 +107,9 @@ var toolSafety = map[string]Safety{
 	"create_pool":     {Access: Destructive},
 	"query_datasets":  {Access: Read},
 	"query_snapshots": {Access: Read},
-	// Creating a snapshot holds the blocks it references until deleted, and
-	// recursive snapshots cover every child dataset; it executes only after
-	// confirmation bound to the covered datasets.
-	"create_snapshot":   {Access: Destructive},
+	// Creating a snapshot only adds data, but a recursive one covers every
+	// child dataset, so recursive=true needs confirmation (confirmWhen).
+	"create_snapshot":   {Access: Write},
 	"clone_snapshot":    {Access: Write},
 	"hold_snapshot":     {Access: Write, Idempotent: true},
 	"release_snapshot":  {Access: Destructive},
@@ -252,6 +251,29 @@ var readOnlyDryRunTools = map[string]bool{
 
 // destructiveNote is appended to the description of every destructive tool.
 const destructiveNote = " **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token."
+
+// confirmWhen lists write tools that need the destructive confirmation flow
+// only for some arguments. They stay Write in toolSafety (no
+// destructiveHint), declare confirmation_token, and CallTool routes a call
+// for which the function returns true through callDestructive.
+var confirmWhen = map[string]func(args map[string]interface{}) bool{
+	// A recursive snapshot covers every child dataset, bound in the token.
+	"create_snapshot": func(args map[string]interface{}) bool {
+		recursive, _ := args["recursive"].(bool)
+		return recursive
+	},
+}
+
+// needsConfirmation reports whether this call of a tool executes only after
+// confirmation: every destructive tool, and confirmWhen tools for the
+// arguments that need it.
+func needsConfirmation(name string, args map[string]interface{}) bool {
+	if safetyOf(name).Access == Destructive {
+		return true
+	}
+	when, ok := confirmWhen[name]
+	return ok && when(args)
+}
 
 // safetyOf returns a tool's classification, failing closed for tools that
 // are missing from the table.
@@ -419,6 +441,13 @@ func (r *Registry) applySafety() {
 			DestructiveHint: s.Access == Destructive || s.Overwrites,
 			IdempotentHint:  s.Access == Read || s.Idempotent,
 			OpenWorldHint:   s.OpenWorld,
+		}
+		if _, ok := confirmWhen[name]; ok {
+			props, _ := tool.Definition.InputSchema["properties"].(map[string]interface{})
+			props["confirmation_token"] = map[string]interface{}{
+				"type":        "string",
+				"description": "Required to execute a call that needs confirmation (see the description). Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
+			}
 		}
 		if s.Access == Destructive {
 			props, _ := tool.Definition.InputSchema["properties"].(map[string]interface{})
