@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -379,12 +380,15 @@ func callParams(t *testing.T, fake *fakeMiddleware, method string) [][]interface
 func withFastProbe(t *testing.T) {
 	t.Helper()
 	b, i, to, mb, ri, rd := networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget, rollbackProbeInterval, rollbackProbeDeadline
+	wc, rm := dropWaitCap, dropReplyMargin
 	networkProbeBudget, networkProbeInterval, networkProbeTimeout = 400*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond
 	migrationProbeBudget = 200 * time.Millisecond
 	rollbackProbeInterval = 100 * time.Millisecond
 	rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(300 * time.Millisecond) }
+	dropReplyMargin = 100 * time.Millisecond
 	t.Cleanup(func() {
 		networkProbeBudget, networkProbeInterval, networkProbeTimeout, migrationProbeBudget, rollbackProbeInterval, rollbackProbeDeadline = b, i, to, mb, ri, rd
+		dropWaitCap, dropReplyMargin = wc, rm
 	})
 }
 
@@ -2758,7 +2762,7 @@ func TestNetworkInterfaceConnectionDropUntilRollbackReportsRolledBack(t *testing
 			t.Fatalf("expected rolled_back after rollback recovery, got: %v", body)
 		}
 		msg, _ := body["message"].(string)
-		for _, want := range []string{"rolled the change back", "retry", "two commits"} {
+		for _, want := range []string{"rolled back (automatically by the check-in timeout, or manually", "retry", "two commits"} {
 			if !strings.Contains(msg, want) {
 				t.Errorf("rolled_back message missing %q:\n%s", want, msg)
 			}
@@ -2811,4 +2815,369 @@ func TestNetworkInterfaceConnectionDropUntilRollbackReportsRolledBack(t *testing
 			t.Errorf("slow probing ignored context cancellation (took %v)", elapsed)
 		}
 	})
+}
+
+// dropAndRefuseCommit closes the connection when interface.commit reaches
+// the fake (the commit runs, its reply is lost) and keeps refusing new
+// connections until refuse is cleared. dropped is closed on the drop.
+func dropAndRefuseCommit(fake *fakeMiddleware) (dropped chan struct{}) {
+	dropped = make(chan struct{})
+	var once sync.Once
+	fake.drop = func(method string) bool {
+		hit := false
+		if method == "interface.commit" {
+			once.Do(func() {
+				fake.refuse.Store(true)
+				close(dropped)
+				hit = true
+			})
+		}
+		return hit
+	}
+	return dropped
+}
+
+// afterDrop runs fn once delay has passed after dropped is closed. The
+// returned wait blocks until the goroutine is done.
+func afterDrop(t *testing.T, dropped <-chan struct{}, delay time.Duration, fn func()) (wait func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-dropped:
+		case <-t.Context().Done():
+			return
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-t.Context().Done():
+			return
+		}
+		fn()
+	}()
+	return func() { <-done }
+}
+
+func TestNetworkInterfaceDropWaitIsCapped(t *testing.T) {
+	t.Run("cap reached before rollback_at returns connection_lost with outcome pending", func(t *testing.T) {
+		withFastProbe(t)
+		// The rollback window ends far beyond the cap.
+		rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(time.Minute) }
+		dropWaitCap = 900 * time.Millisecond
+
+		r, _, fake := netRegistry(t)
+		dropAndRefuseCommit(fake)
+		args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+		approved := approve(t, r, "update_network_interface", args)
+
+		start := time.Now()
+		_, err := r.CallTool(t.Context(), "update_network_interface", approved)
+		elapsed := time.Since(start)
+		body := replyBody(t, err)
+		if body["status"] != "connection_lost" || body["executed"] != "unknown" || body["outcome_pending"] != true || body["rollback_at"] == nil {
+			t.Fatalf("expected connection_lost with outcome_pending and rollback_at, got: %v", body)
+		}
+		msg, _ := body["message"].(string)
+		for _, want := range []string{"outcome is not known yet", "rollback_at", "get_pending_network_changes", "reconnect"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("capped message missing %q:\n%s", want, msg)
+			}
+		}
+		if ra, _ := body["rollback_at"].(string); !strings.Contains(msg, ra) {
+			t.Errorf("message does not name rollback_at %q:\n%s", ra, msg)
+		}
+		// The cap is counted from the commit; allow scheduling slack but
+		// not a wait until the rollback window ends.
+		if elapsed < dropWaitCap-100*time.Millisecond || elapsed > dropWaitCap+time.Second {
+			t.Errorf("call blocked %v, want about dropWaitCap (%v)", elapsed, dropWaitCap)
+		}
+		if c := r.netChangeCopy(); c == nil || c.Outcome != "connection_lost" {
+			t.Errorf("last change = %+v, want outcome connection_lost", c)
+		}
+	})
+
+	t.Run("cap not reached keeps the plain connection_lost reply", func(t *testing.T) {
+		withFastProbe(t)
+		rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(300 * time.Millisecond) }
+		dropWaitCap = time.Minute
+
+		r, _, fake := netRegistry(t)
+		dropAndRefuseCommit(fake)
+		args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+		_, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		body := replyBody(t, err)
+		if body["status"] != "connection_lost" || body["rollback_at"] == nil {
+			t.Fatalf("expected connection_lost, got: %v", body)
+		}
+		if _, ok := body["outcome_pending"]; ok {
+			t.Errorf("outcome_pending set although the full window was probed: %v", body)
+		}
+	})
+
+	t.Run("default cap stays under a 60-second client timeout", func(t *testing.T) {
+		if dropWaitCap <= 0 || dropWaitCap > 55*time.Second {
+			t.Errorf("dropWaitCap = %v, want positive and well under 60s", dropWaitCap)
+		}
+		if dropReplyMargin < networkProbeTimeout {
+			t.Errorf("dropReplyMargin = %v, want at least one probe timeout (%v)", dropReplyMargin, networkProbeTimeout)
+		}
+	})
+
+	t.Run("dropWaitDeadline takes the earliest of window, cap and context", func(t *testing.T) {
+		start := time.Now()
+		far := start.Add(time.Hour)
+		if got, want := dropWaitDeadline(context.Background(), start, far), start.Add(dropWaitCap); !got.Equal(want) {
+			t.Errorf("no ctx deadline: got %v, want cap %v", got, want)
+		}
+		near := start.Add(time.Second)
+		if got := dropWaitDeadline(context.Background(), start, near); !got.Equal(near) {
+			t.Errorf("window before cap: got %v, want %v", got, near)
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), start.Add(20*time.Second))
+		defer cancel()
+		if got, want := dropWaitDeadline(ctx, start, far), start.Add(20*time.Second-dropReplyMargin); !got.Equal(want) {
+			t.Errorf("ctx deadline: got %v, want %v", got, want)
+		}
+	})
+}
+
+func TestNetworkInterfaceDropWaitBoundedByContextDeadline(t *testing.T) {
+	withFastProbe(t)
+	rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(time.Minute) }
+	dropWaitCap = time.Minute
+	dropReplyMargin = 300 * time.Millisecond
+
+	r, _, fake := netRegistry(t)
+	dropAndRefuseCommit(fake)
+	args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+	approved := approve(t, r, "update_network_interface", args)
+	ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+	defer cancel()
+
+	_, err := r.CallTool(ctx, "update_network_interface", approved)
+	if ctx.Err() != nil {
+		t.Fatalf("probing ran into the call deadline instead of stopping before it (err %v)", err)
+	}
+	body := replyBody(t, err)
+	if body["status"] != "connection_lost" || body["outcome_pending"] != true || body["rollback_at"] == nil {
+		t.Fatalf("expected connection_lost with outcome_pending before the deadline, got: %v", body)
+	}
+	if dl, _ := ctx.Deadline(); time.Until(dl) < dropReplyMargin/3 {
+		t.Errorf("reply left only %v before the call deadline", time.Until(dl))
+	}
+}
+
+// A drop that recovers after the fast budget, within the cap, and finds the
+// change gone reports what the saved config shows: rolled_back when the
+// previous config is back, checked_in when the change was kept elsewhere.
+func TestNetworkInterfaceDropOutcomeWithinCap(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resolve  func(sim *netSim)
+		status   string
+		executed interface{}
+	}{
+		{"rolled back during the drop", func(sim *netSim) { sim.expire() }, "rolled_back", false},
+		{"checked in elsewhere during the drop", func(sim *netSim) {
+			sim.mu.Lock()
+			sim.timer, sim.saved = 0, nil
+			sim.mu.Unlock()
+		}, "checked_in", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastProbe(t)
+			rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(time.Minute) }
+			dropWaitCap = 3 * time.Second
+
+			r, sim, fake := netRegistry(t)
+			dropped := dropAndRefuseCommit(fake)
+			wait := afterDrop(t, dropped, networkProbeBudget+150*time.Millisecond, func() {
+				tc.resolve(sim)
+				fake.refuse.Store(false)
+			})
+			defer wait()
+
+			args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+			start := time.Now()
+			_, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+			if elapsed := time.Since(start); elapsed > dropWaitCap {
+				t.Errorf("call took %v, over the cap %v", elapsed, dropWaitCap)
+			}
+			body := replyBody(t, err)
+			if body["status"] != tc.status || body["executed"] != tc.executed || body["reconnected"] != true {
+				t.Fatalf("got %v, want status %s executed %v", body, tc.status, tc.executed)
+			}
+			if c := r.netChangeCopy(); c == nil || c.Outcome != tc.status {
+				t.Errorf("last change = %+v, want outcome %s", c, tc.status)
+			}
+			msg, _ := body["message"].(string)
+			if tc.status == "rolled_back" && strings.Contains(msg, "automatically rolled") {
+				t.Errorf("rolled_back message should not claim an automatic rollback:\n%s", msg)
+			}
+		})
+	}
+}
+
+// After a slow reconnect the commit may still be applying. The wait for the
+// check-in timer must use the slow deadline, not the spent fast one.
+func TestNetworkInterfaceSlowReconnectWaitsForTimer(t *testing.T) {
+	withFastProbe(t)
+	rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(3 * time.Second) }
+
+	r, sim, fake := netRegistry(t)
+	sim.armAfter = 4
+	dropped := dropAndRefuseCommit(fake)
+	wait := afterDrop(t, dropped, networkProbeBudget+150*time.Millisecond, func() { fake.refuse.Store(false) })
+	defer wait()
+
+	args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+	out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+	if err != nil {
+		t.Fatalf("expected awaiting_checkin after the timer armed, got: %v", err)
+	}
+	if m := decode(t, out); m["status"] != "awaiting_checkin" || m["reconnected"] != true {
+		t.Errorf("after slow reconnect: %s", out)
+	}
+	if n := len(fake.called("interface.rollback")); n != 0 {
+		t.Errorf("interface.rollback sent %d times while the commit was applying", n)
+	}
+}
+
+func testAlias(t *testing.T, cidr string) ifaceAlias {
+	t.Helper()
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typ := "INET"
+	if p.Addr().Is6() {
+		typ = "INET6"
+	}
+	return ifaceAlias{Type: typ, Address: p.Addr().String(), Netmask: p.Bits()}
+}
+
+func testAliases(t *testing.T, cidrs ...string) []ifaceAlias {
+	t.Helper()
+	out := []ifaceAlias{}
+	for _, c := range cidrs {
+		out = append(out, testAlias(t, c))
+	}
+	return out
+}
+
+func TestAppliedIPv4Remains(t *testing.T) {
+	a := func(c string) ifaceAlias { return testAlias(t, c) }
+	as := func(c ...string) []ifaceAlias { return testAliases(t, c...) }
+	for _, tc := range []struct {
+		name                   string
+		alias                  string
+		next, applied, current []ifaceAlias
+		dhcp                   bool
+		want                   bool
+	}{
+		{"kept with the same prefix", "192.0.2.10/24", as("192.0.2.10/24"), as("192.0.2.10/24"), as("192.0.2.10/24"), false, true},
+		{"kept with a changed netmask", "192.0.2.10/24", as("192.0.2.10/25"), as("192.0.2.10/24"), as("192.0.2.10/24"), false, false},
+		{"removed", "192.0.2.10/24", as("192.0.2.32/24"), as("192.0.2.10/24", "192.0.2.32/24"), as("192.0.2.10/24", "192.0.2.32/24"), false, false},
+		{"applied-only without DHCP", "192.0.2.50/24", as("192.0.2.10/24"), as("192.0.2.10/24", "192.0.2.50/24"), as("192.0.2.10/24"), false, false},
+		{"applied-only lease with DHCP", "192.0.2.50/24", as("192.0.2.9/24", "192.0.2.10/24"), as("192.0.2.10/24", "192.0.2.50/24"), as("192.0.2.10/24"), true, true},
+		{"first alias skipped under DHCP", "192.0.2.10/24", as("192.0.2.10/24"), as("192.0.2.10/24"), as("192.0.2.10/24"), true, false},
+		{"IPv6 never counts", "2001:db8::10/64", as("2001:db8::10/64"), as("2001:db8::10/64"), as("2001:db8::10/64"), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := appliedIPv4Remains(a(tc.alias), tc.next, tc.applied, tc.current, tc.dhcp); got != tc.want {
+				t.Errorf("appliedIPv4Remains(%s) = %v, want %v", tc.alias, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrimaryIPv4RemovalRisks(t *testing.T) {
+	as := func(c ...string) []ifaceAlias { return testAliases(t, c...) }
+	type want struct {
+		primary, subnet string
+		remaining       []string
+		connected       string
+	}
+	for _, tc := range []struct {
+		name                   string
+		applied, next, current []ifaceAlias
+		dhcp                   bool
+		local                  string
+		want                   []want
+	}{
+		{
+			name:    "primary removed, secondary stays",
+			applied: as("192.0.2.10/24", "192.0.2.32/24"), current: as("192.0.2.10/24", "192.0.2.32/24"),
+			next: as("192.0.2.32/24"), local: "192.0.2.32",
+			want: []want{{"192.0.2.10/24", "192.0.2.0/24", []string{"192.0.2.32/24"}, "192.0.2.32/24"}},
+		},
+		{
+			name:    "secondary removed, primary stays",
+			applied: as("192.0.2.10/24", "192.0.2.32/24"), current: as("192.0.2.10/24", "192.0.2.32/24"),
+			next: as("192.0.2.10/24"),
+		},
+		{
+			name:    "primary and secondary both stay",
+			applied: as("192.0.2.10/24", "192.0.2.32/24", "198.51.100.1/24"), current: as("192.0.2.10/24", "192.0.2.32/24", "198.51.100.1/24"),
+			next: as("192.0.2.10/24", "192.0.2.32/24"), local: "192.0.2.32",
+		},
+		{
+			name:    "primary removed and no secondary remains",
+			applied: as("192.0.2.10/24", "192.0.2.32/24"), current: as("192.0.2.10/24", "192.0.2.32/24"),
+			next: as("198.51.100.1/24"),
+		},
+		{
+			name:    "kernel order, not saved order, decides the primary",
+			applied: as("192.0.2.32/24", "192.0.2.10/24"), current: as("192.0.2.10/24", "192.0.2.32/24"),
+			next: as("192.0.2.10/24"),
+			want: []want{{"192.0.2.32/24", "192.0.2.0/24", []string{"192.0.2.10/24"}, ""}},
+		},
+		{
+			name:    "different /25 subnets inside one /24 are separate",
+			applied: as("192.0.2.10/25", "192.0.2.200/25"), current: as("192.0.2.10/25", "192.0.2.200/25"),
+			next: as("192.0.2.200/25"),
+		},
+		{
+			name:    "one /16 subnet groups addresses across /24 boundaries",
+			applied: as("10.1.1.1/16", "10.1.2.1/16"), current: as("10.1.1.1/16", "10.1.2.1/16"),
+			next: as("10.1.2.1/16"),
+			want: []want{{"10.1.1.1/16", "10.1.0.0/16", []string{"10.1.2.1/16"}, ""}},
+		},
+		{
+			name:    "primary netmask change counts as removal",
+			applied: as("192.0.2.10/24", "192.0.2.32/24"), current: as("192.0.2.10/24", "192.0.2.32/24"),
+			next: as("192.0.2.10/25", "192.0.2.32/24"),
+			want: []want{{"192.0.2.10/24", "192.0.2.0/24", []string{"192.0.2.32/24"}, ""}},
+		},
+		{
+			name:    "applied-only secondary does not count as remaining without DHCP",
+			applied: as("192.0.2.10/24", "192.0.2.50/24"), current: as("192.0.2.10/24"),
+			next: as("198.51.100.1/24"),
+		},
+		{
+			name:    "IPv6 primary removal is ignored",
+			applied: as("2001:db8::10/64", "2001:db8::20/64"), current: as("2001:db8::10/64", "2001:db8::20/64"),
+			next: as("2001:db8::20/64"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var local netip.Addr
+			if tc.local != "" {
+				local = netip.MustParseAddr(tc.local)
+			}
+			got := primaryIPv4RemovalRisks(tc.applied, tc.next, tc.current, tc.dhcp, local)
+			if len(got) != len(tc.want) {
+				t.Fatalf("risks = %+v, want %d", got, len(tc.want))
+			}
+			for i, w := range tc.want {
+				g := got[i]
+				if g.primary.String() != w.primary || g.subnet.String() != w.subnet || strings.Join(g.remaining, ",") != strings.Join(w.remaining, ",") || g.connectedAddr != w.connected {
+					t.Errorf("risk %d = %+v, want %+v", i, g, w)
+				}
+			}
+		})
+	}
 }

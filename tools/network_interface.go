@@ -59,6 +59,15 @@ var (
 	rollbackProbeDeadline = func(rollbackAt time.Time) time.Time {
 		return rollbackAt.Add(checkinGrace)
 	}
+	// dropWaitCap caps how long update_network_interface keeps probing
+	// after a commit dropped the connection, counted from the start of
+	// interface.commit, so the reply arrives before common 60-second
+	// client request timeouts. get_pending_network_changes reports the
+	// outcome afterwards.
+	dropWaitCap = 50 * time.Second
+	// dropReplyMargin is how long before the call context's deadline
+	// probing stops, leaving time to build and deliver the reply.
+	dropReplyMargin = 10 * time.Second
 )
 
 type ifaceAlias struct {
@@ -732,7 +741,7 @@ func (r *Registry) registerNetworkInterfaceTools() {
 				"error is returned instead. Within the check-in window: verify with query_network_interfaces (and, if you can, reach the new address from outside), then call " +
 				"checkin_network_changes to keep the change, or rollback_network_changes to revert at once; doing nothing reverts it. By default, changes that would remove the address this server is connected through are refused; " +
 				"set `migrate_connection: true` to opt in when the new static configuration leaves at least one applied IPv4 address on the same interface, then reconnect to the new address and call `checkin_network_changes` with the returned `checkin_token` (from an instance configured with the same API key) before `rollback_at`. " +
-				"If this server's connection drops unexpectedly during a non-migration commit it reconnects and reports the state, continuing to probe slowly until the rollback window ends so a drop that recovers on automatic rollback reports `rolled_back`; if it still cannot reconnect the reply is `connection_lost` and TrueNAS rolls back on its own. Refused while other interface " +
+				"If this server's connection drops unexpectedly during a non-migration commit it reconnects and reports the state, continuing to probe slowly until the rollback window ends so a drop that recovers on rollback reports `rolled_back`, but for at most about 50 seconds from the commit (and never past the call's deadline); if it still cannot reconnect the reply is `connection_lost` with `rollback_at` (and `outcome_pending` when it stopped early): TrueNAS rolls back on its own, and get_pending_network_changes after `rollback_at` shows the outcome. Refused while other interface " +
 				"changes are pending. Only one change can be pending at a time.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
@@ -1811,6 +1820,7 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 		return "", fmt.Errorf("interface.update failed: %w; %s; nothing was applied", err, discardStaged(ctx, client))
 	}
 
+	commitStart := time.Now()
 	_, commitErr := client.Call(ctx, "interface.commit", commitOpts)
 	committedAt := time.Now().UTC()
 	change := &networkChange{
@@ -1847,14 +1857,14 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	if commitErr != nil {
 		change.Outcome = "connection_lost"
 		r.setNetChange(change)
-		deadline := probeDeadline(timeout)
+		deadline := dropWaitDeadline(ctx, commitStart, probeDeadline(timeout))
 		probeUntil := deadline
 		if migratingConn {
 			// A migrating commit is expected to drop the session for
 			// good. Try the original address briefly anyway: if it still
 			// answers, the change may not have applied, so verify it as
 			// usual instead of handing off an unverified change.
-			probeUntil = migrationProbeDeadline(timeout)
+			probeUntil = dropWaitDeadline(ctx, commitStart, migrationProbeDeadline(timeout))
 		}
 		var reached bool
 		remaining, reached = probeCheckinWaiting(ctx, client, probeUntil)
@@ -1862,12 +1872,17 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 			return r.finishMigrationHandoff(change, key, sysID, newStaticV4, secondsLeft())
 		}
 		slowProbed := false
+		waitCapped := false
 		var slowDeadline time.Time
 		if !reached {
 			// Keep probing slowly until the rollback window plus grace so a
-			// drop that recovers on automatic rollback reports rolled_back
-			// instead of an open-ended connection_lost.
-			slowDeadline = rollbackProbeDeadline(change.RollbackAt)
+			// drop that recovers on rollback reports rolled_back instead of
+			// an open-ended connection_lost, but never past dropWaitCap or
+			// the call's deadline: then get_pending_network_changes reports
+			// the outcome.
+			fullDeadline := rollbackProbeDeadline(change.RollbackAt)
+			slowDeadline = dropWaitDeadline(ctx, commitStart, fullDeadline)
+			waitCapped = slowDeadline.Before(fullDeadline)
 			if ctx.Err() == nil && time.Now().Before(slowDeadline) {
 				slowProbed = true
 				remaining, reached = probeCheckinWaitingSlow(ctx, client, slowDeadline, rollbackProbeInterval)
@@ -1883,6 +1898,16 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 				"message": fmt.Sprintf("The connection to TrueNAS dropped during interface.commit and could not be re-established. If the commit ran, "+
 					"TrueNAS rolls the change back automatically about %d seconds after it (by %s), because this server cannot check it in. "+
 					"After that time, call get_pending_network_changes to confirm the outcome.", timeout, change.RollbackAt.Format(time.RFC3339)),
+			}
+			if waitCapped {
+				waited := int(time.Since(commitStart).Round(time.Second) / time.Second)
+				reply["outcome_pending"] = true
+				reply["waited_seconds"] = waited
+				reply["message"] = fmt.Sprintf("The connection to TrueNAS dropped during interface.commit and was not re-established within %d seconds. "+
+					"This server stopped waiting so this reply arrives before client request timeouts; the outcome is not known yet. "+
+					"If the commit ran, TrueNAS rolls the change back at rollback_at (%s) because this server cannot check it in. "+
+					"After rollback_at, reconnect if needed and call get_pending_network_changes to see the outcome.", waited, change.RollbackAt.Format(time.RFC3339))
+				return "", replyError("connection to TrueNAS lost during interface.commit; outcome pending until rollback_at, see get_pending_network_changes", reply)
 			}
 			return "", replyError("connection to TrueNAS lost during interface.commit; TrueNAS rolls the change back automatically", reply)
 		}
@@ -1914,9 +1939,9 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 				} else if !pending {
 					outcome = resolveOutcome(ctx, client, change)
 					if outcome == "rolled_back" {
-						msg = "The connection to TrueNAS dropped during interface.commit; after reconnecting, TrueNAS had automatically rolled the change back and restored the previous configuration. " +
+						msg = "The connection to TrueNAS dropped during interface.commit; after reconnecting, the change had been rolled back (automatically by the check-in timeout, or manually, for example in the web UI) and the previous configuration is in place. " +
 							"You can retry the change (if removing a subnet's kernel-primary IPv4 address dropped a remaining secondary, retrying after rollback often succeeds, or remove the secondary first or use two commits)."
-						errSummary = "the connection dropped during interface.commit and TrueNAS rolled the change back; the previous configuration was restored"
+						errSummary = "the connection dropped during interface.commit and the change was rolled back; the previous configuration is in place"
 					} else {
 						msg = "The connection dropped during interface.commit. After reconnecting nothing is pending or waiting for check-in (outcome " + outcome + ")."
 						errSummary = "the outcome of interface.commit is " + outcome + " after the connection dropped; see get_pending_network_changes"
@@ -2095,11 +2120,46 @@ func migrationProbeDeadline(timeout int) time.Time {
 	return time.Now().Add(budget)
 }
 
+// dropWaitDeadline bounds d by dropWaitCap counted from commitStart and by
+// the call context's deadline less dropReplyMargin, so probing after a
+// dropped commit always leaves time to deliver an informative reply.
+func dropWaitDeadline(ctx context.Context, commitStart, d time.Time) time.Time {
+	if c := commitStart.Add(dropWaitCap); c.Before(d) {
+		d = c
+	}
+	if h, ok := ctxHardStop(ctx); ok && h.Before(d) {
+		d = h
+	}
+	return d
+}
+
+// ctxHardStop is dropReplyMargin before ctx's deadline, if it has one.
+func ctxHardStop(ctx context.Context) (time.Time, bool) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return time.Time{}, false
+	}
+	return dl.Add(-dropReplyMargin), true
+}
+
+// probeContext limits one probe to networkProbeTimeout, to limit (when not
+// zero) and to the call context's hard stop.
+func probeContext(ctx context.Context, limit time.Time) (context.Context, context.CancelFunc) {
+	d := time.Now().Add(networkProbeTimeout)
+	if !limit.IsZero() && limit.Before(d) {
+		d = limit
+	}
+	if h, ok := ctxHardStop(ctx); ok && h.Before(d) {
+		d = h
+	}
+	return context.WithDeadline(ctx, d)
+}
+
 // probeCheckinWaiting tries to reach TrueNAS again after the connection
 // dropped, until deadline. reached is false when every try failed.
 func probeCheckinWaiting(ctx context.Context, client *truenas.Client, deadline time.Time) (remaining *int, reached bool) {
 	for {
-		pctx, cancel := context.WithTimeout(ctx, networkProbeTimeout)
+		pctx, cancel := probeContext(ctx, deadline)
 		rem, err := interfaceCheckinWaiting(pctx, client)
 		cancel()
 		if err == nil {
@@ -2136,7 +2196,7 @@ func probeCheckinWaitingSlow(ctx context.Context, client *truenas.Client, deadli
 			return nil, false
 		case <-timer.C:
 		}
-		pctx, cancel := context.WithTimeout(ctx, networkProbeTimeout)
+		pctx, cancel := probeContext(ctx, deadline)
 		rem, err := interfaceCheckinWaiting(pctx, client)
 		cancel()
 		if err == nil {
@@ -2151,7 +2211,9 @@ func probeCheckinWaitingSlow(ctx context.Context, client *truenas.Client, deadli
 // no timer appeared; pending and pendErr are from the last read.
 func waitForCheckinTimer(ctx context.Context, client *truenas.Client, deadline time.Time, interval time.Duration) (remaining *int, pending bool, pendErr error) {
 	for {
-		pctx, cancel := context.WithTimeout(ctx, networkProbeTimeout)
+		// Every read gets a full probe timeout (bounded only by the call's
+		// deadline) so a reconnect right at deadline still reads the state.
+		pctx, cancel := probeContext(ctx, time.Time{})
 		pending, pendErr = interfaceHasPendingChanges(pctx, client)
 		if pendErr == nil && pending {
 			if rem, err := interfaceCheckinWaiting(pctx, client); err == nil && rem != nil {
