@@ -23,7 +23,6 @@ var issue111hPlanBackedWriteTools = []string{
 	"create_scrub_schedule",
 	"run_scrub",
 	"install_app",
-	"create_dataset",
 	"create_smb_share",
 	"create_nfs_share",
 }

@@ -124,13 +124,39 @@ func TestGetVMGuestIPsVersionGating(t *testing.T) {
 
 	t.Run("method not found fallback returns friendly error", func(t *testing.T) {
 		for _, tc := range []struct {
-			name    string
-			version string
-			rpcErr  map[string]interface{}
+			name        string
+			version     string
+			rpcErr      map[string]interface{}
+			wantExact   string
+			wantContain string
+			forbid28    bool
 		}{
-			{"jsonrpc -32601 unset version", "", map[string]interface{}{"code": -32601, "message": "Method not found"}},
-			{"method does not exist unset version", "", map[string]interface{}{"code": -32001, "message": "Method does not exist"}},
-			{"jsonrpc -32601 on MASTER build", "27.1.0-MASTER", map[string]interface{}{"code": -32601, "message": "Method not found"}},
+			{
+				name:        "jsonrpc -32601 unset version",
+				version:     "",
+				rpcErr:      map[string]interface{}{"code": -32601, "message": "Method not found"},
+				wantContain: "TrueNAS 28.0 or later",
+			},
+			{
+				name:        "method does not exist unset version",
+				version:     "",
+				rpcErr:      map[string]interface{}{"code": -32001, "message": "Method does not exist"},
+				wantContain: "TrueNAS 28.0 or later",
+			},
+			{
+				name:      "jsonrpc -32601 on MASTER build",
+				version:   "27.1.0-MASTER",
+				rpcErr:    map[string]interface{}{"code": -32601, "message": "Method not found"},
+				wantExact: "vm.get_guest_network_interfaces is not available on this TrueNAS build (27.1.0-MASTER); nothing was executed",
+				forbid28:  true,
+			},
+			{
+				name:      "jsonrpc -32601 on 28.0 release lacking method",
+				version:   "28.0.0",
+				rpcErr:    map[string]interface{}{"code": -32601, "message": "Method not found"},
+				wantExact: "vm.get_guest_network_interfaces is not available on this TrueNAS build (28.0.0); nothing was executed",
+				forbid28:  true,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				r, _ := newVMGuestIPsRegistry(t, tc.version, false, func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
@@ -147,8 +173,14 @@ func TestGetVMGuestIPsVersionGating(t *testing.T) {
 					t.Fatal("expected error for missing middleware method")
 				}
 				msg := err.Error()
-				if !strings.Contains(msg, "TrueNAS 28.0 or later") {
-					t.Errorf("err = %q, want friendly 28.0 version message", msg)
+				if tc.wantExact != "" && msg != tc.wantExact {
+					t.Errorf("err = %q, want %q", msg, tc.wantExact)
+				}
+				if tc.wantContain != "" && !strings.Contains(msg, tc.wantContain) {
+					t.Errorf("err = %q, want substring %q", msg, tc.wantContain)
+				}
+				if tc.forbid28 && strings.Contains(msg, "requires TrueNAS 28.0") {
+					t.Errorf("err = %q, should not claim TrueNAS 28.0 is required when build passed the gate", msg)
 				}
 				if strings.Contains(msg, "API error:") || strings.Contains(msg, "-32601") {
 					t.Errorf("err leaked raw middleware error: %q", msg)
@@ -573,7 +605,7 @@ func TestGetVMGuestIPsErrorMessages(t *testing.T) {
 		{"stopped VM", 1, nil,
 			`VM "stoppedvm" (id 1) is STOPPED; start the VM to read guest network interfaces`},
 		{"method not found by code only", 2, map[string]interface{}{"code": -32601, "message": "no such call"},
-			"get_vm_guest_ips requires TrueNAS 28.0 or later; vm.get_guest_network_interfaces is not available on this TrueNAS release, so nothing was executed"},
+			"vm.get_guest_network_interfaces is not available on this TrueNAS build (28.0.0-MASTER); nothing was executed"},
 		{"VM deleted before the call", 2, map[string]interface{}{"code": -32001, "message": "[ENOENT] Match not found"},
 			`VM "runningvm" (id 2) not found`},
 		{"VM stopped before the call", 2, map[string]interface{}{"code": -32001, "message": "VM 2 is not running"},

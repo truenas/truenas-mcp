@@ -809,16 +809,21 @@ func planInstallApp(ctx context.Context, client *truenas.Client, args map[string
 		version = v
 	}
 
-	schema, err := fetchCatalogAppSchema(ctx, client, catalogApp, train, version)
+	appsNoPool, err := checkAppsPool(ctx, client)
 	if err != nil {
 		return nil, err
 	}
-	datasetPaths, missing, err := checkAppHostPathStorage(ctx, client, schema, values)
+
+	schema, err := fetchCatalogAppSchema(ctx, client, catalogApp, train, version)
 	if err != nil {
-		return nil, fmt.Errorf("storage validation failed: %v", err)
+		return nil, combineAppsPoolErr(appsNoPool, err)
+	}
+	datasetPaths, missing, overlapWarnings, err := checkAppHostPathStorage(ctx, client, schema, values)
+	if err != nil {
+		return nil, combineAppsPoolErr(appsNoPool, fmt.Errorf("storage validation failed: %v", err))
 	}
 	if len(missing) > 0 {
-		return nil, datasetsMustExistError(missing, "installation")
+		return nil, combineAppsPoolErr(appsNoPool, datasetsMustExistError(missing, "installation"))
 	}
 
 	existing, err := client.Call(ctx, "app.query",
@@ -838,7 +843,7 @@ func planInstallApp(ctx context.Context, client *truenas.Client, args map[string
 			continue
 		}
 		if m["name"] == appName || m["id"] == appName {
-			return nil, fmt.Errorf("app instance %q already exists", appName)
+			return nil, combineAppsPoolErr(appsNoPool, fmt.Errorf("app instance %q already exists", appName))
 		}
 	}
 
@@ -889,6 +894,11 @@ func planInstallApp(ctx context.Context, client *truenas.Client, args map[string
 		details["train_note"] = trainNote
 	}
 
+	var blocked []string
+	if appsNoPool != "" {
+		blocked = append(blocked, appsNoPool)
+	}
+
 	return &writePlan{
 		Tool:         "install_app",
 		Method:       appCreateMethod,
@@ -904,9 +914,10 @@ func planInstallApp(ctx context.Context, client *truenas.Client, args map[string
 			Target:      appCreateMethod,
 			Details:     details,
 		}},
-		Warnings: []string{
+		Warnings: append([]string{
 			"App will use host-path volumes (not ix-volumes) as configured.",
-		},
+		}, overlapWarnings...),
+		Blocked: blocked,
 		Requirements: &Requirements{
 			Conditions: []string{
 				"All datasets must exist and be mounted",
@@ -1549,39 +1560,141 @@ func listPoolNames(ctx context.Context, client *truenas.Client) (map[string]bool
 	return names, nil
 }
 
+const appsNoPoolMessage = "Apps has no pool selected; choose one in Apps settings"
+
+// checkAppsPool checks docker.config for a configured Apps pool. It returns
+// appsNoPoolMessage when pool is unset, "" when a pool is selected, or an
+// error if docker.config itself failed.
+func checkAppsPool(ctx context.Context, client *truenas.Client) (string, error) {
+	raw, err := client.Call(ctx, "docker.config")
+	if err != nil {
+		return "", fmt.Errorf("failed to check Apps pool configuration: %w", err)
+	}
+	var cfg map[string]interface{}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", fmt.Errorf("failed to parse Apps pool configuration: %w", err)
+	}
+	if pool, _ := cfg["pool"].(string); strings.TrimSpace(pool) == "" {
+		return appsNoPoolMessage, nil
+	}
+	return "", nil
+}
+
+func combineAppsPoolErr(appsNoPool string, err error) error {
+	if appsNoPool == "" {
+		return err
+	}
+	return fmt.Errorf("%s; %w", appsNoPool, err)
+}
+
+type slotHostPath struct {
+	slot   string
+	path   string
+	isFile bool
+	// unchanged marks an update_app slot whose location matches the current
+	// config; overlaps between two unchanged slots are not reported.
+	unchanged bool
+}
+
+// checkHostPathOverlaps refuses configurations where two storage slots resolve
+// to the same host path, and returns a warning for each directory volume slot
+// nested inside another (the middleware allows nesting). File slots
+// (hostpathfile, or a hostpath that resolved to a file inside an existing
+// dataset) may live inside a directory volume without a warning. Pairs where
+// both slots are unchanged from the current config are skipped. Paths are
+// compared as cleaned strings; symlinks are not resolved.
+func checkHostPathOverlaps(entries []slotHostPath) ([]string, error) {
+	var problems, warnings []string
+	for i := 0; i < len(entries); i++ {
+		a := entries[i]
+		pa := path.Clean(a.path)
+		for j := i + 1; j < len(entries); j++ {
+			b := entries[j]
+			if a.unchanged && b.unchanged {
+				continue
+			}
+			pb := path.Clean(b.path)
+			inner, outer, pi, po := b, a, pb, pa
+			if strings.HasPrefix(pa, pb+"/") {
+				inner, outer, pi, po = a, b, pa, pb
+			}
+			switch {
+			case pa == pb:
+				problems = append(problems, fmt.Sprintf("storage slots %s and %s use the same host path %s; each volume must use its own path", a.slot, b.slot, pa))
+			case !a.isFile && !b.isFile && strings.HasPrefix(pi, po+"/"):
+				warnings = append(warnings, fmt.Sprintf("storage slot %s (%s) is nested inside %s (%s); the app will see the same files through both volumes", inner.slot, pi, outer.slot, po))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("%s", strings.Join(problems, "; "))
+	}
+	return warnings, nil
+}
+
+// effectiveHostPath returns the active host path of a host_path storage entry
+// (acl.path when acl_enable is true, otherwise host_path_config.path).
+func effectiveHostPath(entry map[string]interface{}) (string, bool) {
+	if entry == nil || storageEntryType(entry) != "host_path" {
+		return "", false
+	}
+	cfg, ok := entry["host_path_config"].(map[string]interface{})
+	if !ok {
+		return "", false
+	}
+	if aclEnable, _ := cfg["acl_enable"].(bool); aclEnable {
+		if acl, ok := cfg["acl"].(map[string]interface{}); ok {
+			if p, ok := acl["path"].(string); ok && p != "" {
+				return p, true
+			}
+		}
+		return "", false
+	}
+	if p, ok := cfg["path"].(string); ok && p != "" {
+		return p, true
+	}
+	return "", false
+}
+
 // checkAppHostPathStorage is the storage check for install_app (and its dry
 // run). It requires every schema storage entry to be present as type
-// host_path with a cleaned path under /mnt/<pool>/, then reports which of
-// those datasets are missing. update_app uses prepareUpdateAppStorage.
-func checkAppHostPathStorage(ctx context.Context, client *truenas.Client, schema, values map[string]interface{}) ([]string, []string, error) {
+// host_path with a cleaned path under /mnt/<pool>/, refuses duplicate volume
+// paths across slots (nested ones are returned as warnings), then reports
+// which datasets are missing. update_app uses prepareUpdateAppStorage.
+func checkAppHostPathStorage(ctx context.Context, client *truenas.Client, schema, values map[string]interface{}) ([]string, []string, []string, error) {
 	if values == nil {
-		return nil, nil, fmt.Errorf("values parameter is required")
+		return nil, nil, nil, fmt.Errorf("values parameter is required")
 	}
 	if schema == nil {
-		return nil, nil, fmt.Errorf("app schema is required to enforce host_path storage")
+		return nil, nil, nil, fmt.Errorf("app schema is required to enforce host_path storage")
 	}
 	pools, err := listPoolNames(ctx, client)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	slots, err := collectStorageSlots(schema)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var collected []string
+	var slotPaths []slotHostPath
 	for _, slot := range slots {
-		if err := collectSlotPaths(ctx, client, values, slot, pools, &collected); err != nil {
-			return nil, nil, err
+		if err := collectSlotPaths(ctx, client, values, slot, pools, &collected, &slotPaths); err != nil {
+			return nil, nil, nil, err
 		}
 	}
 	if err := validateStorageRecursive(values, "", pools); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	overlapWarnings, err := checkHostPathOverlaps(slotPaths)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	missing, err := verifyDatasetPathsExist(ctx, client, collected)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return collected, missing, nil
+	return collected, missing, overlapWarnings, nil
 }
 
 type storageLocationChange struct {
@@ -2079,18 +2192,25 @@ func prepareUpdateAppStorage(ctx context.Context, client *truenas.Client, schema
 
 	var changes []storageLocationChange
 	var collected []string
+	var slotPaths []slotHostPath
 	var accessWarnings []string
 	for _, slot := range slots {
 		if !storagePresent && isStorageSectionPath(slot.path) {
 			continue
 		}
-		ch, paths, access, err := inspectUpdateStorageSlot(ctx, client, prepared, current, slot, pools)
+		ch, paths, sPaths, access, err := inspectUpdateStorageSlot(ctx, client, prepared, current, slot, pools)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
 		changes = append(changes, ch...)
 		collected = append(collected, paths...)
+		slotPaths = append(slotPaths, sPaths...)
 		accessWarnings = append(accessWarnings, access...)
+	}
+
+	overlapWarnings, err := checkHostPathOverlaps(slotPaths)
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
 
 	if len(changes) > 0 && !allowStorageChange {
@@ -2102,6 +2222,7 @@ func prepareUpdateAppStorage(ctx context.Context, client *truenas.Client, schema
 		warnings = append(warnings, formatStorageChangeLine(ch))
 	}
 	warnings = append(warnings, accessWarnings...)
+	warnings = append(warnings, overlapWarnings...)
 
 	missing, err := verifyDatasetPathsExist(ctx, client, collected)
 	if err != nil {
@@ -2110,10 +2231,10 @@ func prepareUpdateAppStorage(ctx context.Context, client *truenas.Client, schema
 	return prepared, collected, missing, warnings, nil
 }
 
-func inspectUpdateStorageSlot(ctx context.Context, client *truenas.Client, values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, []string, error) {
+func inspectUpdateStorageSlot(ctx context.Context, client *truenas.Client, values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, []slotHostPath, []string, error) {
 	if slot.kind == "hostpath" || slot.kind == "hostpathfile" || slot.kind == "hostpathdirectory" {
-		ch, paths, err := inspectUpdateHostPathField(ctx, client, values, current, slot, pools)
-		return ch, paths, nil, err
+		ch, paths, sPaths, err := inspectUpdateHostPathField(ctx, client, values, current, slot, pools)
+		return ch, paths, sPaths, nil, err
 	}
 	if slot.list {
 		return inspectUpdateStorageList(values, current, slot, pools)
@@ -2121,27 +2242,28 @@ func inspectUpdateStorageSlot(ctx context.Context, client *truenas.Client, value
 	return inspectUpdateStorageEntry(values, current, slot, pools)
 }
 
-func inspectUpdateHostPathField(ctx context.Context, client *truenas.Client, values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, error) {
+func inspectUpdateHostPathField(ctx context.Context, client *truenas.Client, values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, []slotHostPath, error) {
 	dotted := slot.path
 	if slot.list && !strings.Contains(dotted, "[]") {
 		dotted += "[]"
 	}
 	located, err := iterValuesAt(values, dotted, "")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var changes []storageLocationChange
 	var collected []string
+	var slotPaths []slotHostPath
 	for _, lv := range located {
 		if lv.val == nil {
 			continue
 		}
 		p, ok := lv.val.(string)
 		if !ok {
-			return nil, nil, fmt.Errorf("host path at %s must be a string", lv.loc)
+			return nil, nil, nil, fmt.Errorf("host path at %s must be a string", lv.loc)
 		}
 		if p == "" {
-			return nil, nil, fmt.Errorf("host path at %s must be a non-empty string", lv.loc)
+			return nil, nil, nil, fmt.Errorf("host path at %s must be a non-empty string", lv.loc)
 		}
 		old := ""
 		if cur, ok := lookupValuesPath(current, strings.TrimSuffix(lv.loc, "")); ok {
@@ -2158,6 +2280,12 @@ func inspectUpdateHostPathField(ctx context.Context, client *truenas.Client, val
 			}
 		}
 		if old != "" && old == p {
+			slotPaths = append(slotPaths, slotHostPath{
+				slot:      lv.loc,
+				path:      path.Clean(p),
+				isFile:    slot.kind == "hostpathfile" || slot.kind == "hostpath",
+				unchanged: true,
+			})
 			continue
 		}
 		if old != "" && old != p {
@@ -2165,21 +2293,26 @@ func inspectUpdateHostPathField(ctx context.Context, client *truenas.Client, val
 		}
 		target, err := hostPathDatasetTarget(ctx, client, p, slot.kind, lv.loc, pools)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		collected = append(collected, target)
+		slotPaths = append(slotPaths, slotHostPath{
+			slot:   lv.loc,
+			path:   path.Clean(p),
+			isFile: slot.kind == "hostpathfile" || (slot.kind == "hostpath" && target != path.Clean(p)),
+		})
 	}
-	return changes, collected, nil
+	return changes, collected, slotPaths, nil
 }
 
-func inspectUpdateStorageList(values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, []string, error) {
+func inspectUpdateStorageList(values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, []slotHostPath, []string, error) {
 	raw, ok := lookupValuesPath(values, slot.path)
 	if !ok || raw == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	arr, ok := raw.([]interface{})
 	if !ok {
-		return nil, nil, nil, fmt.Errorf("storage at %s must be a list of storage entries", slot.path)
+		return nil, nil, nil, nil, fmt.Errorf("storage at %s must be a list of storage entries", slot.path)
 	}
 	var currentArr []interface{}
 	if cur, ok := lookupValuesPath(current, slot.path); ok {
@@ -2187,26 +2320,30 @@ func inspectUpdateStorageList(values, current map[string]interface{}, slot stora
 	}
 	var changes []storageLocationChange
 	var collected []string
+	var slotPaths []slotHostPath
 	var access []string
 	for i, item := range arr {
 		loc := fmt.Sprintf("%s[%d]", slot.path, i)
 		entry, err := asStorageEntry(item, loc)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		var curEntry map[string]interface{}
 		if i < len(currentArr) {
 			curEntry, _ = currentArr[i].(map[string]interface{})
 		}
-		ch, path, acc, err := classifyStorageEntry(entry, curEntry, loc, pools)
+		ch, p, acc, err := classifyStorageEntry(entry, curEntry, loc, pools)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if ch != nil {
 			changes = append(changes, *ch)
 		}
-		if path != "" {
-			collected = append(collected, path)
+		if p != "" {
+			collected = append(collected, p)
+			slotPaths = append(slotPaths, slotHostPath{slot: loc, path: p})
+		} else if hp, ok := effectiveHostPath(entry); ok {
+			slotPaths = append(slotPaths, slotHostPath{slot: loc, path: hp, unchanged: true})
 		}
 		access = append(access, acc...)
 	}
@@ -2219,35 +2356,39 @@ func inspectUpdateStorageList(values, current map[string]interface{}, slot stora
 		}
 		changes = append(changes, storageLocationChange{slot: loc, oldLoc: oldLoc, newLoc: "(removed)"})
 	}
-	return changes, collected, access, nil
+	return changes, collected, slotPaths, access, nil
 }
 
-func inspectUpdateStorageEntry(values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, []string, error) {
+func inspectUpdateStorageEntry(values, current map[string]interface{}, slot storageSlot, pools map[string]bool) ([]storageLocationChange, []string, []slotHostPath, []string, error) {
 	raw, ok := lookupValuesPath(values, slot.path)
 	if !ok {
-		return nil, nil, nil, fmt.Errorf("storage at %s is required and must use type='host_path' with host_path_config.path", slot.path)
+		return nil, nil, nil, nil, fmt.Errorf("storage at %s is required and must use type='host_path' with host_path_config.path", slot.path)
 	}
 	entry, err := asStorageEntry(raw, slot.path)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var curEntry map[string]interface{}
 	if cur, ok := lookupValuesPath(current, slot.path); ok {
 		curEntry, _ = cur.(map[string]interface{})
 	}
-	ch, path, acc, err := classifyStorageEntry(entry, curEntry, slot.path, pools)
+	ch, p, acc, err := classifyStorageEntry(entry, curEntry, slot.path, pools)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var changes []storageLocationChange
 	if ch != nil {
 		changes = append(changes, *ch)
 	}
 	var collected []string
-	if path != "" {
-		collected = append(collected, path)
+	var slotPaths []slotHostPath
+	if p != "" {
+		collected = append(collected, p)
+		slotPaths = append(slotPaths, slotHostPath{slot: slot.path, path: p})
+	} else if hp, ok := effectiveHostPath(entry); ok {
+		slotPaths = append(slotPaths, slotHostPath{slot: slot.path, path: hp, unchanged: true})
 	}
-	return changes, collected, acc, nil
+	return changes, collected, slotPaths, acc, nil
 }
 
 func classifyStorageEntry(entry, current map[string]interface{}, loc string, pools map[string]bool) (*storageLocationChange, string, []string, error) {
@@ -2276,7 +2417,7 @@ func classifyStorageEntry(entry, current map[string]interface{}, loc string, poo
 	return change, path, nil, nil
 }
 
-func collectSlotPaths(ctx context.Context, client *truenas.Client, values map[string]interface{}, slot storageSlot, pools map[string]bool, collected *[]string) error {
+func collectSlotPaths(ctx context.Context, client *truenas.Client, values map[string]interface{}, slot storageSlot, pools map[string]bool, collected *[]string, slotPaths *[]slotHostPath) error {
 	if slot.kind == "hostpath" || slot.kind == "hostpathfile" || slot.kind == "hostpathdirectory" {
 		dotted := slot.path
 		if slot.list && !strings.Contains(dotted, "[]") {
@@ -2302,6 +2443,11 @@ func collectSlotPaths(ctx context.Context, client *truenas.Client, values map[st
 				return err
 			}
 			*collected = append(*collected, target)
+			*slotPaths = append(*slotPaths, slotHostPath{
+				slot:   lv.loc,
+				path:   path.Clean(p),
+				isFile: slot.kind == "hostpathfile" || (slot.kind == "hostpath" && target != path.Clean(p)),
+			})
 		}
 		return nil
 	}
@@ -2320,11 +2466,13 @@ func collectSlotPaths(ctx context.Context, client *truenas.Client, values map[st
 			if !ok {
 				return fmt.Errorf("storage at %s[%d] must be a host_path entry", slot.path, i)
 			}
-			p, err := validateHostPathEntry(entry, fmt.Sprintf("%s[%d]", slot.path, i), pools)
+			loc := fmt.Sprintf("%s[%d]", slot.path, i)
+			p, err := validateHostPathEntry(entry, loc, pools)
 			if err != nil {
 				return err
 			}
 			*collected = append(*collected, p)
+			*slotPaths = append(*slotPaths, slotHostPath{slot: loc, path: p})
 		}
 		return nil
 	}
@@ -2341,6 +2489,7 @@ func collectSlotPaths(ctx context.Context, client *truenas.Client, values map[st
 		return err
 	}
 	*collected = append(*collected, p)
+	*slotPaths = append(*slotPaths, slotHostPath{slot: slot.path, path: p})
 	return nil
 }
 

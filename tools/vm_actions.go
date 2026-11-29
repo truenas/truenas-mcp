@@ -2559,7 +2559,7 @@ func (r *Registry) handleResetVM(ctx context.Context, client *truenas.Client, ar
 func (r *Registry) executeResetVM(ctx context.Context, client *truenas.Client, _ map[string]interface{}, plan *writePlan) (string, error) {
 	out, err := executeVMPowerCall(ctx, client, plan, "reset", "reset", "Forcibly reset")
 	if isMethodNotFoundErr(err) {
-		return "", needsNewerTrueNASError("reset_vm", vmResetMethod)
+		return "", needsNewerTrueNASError(client, "reset_vm", vmResetMethod)
 	}
 	return out, err
 }

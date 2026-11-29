@@ -82,7 +82,7 @@ is set (`upgrade_app` may be named; it stays limited to dry runs).
 TRUENAS_MCP_ALLOW_TOOLS=query_apps,start_app,stop_app,tasks_get ./truenas-mcp
 ```
 
-**Confirmation for destructive tools.** These forty-eight tools execute only after
+**Confirmation for destructive tools.** These forty-nine tools execute only after
 confirmation. When the MCP client supports form elicitation, the server asks
 the user to approve a short preview in the client and executes only if they
 accept. Otherwise the tools execute only with a `confirmation_token` from a
@@ -104,15 +104,16 @@ preview of the same call:
 | `run_replication` | Retention (`SOURCE` or `CUSTOM`) deletes target snapshots after the transfer, and `allow_from_scratch` can destroy the target dataset's data when no common snapshot exists |
 | `update_network_config` | Gateways, nameservers and hostname apply at once with no automatic rollback; a wrong gateway can cut off every remote client, including this server |
 | `update_network_interface` | Reconfigures interfaces and can cut off clients; TrueNAS rolls it back unless it is checked in (see [Network check-in window](#network-check-in-window)) |
+| `create_dataset` | Allocates a ZFS dataset or volume, may create missing ancestor datasets, and encryption settings cannot be removed later. Confirmation is bound to the dataset payload and the missing ancestors to create |
 | `release_snapshot` | Removes the `truenas` hold, so the snapshot is deletable again: a manual delete, or periodic snapshot task or replication retention, can then remove it. Refused if the snapshot has any other hold |
 | `rollback_snapshot` | Discards everything written to the dataset since the snapshot; rolling back to an older snapshot also destroys every newer snapshot and, with `destroy_clones`, their clones |
 | `delete_snapshot` | Permanently removes a snapshot (with `recursive`, the same snapshot on every child dataset); its data can no longer be restored or replicated from it |
 | `control_service` | STOP and RESTART take a service offline and disconnect its clients (SMB, NFS, iSCSI, NVMe-oF, UPS), and RELOAD of a service that cannot reload is a restart. One tool covers every action, so START and RELOAD need confirmation too |
-| `create_user` | Adds an account that can sign in (with a random or supplied password) and joins it to groups that grant access to shares. Another user's primary group is refused as its group or in `add_groups`. Confirmation is bound to the absence of the user, the groups named and the new home directory |
-| `update_user` | Changes an account in place: its password, groups, lock state, shell or SMB access. Another user's primary group is refused in `group` and `add_groups`. Confirmation is bound to the user's current settings, including when its password last changed, and to the groups involved |
+| `create_user` | Adds an account that can sign in (with a random or supplied password) and joins it to groups that grant access to shares. Another user's personal group (a group named after the sole user with it as primary group) is refused as its group or in `add_groups`; shared primary groups are allowed with a preview warning. Confirmation is bound to the absence of the user, the groups named and the new home directory |
+| `update_user` | Changes an account in place: its password, groups, lock state, shell or SMB access. Another user's personal group is refused in `group` and `add_groups`; shared primary groups are allowed with a preview warning. Confirmation is bound to the user's current settings, including when its password last changed, and to the groups involved |
 | `create_group` | Adds a group and its members, which can grant access to shares. Confirmation is bound to the members' current settings |
-| `update_group` | Changes a group's members or SMB flag in place. Adding a user to another user's primary group (the group created with that user, for example) is refused, at the preview and again when the confirmation re-plans. Confirmation is bound to the group's current settings and the members named |
-| `delete_user` | Removes an account; files it owns keep its numeric uid, which a later account with that uid inherits. Its primary group and home directory are kept. Confirmation is bound to the user's current settings, its groups, the SMB guest account and whether `<home>/.ssh` exists |
+| `update_group` | Changes a group's members or SMB flag in place. Adding a user to another user's personal group (named after the sole user with it as primary group) is refused, at the preview and again when the confirmation re-plans; shared primary groups are allowed with a preview warning. Removing a user from their primary group is refused with a hint to change it via `update_user` first. Confirmation is bound to the group's current settings and the members named |
+| `delete_user` | Removes an account; files it owns keep its numeric uid, which a later account with that uid inherits. Its primary group and home directory are kept by default; `delete_group: true` opts in to also deleting the user's personal primary group when it is named after the user, unshared (the user is not also a supplementary member of it, which would make TrueNAS keep it), and passes group-delete guards; the result reports the group deleted only if it is gone when read back. Confirmation is bound to the user's current settings, its groups, `delete_group`, the SMB guest account and whether `<home>/.ssh` exists |
 | `delete_group` | Removes a group; members lose the access it grants and files keep its numeric gid. No user is deleted, and a group that is still some user's primary group is refused. Confirmation is bound to the group's current settings, its members and the users that have it as primary group |
 | `update_smb_share` | A rename breaks client paths and mapped drives, a new path serves a different directory, and `readonly`, `enabled` or host lists change who can reach the data. Confirmation is bound to the share's current settings |
 | `delete_smb_share` | Disconnects clients and removes their access (only the share configuration is removed; files are kept). Confirmation is bound to the share's current settings |
@@ -139,12 +140,21 @@ preview of the same call:
 | `delete_vm` | Deletes a VM (`vm.delete`). Refuses while the VM is not `STOPPED` unless `force=true` (which forcibly powers off a running VM and ignores cleanup errors). Backing zvols are kept by default; `zvols=true` recursively destroys every attached `/dev/zvol/` DISK volume (and its snapshots), lists each zvol with its size and snapshot count in the preview, and refuses if any zvol is shared with another VM or another service (iSCSI, NVMe-oF, or an Incus instance before 27.0), has a snapshot with clones or holds (which a recursive destroy would destroy or release), or fails managed-dataset guards. Afterwards it lists the zvols it asked TrueNAS to destroy (`zvols_requested`) and reads back which are gone (`zvols_destroyed`), still present (`zvols_still_present`) or unverified (`zvols_unverified`), and whether the VM is gone. Confirmation is bound to the VM row, live status, full device list (passwords stripped), and each zvol's dataset, snapshots, clones and holds |
 | `open_vm_console` | Opens an interactive serial console session to a `RUNNING` VM over `/websocket/shell` (`auth.generate_token` + VM shell handshake + `core.resize_shell`). Keystrokes can execute arbitrary commands inside the guest. Refuses every VM unless explicitly listed in `--allow-vm-console` / `TRUENAS_MCP_ALLOW_VM_CONSOLE` (see [VM serial console allowlist](#vm-serial-console-allowlist)), refuses VMs that are not `RUNNING`, refuses unknown or unsupported TrueNAS versions, enforces account privileges (`web_shell` on 25.10; `web_shell` and `VM_WRITE` plus non-empty VM UUID on 26.0+), caps concurrent sessions (default 4, one per VM), closes idle sessions after 10 minutes or on server shutdown, and never logs or returns the shell auth token. Confirmation is bound to the VM id, name, UUID, live status, TrueNAS version, libvirt domain identifier, and terminal size |
 
-No other tool needs a token: the other write tools (`create_dataset`,
-`create_smb_share`, `create_nfs_share`, `install_app`, `start_app`,
-`download_update`, `create_scrub_schedule`, `run_scrub`, `create_snapshot`,
-`clone_snapshot`, `hold_snapshot`, `set_service_enabled`, `dismiss_alert`, `restore_alert`, `refresh_directory_cache`,
-`checkin_network_changes`, `rollback_network_changes`, `send_vm_console_keys`,
-`close_vm_console`) run directly (hidden and refused under `--read-only`), and read tools (`read_vm_console` included) never take one.
+`create_snapshot` is a write tool, but a call with `recursive: true` covers
+every child dataset and goes through the same confirmation as the tools above
+(bound to the covered datasets); a snapshot of one dataset runs directly.
+
+No other tool needs a token: the other write tools (`create_smb_share`,
+`create_nfs_share`, `install_app`, `start_app`, `download_update`,
+`create_scrub_schedule`, `run_scrub`, `create_snapshot` without `recursive`,
+`clone_snapshot`, `hold_snapshot`,
+`set_service_enabled`, `dismiss_alert`, `restore_alert`,
+`refresh_directory_cache`, `checkin_network_changes`,
+`rollback_network_changes`, `send_vm_console_keys`, `close_vm_console`) run
+directly (hidden and refused under `--read-only`), and read tools
+(`read_vm_console` included) never take one. `create_smb_share` and
+`create_nfs_share` remain direct write tools because they add a reversible
+share entry without modifying existing shares or data.
 
 **Elicitation (primary path).** If the client declared the MCP form
 elicitation capability, a destructive call without a valid token runs the
@@ -204,7 +214,7 @@ execute (`stop_app`, `delete_boot_environment`, `delete_app`,
 `delete_scrub_schedule`, `upgrade_app`, `update_app`, `system_reboot`,
 `apply_update`, `configure_directory_service`, `leave_directory_service`,
 `run_snapshot_task`, `run_replication`, `update_network_config`,
-`update_network_interface`, `release_snapshot`, `rollback_snapshot`,
+`update_network_interface`, `create_dataset`, `create_snapshot` (with `recursive: true`), `release_snapshot`, `rollback_snapshot`,
 `delete_snapshot`, `control_service`, `create_user`, `update_user`,
 `create_group`, `update_group`, `update_smb_share`, `delete_smb_share`,
 `update_nfs_share`, `delete_nfs_share`, `set_share_acl`, `create_pool`, `export_pool`, `update_dataset`, `delete_dataset`, `offline_disk`, `online_disk`,
@@ -320,26 +330,28 @@ without the token instead (nothing is executed).
 
 The only other exemption is the top-level `generated_password` of a
 successful `create_user` or `update_user` result with `password_mode`
-`random`. The password is generated from a cryptographically secure random
-source only when the call executes, after confirmation, so it is never in a
-preview, an elicitation message or a confirmation token. The server lets it
-through once: the registry keeps only a SHA-256 of it, for at most a
-minute, and forgets it when the result is sent, so the same value in any
-later output is redacted. A password supplied with `password_mode` `set` is
-never returned; it is redacted in debug logs like any other `password`
-value and removed from TrueNAS error messages. Like every other argument
-it is part of the argument hash a confirmation token is bound to, so the
-confirming call must repeat it unchanged.
+`random` and `return_password: true`. By default (`return_password: false`),
+a random password is set without returning it in the result. When
+`return_password: true` is passed, the password is generated from a
+cryptographically secure random source only when the call executes, after
+confirmation, so it is never in a preview, an elicitation message or a
+confirmation token. The server lets it through once: the registry keeps only
+a SHA-256 of it, for at most a minute, and forgets it when the result is
+sent, so the same value in any later output is redacted. A password supplied
+with `password_mode` `set` is never returned; it is redacted in debug logs
+like any other `password` value and removed from TrueNAS error messages.
+Like every other argument, `return_password` and `password` are part of the
+argument hash a confirmation token is bound to, so the confirming call must
+repeat them unchanged.
 
-**Passwords pass through the assistant.** Not returning a password again
-does not keep it private: a password supplied with `password_mode` `set`
-is an argument the AI assistant writes, and a `random` password is in the
-result the assistant reads. Both pass through the assistant and appear in
-the MCP client's chat transcript, and in whatever the client or its
-provider keeps of it. Treat such a password as known to anyone who can read
-that transcript; use `password_mode` `disabled` and set the password in
-the TrueNAS web UI when that is not acceptable, or have the user change it
-after first sign-in.
+**Passwords in transcripts.** Not returning a password again does not keep
+it private: a password supplied with `password_mode` `set` is an input
+argument, and a `random` password with `return_password: true` is in the
+tool result. Both appear in the MCP client's transcript, and in whatever the
+client keeps of it. Treat such a password as known to anyone who can read
+that transcript; use `password_mode` `disabled` (or `random` without
+`return_password: true`) and set the password in the TrueNAS web UI when
+that is not acceptable, or have the user change it after first sign-in.
 
 **A lost random password.** The account is created (or its password
 changed) before the result is returned. If that result never reaches the
@@ -416,7 +428,7 @@ schema), `host_path_config.acl_enable` must also be a JSON boolean.
 [tool annotations](https://modelcontextprotocol.io/specification/2025-03-26/server/tools)
 (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
 derived from the same table, so clients can apply their own approval prompts.
-`destructiveHint` is true for the forty-eight destructive tools (the ones that need a
+`destructiveHint` is true for the forty-nine destructive tools (the ones that need a
 confirmation token, `update_app` included) and false for every other tool.
 `openWorldHint` is true only for `upload_file`, which downloads arbitrary
 URLs; every other tool talks only to the TrueNAS system.
@@ -772,7 +784,7 @@ The `update_app` confirmation prompt lists the top-level keys that change and th
 
 `leave_directory_service` refuses a credential value that is or contains `[REDACTED]`, naming the path, before any middleware call: there is no stored credential to keep, so the marker would only be tried as the real password against the domain account.
 
-`download_update`, `dismiss_alert`, `restore_alert`, `refresh_directory_cache`, `create_scrub_schedule`, and `run_scrub` use the same shared plan for preview and the real call. Their dry runs now include `"dry_run": true, "executed": false` like the other plan-backed previews. Jobs started by `download_update` and `run_scrub` are tracked with `WithExpectedMethod` (`update.download` and `pool.scrub.scrub`).
+`download_update`, `dismiss_alert`, `restore_alert`, `refresh_directory_cache`, `create_scrub_schedule`, and `run_scrub` use the same shared plan for preview and the real call. Their dry runs now include `"dry_run": true, "executed": false` like the other plan-backed previews. `dismiss_alert` and `restore_alert` look up the UUID in `alert.list` first, refuse unknown UUIDs and no-op state changes (already dismissed or already active), and fail closed without calling `alert.dismiss`/`alert.restore` if `alert.list` errors. Jobs started by `download_update` and `run_scrub` are tracked with `WithExpectedMethod` (`update.download` and `pool.scrub.scrub`).
 
 `run_snapshot_task`, `run_replication` and `create_snapshot` use the same shared plan for preview and the real call (`pool.snapshottask.run`, `replication.run` with only the task id, and `pool.snapshot.create` with `dataset`, `name` and `recursive`). A preview that says the run cannot proceed (a disabled or missing snapshot task, a replication task that is running or on hold or, on 25.10, disabled, a snapshot name that already exists) is an error and issues no token. `run_replication` returns the job id at once and tracks it with `WithExpectedMethod` (`replication.run`); when the job finishes, `tasks_get` reports whether anything was transferred, read from the job's final progress text. Only a missing or empty progress text is reported as "nothing transferred"; text it cannot parse is reported as "could not determine what was transferred". `pool.snapshottask.run` creates no job (it queues the task and returns null), so `run_snapshot_task` follows the task's own state for up to two minutes, then reads the task's `last_snapshot` and the snapshots on the covered datasets back from the middleware; if the run has not finished by then, it says the run was queued and points to `query_snapshot_tasks` instead of reporting success or failure. A disabled replication task is refused on 25.10, where `replication.run` refuses it too.
 
@@ -804,7 +816,7 @@ The share tools are not limited to 25.10, but the option shapes they send (for e
 
 `update_vm_device` (`vm.device.update`), `delete_vm_device` (`vm.device.delete`), and `delete_vm` (`vm.delete`) also use the same shared plan for preview and execution and work on both TrueNAS 25.10 and master. `update_vm_device` enforces per-dtype attribute allowlists (rejecting `dtype` changes, read-only DISK `serial`, create-only DISK fields, and cross-dtype/unknown keys), refuses non-`STOPPED` VMs unless `force=true` (an MCP-side guard not sent to middleware, since middleware only updates stored config), and mirrors the middleware device validators on the effective merged attributes before confirmation: display password rules by version (strict when version is `< 27.0` or unknown), VNC `web=true` refusal below 27.0/unknown, display `port`/`web_port` clashes with other VMs' displays (excluding the device itself) plus reserved port 6000 and self-clashes, DISK `logical_sectorsize > physical_sectorsize` everywhere and `physical_sectorsize` without `logical_sectorsize` below 27.0/unknown, CDROM path checks (regular non-symlink file inside an unlocked, non-root, non-managed ZFS dataset, plus POSIX `libvirt-qemu` read/traverse checks when no ACL is present), and NIC attach choices (both 25.10 flat map and 27.0+/master `BRIDGE`/`MACVLAN`). `delete_vm_device` always refuses `RUNNING` or `SUSPENDED` VMs even with `force=true` because middleware rejects active VMs unconditionally (`options.force` only ignores backing storage deletion errors); with `zvol=true` or `raw_file=true` it validates managed-dataset guards, refuses any zvol or raw file shared with another VM device, and shows the size in the preview. `delete_vm` refuses non-`STOPPED` VMs unless `force=true` (protecting 25.10, where middleware otherwise powers off running VMs silently, and matching master), accepts both 25.10's `bool` and master's `null` return value, and with `zvols=true` checks every attached DISK zvol against managed-dataset guards and other VMs' attachments while listing every zvol with its size in the preview.
 
-`open_vm_console` uses the same shared plan for preview and execution, and works on both TrueNAS 25.10 (`stable/goldeye`) and master (26.0+). TrueNAS nginx proxies `/websocket/shell` to middlewared's `/_shell` `ShellApplication` handler on both branches. Before connecting, `open_vm_console` verifies the TrueNAS version strictly (refusing unknown or `< 25.10` versions), resolves the VM and live `vm.status` (refusing any state other than `RUNNING`), enforces the `--allow-vm-console` / `TRUENAS_MCP_ALLOW_VM_CONSOLE` allowlist (refusing all VMs when unset), checks concurrent session capacity (max 4, one per VM), and checks account privileges via `auth.me` (`web_shell` on 25.10; `web_shell` and `VM_WRITE` plus a non-empty VM UUID on 26.0+, where `virsh console` attaches by UUID instead of `<id>_<name>`). On execution it re-checks live status, mints a single-use, origin-bound token via `auth.generate_token(60, {}, true, true)` (empty attributes required by `auth.get_token_for_shell_application`; token redacted from debug logs and never returned), sends `{"token": ..., "options": {"vm_id": <id>}}` as a text frame, resizes the PTY via `core.resize_shell`, and waits briefly to detect an immediate `virsh` disconnect (for example, another console already attached) before returning the opaque `console_id`. Subsequent terminal input from `send_vm_console_keys` is sent as WebSocket binary frames (required by `ShellWorkerThread.writer`), capped at 4096 bytes and 256 keys, and never echoed in responses, errors, or debug logs. Output is rendered through a pure-Go VT100/xterm emulator (`charmbracelet/x/vt`, MIT) with bounded scrollback (200 lines) and bounded response size (32 KiB), with `read_vm_console` waiting via change-notification channels rather than busy polling. Idle sessions close after 10 minutes of client inactivity, and `close_vm_console` and server shutdown both run cleanup on a non-cancellable path. A session the TrueNAS side ends (`virsh` exits, the VM powers off, or the connection drops) is closed locally right away, which frees its VM slot; it stays listed, read-only with `connected: false` and a `close_reason`, until `close_vm_console`, the idle timeout or shutdown drops it, and at most 16 such sessions are kept. Replies to the guest's terminal queries are queued (16 at most, extras dropped) so a slow or failed write never stalls screen reads; a failed write ends the session.
+`open_vm_console` uses the same shared plan for preview and execution, and works on both TrueNAS 25.10 (`stable/goldeye`) and master (26.0+). TrueNAS nginx proxies `/websocket/shell` to middlewared's `/_shell` `ShellApplication` handler on both branches. Before connecting, `open_vm_console` verifies the TrueNAS version strictly (refusing unknown or `< 25.10` versions), resolves the VM and live `vm.status` (refusing any state other than `RUNNING`), enforces the `--allow-vm-console` / `TRUENAS_MCP_ALLOW_VM_CONSOLE` allowlist (refusing all VMs when unset), checks concurrent session capacity (max 4, one per VM), and checks account privileges via `auth.me` (`web_shell` on 25.10; `web_shell` and `VM_WRITE` plus a non-empty VM UUID on 26.0+, where `virsh console` attaches by UUID instead of `<id>_<name>`). On execution it re-checks live status, mints a single-use, origin-bound token via `auth.generate_token(60, {}, true, true)` (empty attributes required by `auth.get_token_for_shell_application`; token redacted from debug logs and never returned), sends `{"token": ..., "options": {"vm_id": <id>}}` as a text frame, resizes the PTY via `core.resize_shell`, and waits briefly to detect an immediate `virsh` disconnect (for example, another console already attached) before returning the opaque `console_id`. Subsequent terminal input from `send_vm_console_keys` is sent as WebSocket binary frames (required by `ShellWorkerThread.writer`), capped at 4096 bytes and 256 keys, and never echoed in responses, errors, or debug logs. Output is rendered through a pure-Go VT100/xterm emulator (`charmbracelet/x/vt`, MIT) with bounded scrollback (200 lines, readable on demand via `scrollback_lines`) and bounded response size (32 KiB), with `read_vm_console` waiting via change-notification channels rather than busy polling and reporting highlighted cell coordinates (`highlights`, without raw screen text) and `last_output_age_seconds`. Console `screen` and `scrollback` output is redacted with terminal-aware rules that redact secret values after `Password:`/`Confirm Password:` labels while keeping box-drawing borders and empty or mask-only (`*`, `•`) dialog fields readable. Idle sessions close after 10 minutes of client inactivity, and `close_vm_console` and server shutdown both run cleanup on a non-cancellable path. A session whose VM stops or restarts (detected via `vm.status` state/PID change on `read_vm_console`), or that ends on the TrueNAS side (`virsh` exits, the VM powers off, or the connection drops), is closed locally right away, which frees its VM slot; it stays listed, read-only with `connected: false` and a `close_reason`, until `close_vm_console`, the idle timeout or shutdown drops it, and at most 16 such sessions are kept. Replies to the guest's terminal queries are queued (16 at most, extras dropped) so a slow or failed write never stalls screen reads; a failed write ends the session.
 
 `create_pool` uses the same shared plan for preview and the real call: `pool.create` with `{"name": <pool>, "topology": {"data": [{"type": <vdev type>, "disks": [<disk names>]}]}}`. Only `topology.data` vdevs (`STRIPE`, `MIRROR`, `RAIDZ1`, `RAIDZ2`, `RAIDZ3`) are accepted; cache, log, spare and special vdevs are rejected by the schema. Before any write it checks the boot pool (`boot.get_state`, failing closed if unreadable), existing pools and their topologies (`pool.query`), the disk inventory (`disk.query`), and disk availability (`disk.details`). It refuses invalid or reserved ZFS pool names, existing pool names, unknown disks, duplicate disks, mixed data vdev types, too few disks for the vdev type (`STRIPE >= 1`, `MIRROR >= 2`, `RAIDZ1 >= 3`, `RAIDZ2 >= 4`, `RAIDZ3 >= 5`), duplicate serials, any disk attached to a VM as a DISK/RAW device (`vm.device.query`, matched by `/dev/<disk>`, a partition of it, or a `/dev/disk/by-*` path carrying its serial; if that query fails the preview warns instead), and any disk in the boot pool or an imported pool (with no override). On TrueNAS 27.0 and later (and development builds) it also refuses MIRROR vdevs wider than 4 disks, RAIDZ vdevs wider than 15, and redundant data vdevs of different widths, matching the middleware's own validation. Disks carrying labels from an exported (not-imported) pool are refused by default with a message naming that pool; setting `allow_wipe_exported_pool_disks=true` allows them and warns in the preview and confirmation summary that the exported pool's data will be permanently destroyed (TrueNAS `pool.create` itself quick-wipes and formats every disk in `topology` and only reserves boot and imported-pool disks, so no extra middleware flag is sent). On execution it polls `core.get_jobs` until `pool.create` completes (tracking it via `tasks_get` if it outlives the wait window, or reporting `unknown` if the job can no longer be identified), and queries the created pool back to return its status, health and topology summary. If the read-back fails, status and topology come from the job result. On a FAILED or ABORTED job it reads the pool back by name and reports whether it exists (a failure after the middleware's rollback step can leave it in place), includes the job error, and warns that the selected disks may already have been reformatted, naming any opted-in exported pool whose disks were used.
 

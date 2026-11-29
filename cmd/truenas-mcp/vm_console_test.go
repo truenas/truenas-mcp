@@ -399,3 +399,175 @@ func TestVMConsoleRoundTripThroughStdioRedaction(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 }
+
+func TestVMConsoleStdioDialogRedaction(t *testing.T) {
+	const (
+		shellToken    = "tok-vmconsole-dialog-9922"
+		scrollSecret  = "scroll-secret-value-7711"
+		visibleSecret = "screen-secret-value-6633"
+	)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/current", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     interface{}   `json:"id"`
+				Method string        `json:"method"`
+				Params []interface{} `json:"params"`
+			}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return
+			}
+			var res interface{}
+			switch req.Method {
+			case "auth.login_ex":
+				res = map[string]interface{}{"response_type": "SUCCESS"}
+			case "system.info":
+				res = map[string]interface{}{"hostname": "nas", "version": "25.10.0"}
+			case "vm.query":
+				res = []map[string]interface{}{{
+					"id": 2.0, "name": "debian", "uuid": "22222222-2222-2222-2222-222222222222",
+					"memory": 2048.0, "autostart": true,
+					"status": map[string]interface{}{"state": "RUNNING", "pid": 4321.0, "domain_state": "RUNNING"},
+				}}
+			case "vm.status":
+				res = map[string]interface{}{"state": "RUNNING", "pid": 4321.0, "domain_state": "RUNNING"}
+			case "auth.me":
+				res = map[string]interface{}{
+					"pw_name": "truenas_admin",
+					"privilege": map[string]interface{}{
+						"web_shell": true,
+						"roles":     map[string]interface{}{"$set": []interface{}{"VM_WRITE"}},
+					},
+				}
+			case "auth.generate_token":
+				res = shellToken
+			case "core.resize_shell":
+				res = nil
+			}
+			b, _ := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": req.ID, "result": res})
+			_ = conn.WriteMessage(websocket.TextMessage, b)
+		}
+	})
+	mux.HandleFunc("/websocket/shell", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		ack, _ := json.Marshal(map[string]interface{}{"msg": "connected", "id": "mw-shell-dialog-1"})
+		_ = conn.WriteMessage(websocket.TextMessage, ack)
+
+		var out strings.Builder
+		// Push enough lines so the first two lines enter scrollback on a 24-row screen.
+		out.WriteString("│ Password:                         │\r\n")
+		out.WriteString("│ Password: " + scrollSecret + " │\r\n")
+		for i := 0; i < 24; i++ {
+			out.WriteString("filler\r\n")
+		}
+		out.WriteString("┌──────────── Password ─────────────┐\r\n")
+		out.WriteString("│ Password:                         │\r\n")
+		out.WriteString("│ Confirm Password: ********        │\r\n")
+		out.WriteString("│ Token: " + visibleSecret + "    │\r\n")
+		out.WriteString("└───────────────────────────────────┘\r\n")
+		_ = conn.WriteMessage(websocket.BinaryMessage, []byte(out.String()))
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+
+	endpoint := "wss://" + strings.TrimPrefix(srv.URL, "https://") + "/api/current"
+	client, err := truenas.NewClientWithOptions(endpoint, "1-fakeapikey", &tls.Config{InsecureSkipVerify: true}, truenas.Options{APIUser: "truenas_admin"})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions: %v", err)
+	}
+	if err := client.Authenticate(context.Background()); err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	reg := tools.NewRegistry(client, nil)
+	reg.SetAllowedVMConsoles([]string{"debian"})
+	t.Cleanup(func() {
+		reg.Close()
+		client.Close()
+	})
+
+	c, run := session(t, newTestHandler(reg, false))
+	c.initialize()
+
+	previewText, isError := toolText(t, c.call(float64(1), "tools/call", toolArgs("open_vm_console", map[string]interface{}{"name": "debian"})))
+	if isError {
+		t.Fatalf("preview failed: %s", previewText)
+	}
+	var preview map[string]interface{}
+	if err := json.Unmarshal([]byte(previewText), &preview); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	openText, isError := toolText(t, c.call(float64(2), "tools/call", toolArgs("open_vm_console", map[string]interface{}{
+		"name":               "debian",
+		"confirmation_token": preview["confirmation_token"],
+	})))
+	if isError {
+		t.Fatalf("open_vm_console failed: %s", openText)
+	}
+	var opened map[string]interface{}
+	if err := json.Unmarshal([]byte(openText), &opened); err != nil {
+		t.Fatalf("unmarshal open: %v", err)
+	}
+	consoleID, _ := opened["console_id"].(string)
+
+	readText, isError := toolText(t, c.call(float64(3), "tools/call", toolArgs("read_vm_console", map[string]interface{}{
+		"console_id":       consoleID,
+		"wait_for":         "└───────────────────────────────────┘",
+		"timeout_seconds":  2,
+		"scrollback_lines": 50,
+	})))
+	if isError {
+		t.Fatalf("read_vm_console failed: %s", readText)
+	}
+	if strings.Contains(readText, scrollSecret) || strings.Contains(readText, visibleSecret) || strings.Contains(readText, shellToken) {
+		t.Fatalf("read_vm_console leaked secret:\n%s", readText)
+	}
+	var res map[string]interface{}
+	if err := json.Unmarshal([]byte(readText), &res); err != nil {
+		t.Fatalf("unmarshal read: %v", err)
+	}
+	screen, _ := res["screen"].(string)
+	if !strings.Contains(screen, "│ Password:                         │") {
+		t.Errorf("empty Password: dialog line broken in screen:\n%s", screen)
+	}
+	if !strings.Contains(screen, "│ Confirm Password: ********        │") {
+		t.Errorf("masked Confirm Password: dialog line broken in screen:\n%s", screen)
+	}
+	if !strings.Contains(screen, "│ Token: [REDACTED]    │") {
+		t.Errorf("visible Token: line not redacted with border intact:\n%s", screen)
+	}
+	scrollback, _ := res["scrollback"].(string)
+	if !strings.Contains(scrollback, "│ Password:                         │") {
+		t.Errorf("empty Password: line broken in scrollback:\n%s", scrollback)
+	}
+	if !strings.Contains(scrollback, "│ Password: [REDACTED] │") {
+		t.Errorf("secret in scrollback not redacted with border intact:\n%s", scrollback)
+	}
+
+	if err := run.wait(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}

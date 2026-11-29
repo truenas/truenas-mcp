@@ -252,7 +252,7 @@ func lookupAlert(ctx context.Context, client *truenas.Client, args map[string]in
 			return uuid, simplifyAlert(alert), nil
 		}
 	}
-	return "", nil, fmt.Errorf("alert %q not found (use list_alerts with include_dismissed=true to list alerts)", uuid)
+	return "", nil, fmt.Errorf("alert %q not found (it may have a NEVER policy or was already deleted, as one-shot alerts are removed on dismiss; use list_alerts with include_dismissed=true to list alerts); nothing was executed", uuid)
 }
 
 func executeAlertAction(ctx context.Context, client *truenas.Client, plan *writePlan, verb string) (string, error) {

@@ -326,6 +326,20 @@ func isRedactable(v string) bool { return v != "" && v != Marker }
 // Text redacts secrets from free text such as error messages, traces and
 // string values inside JSON results.
 func Text(s string) string {
+	return redactText(s, false)
+}
+
+// ConsoleScreen redacts secrets from rendered VM serial console text. Like
+// Text, it redacts PEM keys, URL credentials, auth headers, CLI secrets, YAML,
+// quoted pairs and bare key/value pairs, but bare key/value values stop before
+// terminal box-drawing borders (or a space-separated trailing '|' border) and
+// leave empty or mask-only ('*', '•') password fields intact so TUI dialogs
+// keep their layout.
+func ConsoleScreen(s string) string {
+	return redactText(s, true)
+}
+
+func redactText(s string, console bool) string {
 	s = pemPrivateKey.ReplaceAllLiteralString(s, Marker)
 	s = urlUserinfo.ReplaceAllString(s, "${1}"+Marker+"@")
 	if m := envPair.FindStringSubmatch(s); m != nil {
@@ -371,7 +385,7 @@ func Text(s string) string {
 		return sub[1] + `\"` + Marker + `\"`
 	})
 	s = redactUnclosedQuoted(s)
-	return redactGluedTails(redactBarePairs(s))
+	return redactGluedTails(redactBarePairsMode(s, console))
 }
 
 // unclosedPairStart matches the key, separator and opening quote of a quoted
@@ -455,6 +469,10 @@ func hasClosingQuote(s, q string) bool {
 // scanned for a quoted value's extent is either consumed or scanned at most
 // once more.
 func redactBarePairs(s string) string {
+	return redactBarePairsMode(s, false)
+}
+
+func redactBarePairsMode(s string, console bool) string {
 	if !strings.ContainsAny(s, "=:") {
 		return s
 	}
@@ -484,8 +502,12 @@ func redactBarePairs(s string) string {
 				lineEnd = valStart + i
 			}
 		}
-		if valStart < lineEnd && (s[valStart] == '"' || s[valStart] == '\'') {
-			if close := closingQuote(s, valStart, lineEnd); close >= 0 {
+		fieldEnd := lineEnd
+		if console {
+			fieldEnd = consoleFieldEnd(s, valStart, lineEnd)
+		}
+		if valStart < fieldEnd && (s[valStart] == '"' || s[valStart] == '\'') {
+			if close := closingQuote(s, valStart, fieldEnd); close >= 0 {
 				end := close + 1
 				q := s[valStart : valStart+1]
 				b.WriteString(redactQuoted(s[valStart:end], s[valStart+1:close], q))
@@ -493,12 +515,66 @@ func redactBarePairs(s string) string {
 				continue
 			}
 		}
-		val := strings.TrimRight(s[valStart:lineEnd], " \t")
-		b.WriteString(redactUnquoted(val))
+		val := strings.TrimRight(s[valStart:fieldEnd], " \t")
+		if console {
+			b.WriteString(redactConsoleUnquoted(val))
+		} else {
+			b.WriteString(redactUnquoted(val))
+		}
 		pos = valStart + len(val)
 	}
 	b.WriteString(s[pos:])
 	return b.String()
+}
+
+// consoleFieldEnd returns the end of a bare key/value field on a rendered
+// console line: before the first Unicode box-drawing character (U+2500..U+257F)
+// or a space-separated trailing ASCII '|' dialog border.
+func consoleFieldEnd(s string, valStart, lineEnd int) int {
+	end := lineEnd
+	for i, r := range s[valStart:lineEnd] {
+		if r >= 0x2500 && r <= 0x257F {
+			end = valStart + i
+			break
+		}
+	}
+	trimmed := strings.TrimRight(s[valStart:end], " \t")
+	if strings.HasSuffix(trimmed, "|") {
+		if len(trimmed) == 1 {
+			if valStart > 0 && (s[valStart-1] == ' ' || s[valStart-1] == '\t') {
+				return valStart
+			}
+		} else if trimmed[len(trimmed)-2] == ' ' || trimmed[len(trimmed)-2] == '\t' {
+			return valStart + len(trimmed) - 1
+		}
+	}
+	return end
+}
+
+func isConsoleMaskOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r != '*' && r != '•' {
+			return false
+		}
+	}
+	return true
+}
+
+func redactConsoleUnquoted(val string) string {
+	if val == "" || isConsoleMaskOnly(val) {
+		return val
+	}
+	if len(val) >= 2 && val[0] == '[' && val[len(val)-1] == ']' {
+		inner := strings.Trim(val[1:len(val)-1], " \t")
+		if inner == "" || !isRedactable(inner) || isConsoleMaskOnly(inner) {
+			return val
+		}
+		return "[" + Marker + "]"
+	}
+	return redactUnquoted(val)
 }
 
 // scalarAt reports whether the value starting at s[i], up to the next
@@ -1022,8 +1098,16 @@ func ToolOutputKeeping(s, key string, keep func(string) bool) string {
 // ToolOutputKeepingKeys is ToolOutputKeeping for several top-level keys,
 // each with its own keep function. keep is called at most once per key.
 func ToolOutputKeepingKeys(s string, keep map[string]func(string) bool) string {
+	return ToolOutputKeepingKeysText(s, keep, nil)
+}
+
+// ToolOutputKeepingKeysText is ToolOutputKeepingKeys, except that the string
+// value of a top-level field named in text (and not kept by keep) is
+// redacted with that function instead of Text. The VM console tools use it
+// to redact their screen and scrollback with ConsoleScreen.
+func ToolOutputKeepingKeysText(s string, keep map[string]func(string) bool, text map[string]func(string) string) string {
 	v, ok := decode([]byte(s))
-	if !ok || len(keep) == 0 {
+	if !ok || len(keep)+len(text) == 0 {
 		return ToolOutput(s)
 	}
 	obj, isObj := v.(map[string]interface{})
@@ -1034,6 +1118,14 @@ func ToolOutputKeepingKeys(s string, keep map[string]func(string) bool) string {
 	for key, fn := range keep {
 		if val, isStr := obj[key].(string); isStr && fn != nil && fn(val) {
 			kept[key] = val
+		}
+	}
+	for key, fn := range text {
+		if _, isKept := kept[key]; isKept || fn == nil {
+			continue
+		}
+		if val, isStr := obj[key].(string); isStr {
+			kept[key] = fn(val)
 		}
 	}
 	if len(kept) == 0 {

@@ -68,9 +68,11 @@ func (r *Registry) registerVMConsoleTools() {
 	r.tools["read_vm_console"] = Tool{
 		Definition: mcp.Tool{
 			Name: "read_vm_console",
-			Description: "Read the current rendered VT100/xterm screen text, cursor position, and tracked cursor_keys_mode (normal or application) of an open VM serial console session. " +
+			Description: "Read the current rendered VT100/xterm screen text, cursor position, highlighted regions (highlights, when reverse-video, bold, or non-default-background runs are present), tracked cursor_keys_mode (normal or application), last_output_age_seconds, and optional scrollback of an open VM serial console session. " +
 				"Optionally waits (without busy polling) until wait_for (substring) or wait_for_regex (RE2 regex) appears on the rendered screen, or until timeout_seconds elapses. " +
-				"If the console opened while a full-screen menu was already on screen, cursor_keys_mode may still read normal; if arrow keys do not respond in a full-screen menu, retry send_vm_console_keys with cursor_keys=application.",
+				"Full-screen text UIs (such as installers) can appear incomplete until redrawn: send keys=[\"Ctrl+L\"] with send_vm_console_keys, then read again. " +
+				"If the console opened while a full-screen TUI that uses DECCKM was already on screen, cursor_keys_mode may still read normal; only use cursor_keys=application for those apps (keep auto/normal at the GRUB boot menu). " +
+				"Detects if the VM stopped or restarted and marks the session ended (connected=false) so you can call open_vm_console again.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -97,6 +99,13 @@ func (r *Registry) registerVMConsoleTools() {
 						"maximum":     int(maxVMConsoleWaitTimeout / time.Second),
 						"description": fmt.Sprintf("Optional: Maximum seconds to wait when wait_for or wait_for_regex is set (0-%d, default %d when waiting, 0 otherwise)", int(maxVMConsoleWaitTimeout/time.Second), int(defaultVMConsoleWaitTimeout/time.Second)),
 					},
+					"scrollback_lines": map[string]interface{}{
+						"type":        "integer",
+						"minimum":     0,
+						"maximum":     defaultVMConsoleScrollback,
+						"default":     0,
+						"description": fmt.Sprintf("Optional: Include up to N most recent scrolled-off lines above the current screen (0-%d, default 0)", defaultVMConsoleScrollback),
+					},
 				},
 				"required": []string{"console_id"},
 			},
@@ -109,7 +118,10 @@ func (r *Registry) registerVMConsoleTools() {
 			Name: "send_vm_console_keys",
 			Description: "Send literal text and/or named keys to an open VM serial console session. " +
 				"Literal text is sent first as UTF-8 bytes, followed by any named keys (" + supportedVMConsoleKeysHint + "). " +
-				"By default (cursor_keys=auto), arrow keys and Home/End follow the session's tracked DECCKM mode; if arrows do not respond in a full-screen menu, retry with cursor_keys=application. " +
+				"By default (cursor_keys=auto), arrow keys and Home/End follow the session's tracked DECCKM mode. " +
+				"Use cursor_keys=application only for full-screen apps (such as ncurses/dialog installers) that enable DECCKM; keep auto or normal (ESC [ ...) at the GRUB boot menu, because application mode (ESC O ...) drops GRUB to its command prompt (send Esc to return to the GRUB menu). " +
+				"Send keys=[\"Ctrl+L\"] to redraw incomplete full-screen installer or TUI screens before reading. " +
+				"Warning: do not run 'exit' at the GRUB command prompt, as it can trigger a UEFI firmware exception and hang the VM (use Esc to return to the menu, 'reboot' to restart from GRUB, or recover with stop_vm force=true followed by start_vm). " +
 				"Payload is capped at 4096 bytes and 256 keys per call. " +
 				"Input is NEVER echoed in responses or written to server logs; set sensitive=true for passwords or passphrases to also omit byte and key counts from the response. " +
 				"Note: Ctrl+] detaches virsh console on TrueNAS; use close_vm_console to end a session cleanly.",
@@ -132,13 +144,13 @@ func (r *Registry) registerVMConsoleTools() {
 						"items": map[string]interface{}{
 							"type": "string",
 						},
-						"description": "Optional: Named keys to send after text (e.g. Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up/Down/Left/Right, Home/End, Insert/Delete, PageUp/PageDown, F1-F12, Ctrl+C, Alt+F2)",
+						"description": "Optional: Named keys to send after text (e.g. Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up/Down/Left/Right, Home/End, Insert/Delete, PageUp/PageDown, F1-F12, Ctrl+C, Ctrl+L, Alt+F2)",
 					},
 					"cursor_keys": map[string]interface{}{
 						"type":        "string",
 						"enum":        []string{vmConsoleCursorKeysAuto, vmConsoleCursorKeysNormal, vmConsoleCursorKeysApplication},
 						"default":     vmConsoleCursorKeysAuto,
-						"description": "Optional: Override encoding of arrow keys (Up, Down, Left, Right) and Home/End for this call only: auto (default, use tracked DECCKM mode), normal (CSI: ESC [ ...), or application (SS3: ESC O ...). If arrows do not respond in a full-screen menu, retry with cursor_keys=application.",
+						"description": "Optional: Override encoding of arrow keys (Up, Down, Left, Right) and Home/End for this call only: auto (default, use tracked DECCKM mode), normal (CSI: ESC [ ...), or application (SS3: ESC O ...). Use application only for full-screen apps that turn on DECCKM; keep auto/normal at GRUB (SS3 drops GRUB to its command prompt; Esc returns to the menu).",
 					},
 					"sensitive": map[string]interface{}{
 						"type":        "boolean",
@@ -277,7 +289,9 @@ func (r *Registry) planOpenVMConsole(ctx context.Context, client *truenas.Client
 	if err != nil {
 		return nil, err
 	}
-	if priv.Present {
+	if !priv.Present {
+		blocked = append(blocked, "TrueNAS auth.me did not report account privileges; cannot verify required privileges for VM serial console")
+	} else {
 		if !priv.WebShell {
 			blocked = append(blocked, "TrueNAS account lacks the web_shell privilege required for /websocket/shell")
 		}
@@ -373,6 +387,7 @@ func (r *Registry) executeOpenVMConsole(ctx context.Context, client *truenas.Cli
 	if state != "RUNNING" {
 		return "", fmt.Errorf("cannot open serial console for VM %q (id %d): VM state is now %s (must be RUNNING)", vmName, vmID, state)
 	}
+	vmPID, _ := extractZFSInt64(statusObj["pid"])
 
 	if err := r.vmConsoles.reserveSlot(vmID, vmName); err != nil {
 		return "", err
@@ -402,6 +417,8 @@ func (r *Registry) executeOpenVMConsole(ctx context.Context, client *truenas.Cli
 	}
 
 	session := newVMConsoleSession(sessionID, vmID, vmName, domain, cols, rows, shell, r.vmConsoles.sessionEnded)
+	session.vmPID = vmPID
+	session.statusInterval = r.vmConsoles.statusInterval
 	if err := r.vmConsoles.registerSession(session); err != nil {
 		reserved = false
 		session.Close("manager closed")
@@ -439,6 +456,12 @@ func (r *Registry) executeOpenVMConsole(ctx context.Context, client *truenas.Cli
 		"idle_timeout_seconds": int(r.vmConsoles.idleTimeout / time.Second),
 		"note":                 "Use read_vm_console to read updates, send_vm_console_keys to type input, and close_vm_console when done.",
 	}
+	if len(snap.Highlights) > 0 {
+		out["highlights"] = snap.Highlights
+	}
+	if snap.HasOutput {
+		out["last_output_age_seconds"] = snap.LastOutputAgeSeconds
+	}
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return "", err
@@ -457,7 +480,7 @@ func formatOpenVMShellError(ver truenas.Version, vmName string, vmID int, err er
 	return fmt.Errorf("failed to open serial console for VM %q (id %d): %w", vmName, vmID, err)
 }
 
-func (r *Registry) handleReadVMConsole(ctx context.Context, _ *truenas.Client, args map[string]interface{}) (string, error) {
+func (r *Registry) handleReadVMConsole(ctx context.Context, client *truenas.Client, args map[string]interface{}) (string, error) {
 	consoleID, _ := args["console_id"].(string)
 	waitFor, err := optionalStringArg(args, "wait_for")
 	if err != nil {
@@ -475,6 +498,14 @@ func (r *Registry) handleReadVMConsole(ctx context.Context, _ *truenas.Client, a
 	}
 	if len(waitRegexStr) > vmConsoleMaxWaitPatternBytes {
 		return "", fmt.Errorf("wait_for_regex exceeds maximum length of %d bytes", vmConsoleMaxWaitPatternBytes)
+	}
+
+	scrollbackLines, _, err := vmIntArg(args, "scrollback_lines", 0)
+	if err != nil {
+		return "", err
+	}
+	if scrollbackLines < 0 || scrollbackLines > defaultVMConsoleScrollback {
+		return "", fmt.Errorf("scrollback_lines must be between 0 and %d", defaultVMConsoleScrollback)
 	}
 
 	var waitRe *regexp.Regexp
@@ -514,26 +545,52 @@ func (r *Registry) handleReadVMConsole(ctx context.Context, _ *truenas.Client, a
 		return "", err
 	}
 
-	snap, err := session.readScreen(ctx, waitFor, waitRe, timeout)
+	session.checkVMStatus(ctx, client)
+
+	snap, err := session.readScreenWithScrollback(ctx, waitFor, waitRe, timeout, scrollbackLines)
 	if err != nil {
 		return "", err
 	}
+	if snap.TimedOut && snap.Connected {
+		session.checkVMStatus(ctx, client)
+		s2, err2 := session.readScreenWithScrollback(ctx, "", nil, 0, scrollbackLines)
+		if err2 == nil && !s2.Connected {
+			s2.Matched = snap.Matched
+			s2.TimedOut = snap.TimedOut
+			snap = s2
+		}
+	}
 
 	out := map[string]interface{}{
-		"console_id":       snap.ConsoleID,
-		"vm_id":            snap.VMID,
-		"vm_name":          snap.VMName,
-		"cols":             snap.Cols,
-		"rows":             snap.Rows,
-		"cursor":           map[string]interface{}{"row": snap.CursorRow, "col": snap.CursorCol, "hidden": snap.CursorHidden},
-		"alt_screen":       snap.AltScreen,
-		"cursor_keys_mode": snap.CursorKeysMode,
-		"screen":           snap.Screen,
-		"truncated":        snap.Truncated,
-		"connected":        snap.Connected,
+		"console_id":                 snap.ConsoleID,
+		"vm_id":                      snap.VMID,
+		"vm_name":                    snap.VMName,
+		"cols":                       snap.Cols,
+		"rows":                       snap.Rows,
+		"cursor":                     map[string]interface{}{"row": snap.CursorRow, "col": snap.CursorCol, "hidden": snap.CursorHidden},
+		"alt_screen":                 snap.AltScreen,
+		"cursor_keys_mode":           snap.CursorKeysMode,
+		"screen":                     snap.Screen,
+		"truncated":                  snap.Truncated,
+		"scrollback_available_lines": snap.ScrollbackAvailable,
+		"connected":                  snap.Connected,
 	}
-	if !snap.Connected && snap.CloseReason != "" {
-		out["close_reason"] = snap.CloseReason
+	if len(snap.Highlights) > 0 {
+		out["highlights"] = snap.Highlights
+	}
+	if snap.HasOutput {
+		out["last_output_age_seconds"] = snap.LastOutputAgeSeconds
+	}
+	if scrollbackLines > 0 {
+		out["scrollback"] = snap.Scrollback
+		out["scrollback_lines"] = snap.ScrollbackLines
+		out["scrollback_truncated"] = snap.ScrollbackTruncated
+	}
+	if !snap.Connected {
+		if snap.CloseReason != "" {
+			out["close_reason"] = snap.CloseReason
+		}
+		out["note"] = "Console session ended; call open_vm_console again to start a new session."
 	}
 	if waiting {
 		out["matched"] = snap.Matched

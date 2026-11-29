@@ -406,7 +406,7 @@
   },
   {
     "name": "create_dataset",
-    "description": "Create a ZFS dataset (filesystem or volume) for storage. This tool is reusable for SMB shares, NFS exports, iSCSI LUNs, and application storage. Supports native ZFS encryption (encryption=true with encryption_options), compression, quotas, and advanced ZFS features.\n\n**WIZARD GUIDANCE FOR LLM:**\nWhen helping users create datasets, ask these questions in order:\n\n1. **Pool Selection**: Query available pools first, ask which pool to use\n2. **Dataset Name**: Suggest format 'pool/shares/name' or 'pool/apps/name'\n3. **Dataset Type**: FILESYSTEM (default, for files) or VOLUME (for block storage/VMs)\n4. **Share Type Optimization** (if for sharing):\n   - SMB: Windows/Mac file shares (recommend for SMB shares)\n   - NFS: Unix/Linux file shares\n   - MULTIPROTOCOL: Both SMB and NFS access\n   - APPS: Application storage\n   - GENERIC: General purpose (default)\n5. **Encryption** (recommend for sensitive data):\n   - Ask: \"Is this for sensitive data?\"\n   - If yes: set encryption=true and encryption_options with exactly ONE method; ask which the user wants and do not default to one: generate_key=true, passphrase (8-512 bytes) or key (64 hex characters). encryption_options without encryption=true is rejected\n   - generate_key: TrueNAS stores the key in its key database and does not return it; this tool cannot export it, so tell the user to back it up in the TrueNAS web UI (Datasets \u003e select the dataset \u003e Encryption \u003e Export Key) and keep a copy somewhere other than this system\n   - passphrase: TrueNAS does not store it; if it is lost the data is lost\n   - key: the user must keep it; this tool does not return or recover it\n   - Under a passphrase-encrypted parent, the new dataset must use a passphrase (TrueNAS refuses generate_key and key there)\n   - The algorithm is not configurable through this tool; new encrypted datasets use AES-256-GCM\n6. **Compression**: LZ4 (recommended, balanced), ZSTD (modern), GZIP (higher compression), OFF\n7. **Space Quota** (optional): Ask if they want to limit size\n8. **ACL Type** (for SMB): NFSV4 (recommended for SMB/Windows), POSIX (Unix)\n9. **Advanced** (usually skip unless user asks):\n   - Deduplication: Warn about RAM overhead, recommend OFF\n   - Checksum, snapdir, atime, readonly\n\n**IMPORTANT RECOMMENDATIONS:**\n- For SMB shares: share_type=SMB, acltype=NFSV4, compression=LZ4\n- For NFS exports: share_type=NFS, acltype=POSIX, compression=LZ4\n- For multi-protocol: share_type=MULTIPROTOCOL, acltype=NFSV4\n- For apps: share_type=APPS, compression=LZ4 or ZSTD\n- Always recommend compression=LZ4 unless user has specific needs\n- Warn: Deduplication uses ~5GB RAM per TB, not recommended for most users\n- Warn: Encryption cannot be removed later, only option is to copy data elsewhere\n\n**BEFORE EXECUTING:**\n1. Use dry_run=true to preview the configuration\n2. Display summary showing: name, type, optimization, compression, encryption, quota, mountpoint\n3. Get explicit user confirmation with \"Shall I proceed?\"\n4. Warn: This is a WRITE operation creating permanent storage\n5. If encryption enabled, remind the user of the key-backup note for the chosen method after creation\n\n**DRY RUN:**\nSet dry_run=true to preview what will be created without executing. The preview's ancestors_to_create lists any missing parent datasets that would be created (create_ancestors defaults to true), from parent to child. Those ancestors are created with no properties of their own; they inherit compression, ACL type and encryption from their parent and have no quota of their own, and do not receive this dataset's share_type, compression or encryption. Under an unencrypted parent, ancestors of an encrypted dataset are unencrypted. The preview fails if the pool does not exist, the dataset already exists, or the name is invalid. Show user the preview, then ask for confirmation to proceed.",
+    "description": "Create a ZFS dataset (filesystem or volume) for storage. This tool is reusable for SMB shares, NFS exports, iSCSI LUNs, and application storage. Supports native ZFS encryption (encryption=true with encryption_options), compression, quotas, and advanced ZFS features.\n\n**WIZARD GUIDANCE FOR LLM:**\nWhen helping users create datasets, ask these questions in order:\n\n1. **Pool Selection**: Query available pools first, ask which pool to use\n2. **Dataset Name**: Suggest format 'pool/shares/name' or 'pool/apps/name'\n3. **Dataset Type**: FILESYSTEM (default, for files) or VOLUME (for block storage/VMs)\n4. **Share Type Optimization** (if for sharing):\n   - SMB: Windows/Mac file shares (recommend for SMB shares)\n   - NFS: Unix/Linux file shares\n   - MULTIPROTOCOL: Both SMB and NFS access\n   - APPS: Application storage\n   - GENERIC: General purpose (default)\n5. **Encryption** (recommend for sensitive data):\n   - Ask: \"Is this for sensitive data?\"\n   - If yes: set encryption=true and encryption_options with exactly ONE method; ask which the user wants and do not default to one: generate_key=true, passphrase (8-512 bytes) or key (64 hex characters). encryption_options without encryption=true is rejected\n   - generate_key: TrueNAS stores the key in its key database and does not return it; this tool cannot export it, so tell the user to back it up in the TrueNAS web UI (Datasets \u003e select the dataset \u003e Encryption \u003e Export Key) and keep a copy somewhere other than this system\n   - passphrase: TrueNAS does not store it; if it is lost the data is lost\n   - key: the user must keep it; this tool does not return or recover it\n   - Under a passphrase-encrypted parent, the new dataset must use a passphrase (TrueNAS refuses generate_key and key there)\n   - The algorithm is not configurable through this tool; new encrypted datasets use AES-256-GCM\n6. **Compression**: LZ4 (recommended, balanced), ZSTD (modern), GZIP (higher compression), OFF\n7. **Space Quota** (optional): Ask if they want to limit size\n8. **ACL Type** (for SMB): NFSV4 (recommended for SMB/Windows), POSIX (Unix)\n9. **Advanced** (usually skip unless user asks):\n   - Deduplication: Warn about RAM overhead, recommend OFF\n   - Checksum, snapdir, atime, readonly\n\n**IMPORTANT RECOMMENDATIONS:**\n- For SMB shares: share_type=SMB, acltype=NFSV4, compression=LZ4\n- For NFS exports: share_type=NFS, acltype=POSIX, compression=LZ4\n- For multi-protocol: share_type=MULTIPROTOCOL, acltype=NFSV4\n- For apps: share_type=APPS, compression=LZ4 or ZSTD\n- Always recommend compression=LZ4 unless user has specific needs\n- Warn: Deduplication uses ~5GB RAM per TB, not recommended for most users\n- Warn: Encryption cannot be removed later, only option is to copy data elsewhere\n\n**BEFORE EXECUTING:**\n1. Use dry_run=true to preview the configuration\n2. Display summary showing: name, type, optimization, compression, encryption, quota, mountpoint\n3. Get explicit user confirmation with \"Shall I proceed?\"\n4. Warn: This is a WRITE operation creating permanent storage\n5. If encryption enabled, remind the user of the key-backup note for the chosen method after creation\n\n**DRY RUN:**\nSet dry_run=true to preview what will be created without executing. The preview's ancestors_to_create lists any missing parent datasets that would be created (create_ancestors defaults to true), from parent to child. Those ancestors are created with no properties of their own; they inherit compression, ACL type and encryption from their parent and have no quota of their own, and do not receive this dataset's share_type, compression or encryption. Under an unencrypted parent, ancestors of an encrypted dataset are unencrypted. The preview fails if the pool does not exist, the dataset already exists, or the name is invalid. Show user the preview, then ask for confirmation to proceed. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "properties": {
         "acltype": {
@@ -442,6 +442,10 @@
             "OFF",
             "INHERIT"
           ],
+          "type": "string"
+        },
+        "confirmation_token": {
+          "description": "Required to execute. Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
           "type": "string"
         },
         "create_ancestors": {
@@ -596,7 +600,7 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "destructiveHint": false,
+      "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false
     }
@@ -1006,9 +1010,13 @@
   },
   {
     "name": "create_snapshot",
-    "description": "Create a ZFS snapshot of a dataset now, for example before changing it. Returns the resulting snapshot name and, for a recursive snapshot, the datasets it was taken on. No retention applies unless the name matches a periodic snapshot task's naming schema; the preview warns about that, about replications that may ship it, and about replication targets. Refused if a snapshot with that name already exists on any dataset it would cover. Use dry_run to preview.",
+    "description": "Create a ZFS snapshot of a dataset now, for example before changing it. Returns the resulting snapshot name and, for a recursive snapshot, the datasets it was taken on. No retention applies unless the name matches a periodic snapshot task's naming schema; the preview warns about that, about replications that may ship it, and about replication targets. Refused if a snapshot with that name already exists on any dataset it would cover. A snapshot of one dataset runs directly; recursive=true needs confirmation: without a confirmation_token it returns a preview and a token bound to the covered datasets and creates nothing. Use dry_run to preview.",
     "inputSchema": {
       "properties": {
+        "confirmation_token": {
+          "description": "Required to execute a call that needs confirmation (see the description). Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
+          "type": "string"
+        },
         "dataset": {
           "description": "Required: Dataset or zvol to snapshot (e.g. 'tank/data')",
           "type": "string"
@@ -1024,7 +1032,7 @@
         },
         "recursive": {
           "default": false,
-          "description": "Optional: Also snapshot every child dataset, atomically (default: false)",
+          "description": "Optional: Also snapshot every child dataset, atomically (default: false); needs confirmation",
           "type": "boolean"
         }
       },
@@ -1043,7 +1051,7 @@
   },
   {
     "name": "create_user",
-    "description": "Create a local user account. password_mode chooses how it signs in: 'disabled' (the default: no password login), 'random' (TrueNAS-strength random password generated when the call executes and returned once, in the result only) or 'set' (the password argument). The primary group is a new group named after the user unless group names an existing one. Never grants sudo, TrueNAS roles or membership of built-in or administrative groups (such as builtin_administrators, wheel or root); those groups, and groups with roles or sudo, are refused as group or in add_groups, and sudo or role arguments are refused outright. Another user's primary group (such as the group created with that user) is refused as group or in add_groups, since membership grants that user's group file access. Refused for root, admin, truenas_admin, names that already exist (as a user, or as a group when group is omitted) and uids below 1000. With home, a new directory home/\u003cusername\u003e is created; it is refused if that path already exists. The preview shows every field that will be set; it never shows a password. A set or generated password passes through the AI assistant and appears in the client's chat transcript. If the result of a random-password call is lost or cancelled, the account has a password nobody saw; set a new one with update_user. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "description": "Create a local user account. password_mode chooses how it signs in: 'disabled' (the default: no password login), 'random' (TrueNAS-strength random password generated when the call executes; not returned in the result unless return_password is true, in which case it is returned once as generated_password) or 'set' (the password argument). The primary group is a new group named after the user unless group names an existing one. Never grants sudo, TrueNAS roles or membership of built-in or administrative groups (such as builtin_administrators, wheel or root); those groups, and groups with roles or sudo, are refused as group or in add_groups, and sudo or role arguments are refused outright. Another user's personal group (a group whose name matches the sole user with it as primary group) is refused as group or in add_groups; shared groups that are other users' primary group are allowed with a preview warning. Refused for root, admin, truenas_admin, names that already exist (as a user, or as a group when group is omitted) and uids below 1000. With home, a new directory home/\u003cusername\u003e is created; it is refused if that path already exists. The preview shows every field that will be set and whether a random password will be returned; it never shows a password. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "properties": {
         "add_groups": {
@@ -1096,13 +1104,18 @@
         },
         "password_mode": {
           "default": "disabled",
-          "description": "Optional: 'disabled' (no password login, the default), 'random' (generated when the call executes, returned once in the result) or 'set' (use password)",
+          "description": "Optional: 'disabled' (no password login, the default), 'random' (generated when the call executes; set return_password=true to return it once in the result) or 'set' (use password)",
           "enum": [
             "disabled",
             "random",
             "set"
           ],
           "type": "string"
+        },
+        "return_password": {
+          "default": false,
+          "description": "Optional: Only with password_mode 'random'. When true, return the generated password once as generated_password; when false (the default), set the random password without returning it",
+          "type": "boolean"
         },
         "shell": {
           "description": "Optional: Login shell, a path such as /usr/bin/bash or /usr/sbin/nologin (default: the TrueNAS default)",
@@ -1700,12 +1713,17 @@
   },
   {
     "name": "delete_user",
-    "description": "Delete one local user account with user.delete. Nothing else is deleted: the user's primary group is kept (delete_group false is sent; delete it afterwards with delete_group if it is no longer needed), the home directory and every file the user owns are kept, and files keep the user's numeric uid as owner. Refused for root, admin, truenas_admin and other built-in accounts, uid 0 and the built-in administrator uid, the account this server signs in as, directory service users, users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel), the SMB guest account, and users whose home directory contains a .ssh directory (user.delete always removes \u003chome\u003e/.ssh, so move it away first). The preview shows the user, its groups, what is kept and what is removed (group memberships, the SMB password entry); the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Use dry_run to preview. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "description": "Delete one local user account with user.delete. By default nothing else is deleted: the user's primary group is kept (delete_group false is sent; delete it afterwards with delete_group if it is no longer needed), the home directory and every file the user owns are kept, and files keep the user's numeric uid as owner. Passing delete_group=true opts in to also deleting the user's primary group, and is allowed only when that group is the user's personal group (same name as the user, not built-in or privileged, no other user has it as primary group, and it has no other members, the user itself included as a supplementary member). The result reports the group deleted only if it is gone when read back. Refused for root, admin, truenas_admin and other built-in accounts, uid 0 and the built-in administrator uid, the account this server signs in as, directory service users, users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel), the SMB guest account, and users whose home directory contains a .ssh directory (user.delete always removes \u003chome\u003e/.ssh, so move it away first). The preview shows the user, its groups, what is kept and what is removed (group memberships, the SMB password entry, and the personal primary group if delete_group is true); the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Use dry_run to preview. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "properties": {
         "confirmation_token": {
           "description": "Required to execute. Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
           "type": "string"
+        },
+        "delete_group": {
+          "default": false,
+          "description": "Optional: Also delete the user's primary group (default: false). Allowed only when the primary group is the user's personal group (same name as the user, no other primary-group owners or members, and not built-in or privileged)",
+          "type": "boolean"
         },
         "dry_run": {
           "default": false,
@@ -1819,7 +1837,7 @@
   },
   {
     "name": "dismiss_alert",
-    "description": "Dismiss a system alert by UUID",
+    "description": "Dismiss a system alert by UUID. Refuses unknown UUIDs and already-dismissed alerts, and fails closed without calling alert.dismiss if alert.list errors.",
     "inputSchema": {
       "properties": {
         "dry_run": {
@@ -2167,7 +2185,7 @@
   },
   {
     "name": "get_pending_network_changes",
-    "description": "Show the state of the interface check-in window. `state` is awaiting_checkin (a committed change rolls back automatically in `remaining_seconds` unless checkin_network_changes is called), staged (saved but not applied, for example from the web UI) or none. `last_change` is the last change this server committed and its `outcome` (awaiting_checkin, connection_lost, checked_in, rolled_back, changed_elsewhere or unknown), worked out by comparing the interface with the values before and after the change. Needs an API key with the NETWORK_INTERFACE_WRITE role, because TrueNAS guards these methods with it.",
+    "description": "Show the state of the interface check-in window. `state` is awaiting_checkin (a committed change rolls back automatically in `remaining_seconds` unless checkin_network_changes is called), staged (saved but not applied, for example from the web UI) or none. `last_change` is the last change this server committed or checked in with a `checkin_token` and its `outcome` (awaiting_checkin, connection_lost, checked_in, rolled_back, changed_elsewhere or unknown), worked out by comparing the interface with the values before and after the change. Needs an API key with the NETWORK_INTERFACE_WRITE role, because TrueNAS guards these methods with it.",
     "inputSchema": {
       "properties": {},
       "type": "object"
@@ -2181,7 +2199,7 @@
   },
   {
     "name": "get_pool_capacity_details",
-    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with breakdown by dataset. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
+    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free, usable_utilization_pct), a capacity_note, and breakdown by dataset. utilization_pct and capacity_warning use the raw pool figures, as the system summary does. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
     "inputSchema": {
       "properties": {
         "pool_name": {
@@ -2927,7 +2945,7 @@
   },
   {
     "name": "query_pools",
-    "description": "Query storage pools with their status, capacity, and health information. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
+    "description": "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
     "inputSchema": {
       "properties": {},
       "type": "object"
@@ -3194,13 +3212,20 @@
   },
   {
     "name": "read_vm_console",
-    "description": "Read the current rendered VT100/xterm screen text, cursor position, and tracked cursor_keys_mode (normal or application) of an open VM serial console session. Optionally waits (without busy polling) until wait_for (substring) or wait_for_regex (RE2 regex) appears on the rendered screen, or until timeout_seconds elapses. If the console opened while a full-screen menu was already on screen, cursor_keys_mode may still read normal; if arrow keys do not respond in a full-screen menu, retry send_vm_console_keys with cursor_keys=application.",
+    "description": "Read the current rendered VT100/xterm screen text, cursor position, highlighted regions (highlights, when reverse-video, bold, or non-default-background runs are present), tracked cursor_keys_mode (normal or application), last_output_age_seconds, and optional scrollback of an open VM serial console session. Optionally waits (without busy polling) until wait_for (substring) or wait_for_regex (RE2 regex) appears on the rendered screen, or until timeout_seconds elapses. Full-screen text UIs (such as installers) can appear incomplete until redrawn: send keys=[\"Ctrl+L\"] with send_vm_console_keys, then read again. If the console opened while a full-screen TUI that uses DECCKM was already on screen, cursor_keys_mode may still read normal; only use cursor_keys=application for those apps (keep auto/normal at the GRUB boot menu). Detects if the VM stopped or restarted and marks the session ended (connected=false) so you can call open_vm_console again.",
     "inputSchema": {
       "properties": {
         "console_id": {
           "description": "Opaque console_id returned by open_vm_console",
           "minLength": 1,
           "type": "string"
+        },
+        "scrollback_lines": {
+          "default": 0,
+          "description": "Optional: Include up to N most recent scrolled-off lines above the current screen (0-200, default 0)",
+          "maximum": 200,
+          "minimum": 0,
+          "type": "integer"
         },
         "timeout_seconds": {
           "description": "Optional: Maximum seconds to wait when wait_for or wait_for_regex is set (0-60, default 10 when waiting, 0 otherwise)",
@@ -3400,7 +3425,7 @@
   },
   {
     "name": "restore_alert",
-    "description": "Restore (un-dismiss) a previously dismissed alert by UUID",
+    "description": "Restore (un-dismiss) a previously dismissed alert by UUID. Refuses unknown UUIDs and already-active alerts, and fails closed without calling alert.restore if alert.list errors.",
     "inputSchema": {
       "properties": {
         "dry_run": {
@@ -3625,7 +3650,7 @@
   },
   {
     "name": "send_vm_console_keys",
-    "description": "Send literal text and/or named keys to an open VM serial console session. Literal text is sent first as UTF-8 bytes, followed by any named keys (Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up, Down, Left, Right, Home, End, Insert, Delete, PageUp, PageDown, F1-F12, Ctrl+\u003cA-Z|@|[|\\|]|^|_|?\u003e, Alt+\u003cchar|key\u003e). By default (cursor_keys=auto), arrow keys and Home/End follow the session's tracked DECCKM mode; if arrows do not respond in a full-screen menu, retry with cursor_keys=application. Payload is capped at 4096 bytes and 256 keys per call. Input is NEVER echoed in responses or written to server logs; set sensitive=true for passwords or passphrases to also omit byte and key counts from the response. Note: Ctrl+] detaches virsh console on TrueNAS; use close_vm_console to end a session cleanly.",
+    "description": "Send literal text and/or named keys to an open VM serial console session. Literal text is sent first as UTF-8 bytes, followed by any named keys (Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up, Down, Left, Right, Home, End, Insert, Delete, PageUp, PageDown, F1-F12, Ctrl+\u003cA-Z|@|[|\\|]|^|_|?\u003e, Alt+\u003cchar|key\u003e). By default (cursor_keys=auto), arrow keys and Home/End follow the session's tracked DECCKM mode. Use cursor_keys=application only for full-screen apps (such as ncurses/dialog installers) that enable DECCKM; keep auto or normal (ESC [ ...) at the GRUB boot menu, because application mode (ESC O ...) drops GRUB to its command prompt (send Esc to return to the GRUB menu). Send keys=[\"Ctrl+L\"] to redraw incomplete full-screen installer or TUI screens before reading. Warning: do not run 'exit' at the GRUB command prompt, as it can trigger a UEFI firmware exception and hang the VM (use Esc to return to the menu, 'reboot' to restart from GRUB, or recover with stop_vm force=true followed by start_vm). Payload is capped at 4096 bytes and 256 keys per call. Input is NEVER echoed in responses or written to server logs; set sensitive=true for passwords or passphrases to also omit byte and key counts from the response. Note: Ctrl+] detaches virsh console on TrueNAS; use close_vm_console to end a session cleanly.",
     "inputSchema": {
       "properties": {
         "console_id": {
@@ -3635,7 +3660,7 @@
         },
         "cursor_keys": {
           "default": "auto",
-          "description": "Optional: Override encoding of arrow keys (Up, Down, Left, Right) and Home/End for this call only: auto (default, use tracked DECCKM mode), normal (CSI: ESC [ ...), or application (SS3: ESC O ...). If arrows do not respond in a full-screen menu, retry with cursor_keys=application.",
+          "description": "Optional: Override encoding of arrow keys (Up, Down, Left, Right) and Home/End for this call only: auto (default, use tracked DECCKM mode), normal (CSI: ESC [ ...), or application (SS3: ESC O ...). Use application only for full-screen apps that turn on DECCKM; keep auto/normal at GRUB (SS3 drops GRUB to its command prompt; Esc returns to the menu).",
           "enum": [
             "auto",
             "normal",
@@ -3644,7 +3669,7 @@
           "type": "string"
         },
         "keys": {
-          "description": "Optional: Named keys to send after text (e.g. Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up/Down/Left/Right, Home/End, Insert/Delete, PageUp/PageDown, F1-F12, Ctrl+C, Alt+F2)",
+          "description": "Optional: Named keys to send after text (e.g. Enter, Tab, Shift+Tab, Backspace, Esc, Space, Up/Down/Left/Right, Home/End, Insert/Delete, PageUp/PageDown, F1-F12, Ctrl+C, Ctrl+L, Alt+F2)",
           "items": {
             "type": "string"
           },
@@ -4456,7 +4481,7 @@
   },
   {
     "name": "update_group",
-    "description": "Change a local group: its SMB flag and its members (add_members, remove_members). Refused for built-in groups, administrative groups (such as builtin_administrators, wheel or root), groups with TrueNAS roles or sudo, and directory service groups. Never changes sudo, roles, the gid or the name. Members added or removed must be local users; root, admin, truenas_admin and other built-in accounts, the account this server signs in as, and users with roles or sudo are refused. Adding a member to a group that is another user's primary group (such as the group created with that user) is refused. The preview shows each change with the current members; the confirmation is bound to the group's current settings and members, so a change after the preview needs a new one. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "description": "Change a local group: its SMB flag and its members (add_members, remove_members). Refused for built-in groups, administrative groups (such as builtin_administrators, wheel or root), groups with TrueNAS roles or sudo, and directory service groups. Never changes sudo, roles, the gid or the name. Members added or removed must be local users; root, admin, truenas_admin and other built-in accounts, the account this server signs in as, and users with roles or sudo are refused. Adding a member to another user's personal group (a group whose name matches the sole user with it as primary group) is refused; shared groups that are other users' primary group are allowed with a preview warning. Removing a user whose primary group is this group is refused because membership comes from the user's primary group; change it with update_user first. The preview shows each change with the current members; the confirmation is bound to the group's current settings and members, so a change after the preview needs a new one. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "properties": {
         "add_members": {
@@ -4840,7 +4865,7 @@
   },
   {
     "name": "update_user",
-    "description": "Change a local user account: full name, email, shell, SMB and SSH password login, locked, password (password_mode 'disabled', 'random' or 'set'; a random password is generated when the call executes and returned once, in the result only), primary group and secondary groups (add_groups, remove_groups). Refused for root, admin, truenas_admin and other built-in accounts, the account this server signs in as, directory service users, and users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel). Never changes sudo, roles, the uid or the username; built-in and administrative groups, and groups with roles or sudo, are refused in group, add_groups and remove_groups. Another user's primary group (such as the group created with that user) is refused in group and add_groups; leaving one with remove_groups is allowed. home can only be set for a user without a home directory, and creates a new directory home/\u003cusername\u003e; moving an existing home directory is refused. The preview shows each change with its current value and never shows a password; the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Any other local account, service accounts (such as replication or rsync users) included, can have its password reset, SSH password login turned on or shell changed. A set or generated password passes through the AI assistant and appears in the client's chat transcript. If the result of a random-password call is lost or cancelled, the account has a password nobody saw; set a new one with update_user. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "description": "Change a local user account: full name, email, shell, SMB and SSH password login, locked, password (password_mode 'disabled', 'random' or 'set'; a random password is generated when the call executes and is not returned unless return_password is true, in which case it is returned once as generated_password), primary group and secondary groups (add_groups, remove_groups). Refused for root, admin, truenas_admin and other built-in accounts, the account this server signs in as, directory service users, and users that have TrueNAS roles or sudo or belong to an administrative group (such as builtin_administrators or wheel). Never changes sudo, roles, the uid or the username; built-in and administrative groups, and groups with roles or sudo, are refused in group, add_groups and remove_groups. Another user's personal group (a group whose name matches the sole user with it as primary group) is refused in group and add_groups; shared groups that are other users' primary group are allowed with a preview warning, and leaving any group with remove_groups is allowed. home can only be set for a user without a home directory, and creates a new directory home/\u003cusername\u003e; moving an existing home directory is refused. The preview shows each change with its current value (including whether a random password will be returned) and never shows a password; the confirmation is bound to the user's current settings, so a change to the user after the preview needs a new one. Any other local account, service accounts (such as replication or rsync users) included, can have its password reset, SSH password login turned on or shell changed. A supplied password, or a random password returned with return_password=true, appears in the client's transcript. If a random password is not returned or the result is lost or cancelled, the account has a password nobody saw; set a new one with update_user. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "properties": {
         "add_groups": {
@@ -4892,7 +4917,7 @@
         },
         "password_mode": {
           "default": "keep",
-          "description": "Optional: 'keep' (the default: no change), 'disabled' (turn password login off), 'random' (new password generated when the call executes, returned once in the result) or 'set' (use password)",
+          "description": "Optional: 'keep' (the default: no change), 'disabled' (turn password login off), 'random' (new password generated when the call executes; set return_password=true to return it once in the result) or 'set' (use password)",
           "enum": [
             "keep",
             "disabled",
@@ -4910,6 +4935,11 @@
           },
           "maxItems": 32,
           "type": "array"
+        },
+        "return_password": {
+          "default": false,
+          "description": "Optional: Only with password_mode 'random'. When true, return the generated password once as generated_password; when false (the default), set the random password without returning it",
+          "type": "boolean"
         },
         "shell": {
           "description": "Optional: New login shell, a path such as /usr/bin/bash or /usr/sbin/nologin",

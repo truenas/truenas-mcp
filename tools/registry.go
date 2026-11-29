@@ -265,11 +265,11 @@ func (r *Registry) CallTool(ctx context.Context, name string, args map[string]in
 	if err := r.checkVersion(ctx, name); err != nil {
 		return "", err
 	}
-	if destructive {
+	if needsConfirmation(name, args) {
 		return r.callDestructive(ctx, name, tool, args, legacyConfirm)
 	}
 
-	return tool.Handler(ctx, r.client, args)
+	return tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
 }
 
 // withoutKeys returns a copy of args without the named keys.
@@ -510,50 +510,66 @@ func calculateTrendDirection(values []float64) string {
 func calculatePoolCapacity(pool map[string]interface{}) map[string]interface{} {
 	capacity := make(map[string]interface{})
 
-	// Try to get capacity from topology
-	if topology, ok := pool["topology"].(map[string]interface{}); ok {
-		// Look for data vdevs
-		if data, ok := topology["data"].([]interface{}); ok && len(data) > 0 {
-			totalBytes := int64(0)
-			for _, vdevRaw := range data {
-				if vdev, ok := vdevRaw.(map[string]interface{}); ok {
-					if stats, ok := vdev["stats"].(map[string]interface{}); ok {
-						if size, ok := stats["size"].(float64); ok {
-							totalBytes += int64(size)
-						}
-					}
-				}
-			}
-			if totalBytes > 0 {
-				capacity["total_bytes"] = totalBytes
-			}
-		}
-	}
-
-	// Get used/available from root dataset if available
 	if name, ok := pool["name"].(string); ok {
 		capacity["pool_name"] = name
 	}
 
-	// Try to get usage from pool-level stats
-	if usedBytes, ok := pool["allocated"].(float64); ok {
-		capacity["used_bytes"] = int64(usedBytes)
-	}
-
-	if freeBytes, ok := pool["free"].(float64); ok {
-		capacity["available_bytes"] = int64(freeBytes)
-	}
-
-	// Calculate utilization percentage
-	if used, ok := capacity["used_bytes"].(int64); ok {
-		if available, ok := capacity["available_bytes"].(int64); ok {
-			total := used + available
-			if total > 0 {
-				utilPct := (float64(used) / float64(total)) * 100
-				capacity["utilization_pct"] = utilPct
-				capacity["total_bytes"] = total
+	// Sum of data vdev sizes, the fallback for pool.size and the legacy
+	// total_bytes when allocated/free are absent.
+	var topoSum int64
+	if topology, ok := pool["topology"].(map[string]interface{}); ok {
+		if data, ok := topology["data"].([]interface{}); ok {
+			for _, vdevRaw := range data {
+				if vdev, ok := vdevRaw.(map[string]interface{}); ok {
+					if stats, ok := vdev["stats"].(map[string]interface{}); ok {
+						if size, ok := stats["size"].(float64); ok && size > 0 {
+							topoSum += int64(size)
+						}
+					}
+				}
 			}
 		}
+	}
+	if topoSum > 0 {
+		capacity["total_bytes"] = topoSum
+	}
+
+	rawSize, hasRawSize := poolNonNegInt64(pool, "size")
+	if !hasRawSize && topoSum > 0 {
+		rawSize, hasRawSize = topoSum, true
+	}
+
+	alloc, hasAlloc := poolNonNegInt64(pool, "allocated")
+	if hasAlloc {
+		capacity["raw_allocated_bytes"] = alloc
+		capacity["used_bytes"] = alloc
+		capacity["raw_allocated"] = formatBytes(alloc)
+	}
+
+	free, hasFree := poolNonNegInt64(pool, "free")
+	if hasFree {
+		capacity["raw_free_bytes"] = free
+		capacity["available_bytes"] = free
+		capacity["raw_free"] = formatBytes(free)
+	}
+
+	if hasAlloc && hasFree {
+		total := alloc + free
+		if !hasRawSize && total > 0 {
+			rawSize = total
+			hasRawSize = true
+		}
+		if total > 0 {
+			capacity["total_bytes"] = total
+			utilPct := (float64(alloc) / float64(total)) * 100
+			capacity["raw_utilization_pct"] = utilPct
+			capacity["utilization_pct"] = utilPct
+		}
+	}
+
+	if hasRawSize {
+		capacity["raw_size_bytes"] = rawSize
+		capacity["raw_size"] = formatBytes(rawSize)
 	}
 
 	return capacity

@@ -96,7 +96,7 @@ func handleGetVMGuestIPs(ctx context.Context, client *truenas.Client, args map[s
 	rawIfaces, err := client.Call(ctx, "vm.get_guest_network_interfaces", vmID)
 	if err != nil {
 		if isMethodNotFoundErr(err) {
-			return "", needsNewerTrueNASError("get_vm_guest_ips", "vm.get_guest_network_interfaces")
+			return "", needsNewerTrueNASError(client, "get_vm_guest_ips", "vm.get_guest_network_interfaces")
 		}
 		if isVMMissingErr(err) {
 			return "", fmt.Errorf("VM %s not found", formatVMLabel(vmName, vmID))
@@ -194,9 +194,17 @@ func isMethodNotFoundErr(err error) bool {
 }
 
 // needsNewerTrueNASError is the error for a tool whose middleware method the
-// connected TrueNAS build does not serve (method not found).
-func needsNewerTrueNASError(tool, method string) error {
-	return fmt.Errorf("%s requires TrueNAS 28.0 or later; %s is not available on this TrueNAS release, so nothing was executed", tool, method)
+// connected TrueNAS build does not serve (method not found). When the
+// connected build already passed the tool's minimum-version gate (such as a
+// -MASTER build), report that the method is missing on this build directly
+// instead of claiming it requires a newer release.
+func needsNewerTrueNASError(client *truenas.Client, tool, method string) error {
+	if client != nil {
+		if v, err, ok := client.CachedServerVersion(); ok && err == nil && !v.IsZero() && toolUnavailableError(tool, v) == nil {
+			return fmt.Errorf("%s is not available on this TrueNAS build (%s); nothing was executed", method, v)
+		}
+	}
+	return fmt.Errorf("%s requires TrueNAS %s or later; %s is not available on this TrueNAS release, so nothing was executed", tool, versionRangeOf(tool).min(), method)
 }
 
 // isGuestAgentErr reports whether err is the middleware's error for a QEMU

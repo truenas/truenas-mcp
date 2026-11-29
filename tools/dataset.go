@@ -158,6 +158,7 @@ func (r *Registry) registerDatasetTools() {
 		},
 		Handler: handleCreateDataset,
 		Plan:    planCreateDataset,
+		Execute: executeCreateDataset,
 	}
 }
 
@@ -301,6 +302,32 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 		current["ancestors_note"] = ancestorsNote
 	}
 
+	dsType, _ := payload["type"].(string)
+	facts := []string{
+		confirmFact("dataset", name),
+		confirmFact("type", dsType),
+	}
+	if dsType == "VOLUME" {
+		if volsize, ok := payload["volsize"].(int64); ok && volsize > 0 {
+			facts = append(facts, confirmFact("size", formatBytes(volsize)))
+		}
+	}
+	if mode := encryptionMode(encOpts); mode != "" {
+		facts = append(facts, confirmFact("encryption", mode+" (permanent)"))
+	} else if inheritEnc, ok := payload["inherit_encryption"].(bool); ok {
+		facts = append(facts, confirmFact("inherit encryption", fmt.Sprint(inheritEnc)))
+	}
+	if comp, _ := payload["compression"].(string); comp != "" {
+		facts = append(facts, confirmFact("compression", comp))
+	}
+	if quota, ok := payload["quota"].(int64); ok && quota > 0 {
+		facts = append(facts, confirmFact("quota", formatBytes(quota)))
+	}
+	if len(missing) > 0 {
+		facts = append(facts, confirmFact("ancestors to create", strings.Join(missing, ", ")))
+	}
+	headline := fmt.Sprintf("Create ZFS %s %s", strings.ToLower(dsType), name)
+
 	return &writePlan{
 		Tool:         "create_dataset",
 		Method:       poolDatasetCreateMethod,
@@ -319,6 +346,10 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 				"estimated_path":      fmt.Sprintf("/mnt/%s", name),
 			},
 		}},
+		Bind: map[string]interface{}{
+			"ancestors_to_create": missing,
+		},
+		ConfirmSummary: newConfirmSummary(headline, facts...),
 		Result: map[string]interface{}{
 			"enc_opts": encOpts,
 			"name":     name,

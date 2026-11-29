@@ -70,6 +70,8 @@ var fakeResults = map[string]interface{}{
 	// delete_dataset, update_dataset and export_pool: nothing attached.
 	"pool.attachments":         []interface{}{},
 	"pool.dataset.attachments": []interface{}{},
+	// install_app checks that Apps has a pool selected.
+	"docker.config": map[string]interface{}{"pool": "tank"},
 }
 
 func (f *fakeMiddleware) serve(w http.ResponseWriter, r *http.Request) {
@@ -248,7 +250,7 @@ func TestWriteToolsMatchExpectedList(t *testing.T) {
 		"update_app": Destructive, "run_snapshot_task": Destructive, "run_replication": Destructive,
 		"download_update": Write, "install_app": Write,
 		"start_app": Write, "refresh_directory_cache": Write,
-		"create_dataset": Write, "update_dataset": Destructive, "delete_dataset": Destructive,
+		"create_dataset": Destructive, "update_dataset": Destructive, "delete_dataset": Destructive,
 		"create_pool": Destructive, "export_pool": Destructive, "create_smb_share": Write, "create_nfs_share": Write,
 		"create_scrub_schedule": Write, "run_scrub": Write, "dismiss_alert": Write, "restore_alert": Write,
 		"create_snapshot": Write, "clone_snapshot": Write, "hold_snapshot": Write, "release_snapshot": Destructive,
@@ -280,8 +282,8 @@ func TestWriteToolsMatchExpectedList(t *testing.T) {
 			destructive++
 		}
 	}
-	if destructive != 48 {
-		t.Errorf("%d destructive tools, want 48; update docs/safety.md and docs/full-features.md too", destructive)
+	if destructive != 49 {
+		t.Errorf("%d destructive tools, want 49; update docs/safety.md and docs/full-features.md too", destructive)
 	}
 	for name, s := range toolSafety {
 		if s.Overwrites {
@@ -408,8 +410,8 @@ func TestDestructiveToolsRequireToken(t *testing.T) {
 		}
 	}
 	// Write tools that are not destructive run without a token.
-	if _, err := r.CallTool(t.Context(), "create_dataset", map[string]interface{}{"name": "tank/x"}); err != nil || len(seen["create_dataset"]) != 1 {
-		t.Errorf("create_dataset gated: %v", err)
+	if _, err := r.CallTool(t.Context(), "create_smb_share", map[string]interface{}{"name": "docs", "path": "/mnt/tank/docs"}); err != nil || len(seen["create_smb_share"]) != 1 {
+		t.Errorf("create_smb_share gated: %v", err)
 	}
 }
 
@@ -472,7 +474,7 @@ func TestAnnotationsPresent(t *testing.T) {
 			t.Errorf("%s annotations %+v do not match %v", tool.Name, *a, s.Access)
 		}
 		props := tool.InputSchema["properties"].(map[string]interface{})
-		if _, ok := props["confirmation_token"]; ok != (s.Access == Destructive) {
+		if _, ok := props["confirmation_token"]; ok != (s.Access == Destructive || confirmWhen[tool.Name] != nil) {
 			t.Errorf("%s: confirmation_token parameter present=%v", tool.Name, ok)
 		}
 		if _, ok := props["confirm"]; ok {
@@ -491,9 +493,9 @@ func TestAnnotationsPresent(t *testing.T) {
 	}
 
 	// destructiveHint defaults to true in the spec, so false must be sent.
-	data, _ := json.Marshal(r.tools["create_dataset"].Definition)
+	data, _ := json.Marshal(r.tools["create_smb_share"].Definition)
 	if !strings.Contains(string(data), `"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}`) {
-		t.Errorf("create_dataset JSON: %s", data)
+		t.Errorf("create_smb_share JSON: %s", data)
 	}
 }
 

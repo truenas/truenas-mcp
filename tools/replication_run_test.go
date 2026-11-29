@@ -463,8 +463,18 @@ func TestCreateSnapshot(t *testing.T) {
 		t.Fatal("dry run created a snapshot")
 	}
 
-	// Write, not destructive: no confirmation token is needed.
-	resp = callTool(t, r, "create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "before-upgrade", "recursive": true})
+	// Unconfirmed call returns a confirmation preview and does not create.
+	args := map[string]interface{}{"dataset": "tank/data", "name": "before-upgrade", "recursive": true}
+	resp = callTool(t, r, "create_snapshot", args)
+	if resp["status"] != "confirmation_required" || resp["confirmation_token"] == nil {
+		t.Fatalf("unconfirmed create_snapshot = %v, want confirmation_required", resp)
+	}
+	if len(fake.called("pool.snapshot.create")) != 0 {
+		t.Fatal("unconfirmed call created a snapshot")
+	}
+
+	approved := approve(t, r, "create_snapshot", args)
+	resp = callTool(t, r, "create_snapshot", approved)
 	calls := fake.called("pool.snapshot.create")
 	if len(calls) != 1 {
 		t.Fatalf("pool.snapshot.create calls = %d", len(calls))
@@ -476,6 +486,27 @@ func TestCreateSnapshot(t *testing.T) {
 	}
 	if resp["snapshot"] != "tank/data@before-upgrade" || resp["created"] != true || resp["snapshots_created_count"] != 2.0 {
 		t.Errorf("response = %v", resp)
+	}
+
+	// A snapshot of one dataset runs directly, without a token.
+	resp = callTool(t, r, "create_snapshot", map[string]interface{}{"dataset": "tank/other", "name": "single"})
+	if resp["snapshot"] != "tank/other@single" || resp["created"] != true || len(fake.called("pool.snapshot.create")) != 2 {
+		t.Errorf("non-recursive create_snapshot = %v", resp)
+	}
+
+	// New child dataset appearing between preview and confirm rejects the token.
+	datasets2 := []string{"tank", "tank/data", "tank/data/a"}
+	snaps2 := []map[string]interface{}{}
+	r2, fake2, _ := newRunRegistry(t, nil, nil, datasets2, &snaps2, &runFake{})
+	recArgs := map[string]interface{}{"dataset": "tank/data", "name": "bind-test", "recursive": true}
+	tok2 := approve(t, r2, "create_snapshot", recArgs)
+	// Mutate dataset list via a new handle response: replace one dataset name in place.
+	datasets2[2] = "tank/data/b"
+	if _, err := r2.CallTool(t.Context(), "create_snapshot", tok2); err == nil || !strings.Contains(err.Error(), "changed since the preview") {
+		t.Errorf("expected stale-token refusal when covered datasets changed, got err=%v", err)
+	}
+	if n := len(fake2.called("pool.snapshot.create")); n != 0 {
+		t.Errorf("stale token created snapshot: %d calls", n)
 	}
 
 	for _, tc := range []struct {
@@ -494,7 +525,30 @@ func TestCreateSnapshot(t *testing.T) {
 			t.Errorf("%v: err = %v, want %q", tc.args, err, tc.want)
 		}
 	}
-	if n := len(fake.called("pool.snapshot.create")); n != 1 {
+	if n := len(fake.called("pool.snapshot.create")); n != 2 { // the recursive and the single-dataset create above
 		t.Errorf("refused creates still called pool.snapshot.create: %d calls", n)
+	}
+}
+
+// Under --require-human-confirm, a snapshot of one dataset still runs on a
+// client without elicitation; a recursive one is refused.
+func TestCreateSnapshotRecursiveOnlyNeedsConfirmation(t *testing.T) {
+	datasets := []string{"tank", "tank/data", "tank/data/a"}
+	snaps := []map[string]interface{}{}
+	r, fake, _ := newRunRegistry(t, nil, nil, datasets, &snaps, &runFake{})
+	if err := r.SetPolicy(Policy{RequireHumanConfirm: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CallTool(t.Context(), "create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "one", "recursive": false}); err != nil {
+		t.Fatalf("non-recursive: %v", err)
+	}
+	if n := len(fake.called("pool.snapshot.create")); n != 1 {
+		t.Fatalf("pool.snapshot.create calls = %d, want 1", n)
+	}
+	if _, err := r.CallTool(t.Context(), "create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "all", "recursive": true}); err == nil {
+		t.Error("recursive create_snapshot ran under --require-human-confirm without elicitation")
+	}
+	if n := len(fake.called("pool.snapshot.create")); n != 1 {
+		t.Errorf("pool.snapshot.create calls = %d after the refused recursive call, want 1", n)
 	}
 }

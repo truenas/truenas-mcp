@@ -2214,10 +2214,10 @@ func TestVMToolsHiddenAndRefusedUnderReadOnly(t *testing.T) {
 }
 
 // TestResetVMMethodNotFoundIsFriendly checks that a MASTER build that does
-// not serve vm.reset gets the same "needs a newer TrueNAS" message as
-// get_vm_guest_ips, while other vm.reset errors are passed through.
+// not serve vm.reset reports the missing method on that build directly (same
+// helper as get_vm_guest_ips), while other vm.reset errors are passed through.
 func TestResetVMMethodNotFoundIsFriendly(t *testing.T) {
-	const want = "reset_vm requires TrueNAS 28.0 or later; vm.reset is not available on this TrueNAS release, so nothing was executed"
+	const want = "vm.reset is not available on this TrueNAS build (27.1.0-MASTER); nothing was executed"
 	for _, tc := range []struct {
 		name   string
 		rpcErr map[string]interface{}
