@@ -2881,7 +2881,7 @@ func TestNetworkInterfaceDropWaitIsCapped(t *testing.T) {
 			t.Fatalf("expected connection_lost with outcome_pending and rollback_at, got: %v", body)
 		}
 		msg, _ := body["message"].(string)
-		for _, want := range []string{"outcome is not known yet", "rollback_at", "get_pending_network_changes", "reconnect"} {
+		for _, want := range []string{"outcome is not known yet", "rollback_at", "Call get_pending_network_changes now", "reconnect"} {
 			if !strings.Contains(msg, want) {
 				t.Errorf("capped message missing %q:\n%s", want, msg)
 			}
@@ -2926,19 +2926,27 @@ func TestNetworkInterfaceDropWaitIsCapped(t *testing.T) {
 		}
 	})
 
-	t.Run("dropWaitDeadline takes the earliest of window, cap and context", func(t *testing.T) {
+	t.Run("dropCapAt and dropWaitDeadline take the right bounds", func(t *testing.T) {
 		start := time.Now()
+		if got, want := dropCapAt(start, start.Add(time.Second)), start.Add(dropWaitCap); !got.Equal(want) {
+			t.Errorf("early error: cap = %v, want %v", got, want)
+		}
+		late := start.Add(dropWaitCap + 20*time.Second)
+		if got := dropCapAt(start, late); !got.Equal(late) {
+			t.Errorf("late error: cap = %v, want the post-error window %v", got, late)
+		}
+		capAt := start.Add(dropWaitCap)
 		far := start.Add(time.Hour)
-		if got, want := dropWaitDeadline(context.Background(), start, far), start.Add(dropWaitCap); !got.Equal(want) {
-			t.Errorf("no ctx deadline: got %v, want cap %v", got, want)
+		if got := dropWaitDeadline(context.Background(), capAt, far); !got.Equal(capAt) {
+			t.Errorf("no ctx deadline: got %v, want cap %v", got, capAt)
 		}
 		near := start.Add(time.Second)
-		if got := dropWaitDeadline(context.Background(), start, near); !got.Equal(near) {
+		if got := dropWaitDeadline(context.Background(), capAt, near); !got.Equal(near) {
 			t.Errorf("window before cap: got %v, want %v", got, near)
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), start.Add(20*time.Second))
 		defer cancel()
-		if got, want := dropWaitDeadline(ctx, start, far), start.Add(20*time.Second-dropReplyMargin); !got.Equal(want) {
+		if got, want := dropWaitDeadline(ctx, capAt, far), start.Add(20*time.Second-dropReplyMargin); !got.Equal(want) {
 			t.Errorf("ctx deadline: got %v, want %v", got, want)
 		}
 	})
@@ -3180,4 +3188,140 @@ func TestPrimaryIPv4RemovalRisks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// dropCommitLate makes interface.commit apply and then, after delay, close
+// the connection without replying, like a link that went quiet and is only
+// noticed later. When refuse is set, new connections are refused from then
+// on. after, if set, runs (under the fake's lock) right before the close.
+func dropCommitLate(fake *fakeMiddleware, delay time.Duration, refuse bool, after func()) {
+	var once sync.Once
+	fake.drop = func(method string) bool {
+		hit := false
+		if method == "interface.commit" {
+			once.Do(func() {
+				time.Sleep(delay)
+				if refuse {
+					fake.refuse.Store(true)
+				}
+				if after != nil {
+					after()
+				}
+				hit = true
+			})
+		}
+		return hit
+	}
+}
+
+// holdAfterCommit makes method hang (until the test ends) once the commit
+// has dropped.
+func holdAfterCommit(t *testing.T, fake *fakeMiddleware, method string) func() {
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	return func() { fake.holdMethod, fake.hold = method, hold }
+}
+
+func TestNetworkInterfaceLateCommitError(t *testing.T) {
+	args := map[string]interface{}{"interface": "eth0", "add_aliases": []interface{}{netTestStatic6}}
+
+	t.Run("error after the cap still probes and reconnects", func(t *testing.T) {
+		withFastProbe(t)
+		dropWaitCap = 100 * time.Millisecond
+		r, _, fake := netRegistry(t)
+		dropCommitLate(fake, 400*time.Millisecond, false, nil)
+		out, err := r.CallTool(t.Context(), "update_network_interface", approve(t, r, "update_network_interface", args))
+		if err != nil {
+			t.Fatalf("expected a reconnected awaiting_checkin, got: %v", err)
+		}
+		if m := decode(t, out); m["status"] != "awaiting_checkin" || m["reconnected"] != true {
+			t.Errorf("after a late commit error: %s", out)
+		}
+	})
+
+	t.Run("cap counts from before the commit", func(t *testing.T) {
+		withFastProbe(t)
+		rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(time.Minute) }
+		networkProbeBudget = 300 * time.Millisecond
+		dropWaitCap = time.Second
+		r, _, fake := netRegistry(t)
+		dropCommitLate(fake, 500*time.Millisecond, true, nil)
+		approved := approve(t, r, "update_network_interface", args)
+		start := time.Now()
+		_, err := r.CallTool(t.Context(), "update_network_interface", approved)
+		elapsed := time.Since(start)
+		body := replyBody(t, err)
+		if body["status"] != "connection_lost" || body["outcome_pending"] != true {
+			t.Fatalf("expected capped connection_lost, got: %v", body)
+		}
+		// Cap from the commit start: about 1s. Counted from the error it
+		// would be about 1.5s.
+		if elapsed < 900*time.Millisecond || elapsed > 1300*time.Millisecond {
+			t.Errorf("call took %v, want about dropWaitCap from the commit start", elapsed)
+		}
+	})
+
+	t.Run("a hanging probe stops at the loop deadline", func(t *testing.T) {
+		withFastProbe(t)
+		rollbackProbeDeadline = func(time.Time) time.Time { return time.Now().Add(time.Minute) }
+		networkProbeBudget, networkProbeTimeout = 300*time.Millisecond, 3*time.Second
+		dropWaitCap = 600 * time.Millisecond
+		r, _, fake := netRegistry(t)
+		dropCommitLate(fake, 0, false, holdAfterCommit(t, fake, "interface.checkin_waiting"))
+		approved := approve(t, r, "update_network_interface", args)
+		start := time.Now()
+		_, err := r.CallTool(t.Context(), "update_network_interface", approved)
+		elapsed := time.Since(start)
+		body := replyBody(t, err)
+		if body["status"] != "connection_lost" || body["outcome_pending"] != true {
+			t.Fatalf("expected capped connection_lost, got: %v", body)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Errorf("a hanging probe ran past the loop deadline: call took %v (probe timeout %v, cap %v)", elapsed, networkProbeTimeout, dropWaitCap)
+		}
+	})
+
+	t.Run("a hanging pending read stops before the call deadline", func(t *testing.T) {
+		withFastProbe(t)
+		networkProbeTimeout = 3 * time.Second
+		dropReplyMargin = 500 * time.Millisecond
+		r, sim, fake := netRegistry(t)
+		sim.armAfter = 1 << 30
+		// The held read is answered at 1.2s, after the hard stop (1.0s) but
+		// within the probe timeout: a read bounded by the hard stop has
+		// already failed by then, an unbounded one gets the answer.
+		hold := make(chan struct{})
+		release := time.AfterFunc(1200*time.Millisecond, func() { close(hold) })
+		defer release.Stop()
+		dropCommitLate(fake, 0, false, func() { fake.holdMethod, fake.hold = "interface.has_pending_changes", hold })
+		approved := approve(t, r, "update_network_interface", args)
+		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer cancel()
+		_, err := r.CallTool(ctx, "update_network_interface", approved)
+		if ctx.Err() != nil {
+			t.Fatalf("the pending read ran into the call deadline (err %v)", err)
+		}
+		body := replyBody(t, err)
+		if msg, _ := body["message"].(string); body["status"] != "unknown" || body["reconnected"] != true || !strings.Contains(msg, "could not be read") {
+			t.Errorf("expected unknown with an unread pending state (read stopped at the hard stop), got: %v", body)
+		}
+	})
+
+	t.Run("the fast probe stops before the call deadline", func(t *testing.T) {
+		withFastProbe(t)
+		networkProbeBudget = 3 * time.Second
+		dropReplyMargin = 300 * time.Millisecond
+		r, _, fake := netRegistry(t)
+		dropAndRefuseCommit(fake)
+		approved := approve(t, r, "update_network_interface", args)
+		ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+		defer cancel()
+		_, err := r.CallTool(ctx, "update_network_interface", approved)
+		if ctx.Err() != nil {
+			t.Fatalf("the fast probe ran into the call deadline (err %v)", err)
+		}
+		if body := replyBody(t, err); body["status"] != "connection_lost" || body["outcome_pending"] != true {
+			t.Errorf("expected capped connection_lost, got: %v", body)
+		}
+	})
 }

@@ -479,7 +479,10 @@ unreachable after those 20 seconds, the server keeps probing at a slower
 interval (every 5 seconds) until the pending change's rollback time plus the
 30-second grace, but for at most about 50 seconds from the start of the
 commit, so the reply arrives before common 60-second client request
-timeouts, and never closer than 10 seconds to the call's own deadline. When
+timeouts, and never closer than 10 seconds to the call's own deadline. The
+20-second reconnect window after the commit error always runs (bounded only
+by the call's deadline), even when a quiet connection reported the error
+after the 50 seconds had passed. When
 the system comes back and nothing is pending any more, it reports the outcome
 it finds from the saved configuration: `rolled_back` when the previous
 configuration is back (whether the check-in timeout or a manual rollback, for
@@ -488,8 +491,10 @@ secondary first, or split the change into two commits; `checked_in` when the
 change was kept elsewhere. If it still cannot reconnect, it returns
 `connection_lost` with `rollback_at`: TrueNAS reverts the change without a
 check-in. When the wait stopped at the cap before the rollback window ended,
-the reply also has `outcome_pending: true`; reconnect after `rollback_at` and
-call `get_pending_network_changes` to see the outcome.
+the reply also has `outcome_pending: true`. Call
+`get_pending_network_changes` right away: once TrueNAS is reachable it reports
+`awaiting_checkin` if the change can still be verified and checked in. After
+`rollback_at`, call it again (reconnecting if needed) to see the final outcome.
 
 For any change (not only `migrate_connection: true`), if the preview sees that
 an IPv4 address being removed is the first applied address in its subnet in
