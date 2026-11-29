@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -467,21 +468,92 @@ func TestOldConnectionDoesNotFailNewLogin(t *testing.T) {
 	}
 }
 
-func TestResetConnectionForcesFreshSession(t *testing.T) {
-	f := newFakeTrueNAS(t, nil)
+// A non-timeout error (for example, from a slow commit that failed for
+// another reason) must not tear down a healthy connection or fail calls in
+// flight on it.
+func TestResetAfterTimeoutIgnoresOtherErrors(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) { f.holdMethod = "system.info" })
+	c := insecureClient(t, f, Options{})
+	if err := c.Authenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	inflight := make(chan error, 1)
+	go func() {
+		_, err := c.Call(context.Background(), "system.info")
+		inflight <- err
+	}()
+	f.waitFrames(t, 2)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, err := range []error{
+		errors.New("connection closed"),
+		&APICallError{Method: "interface.commit"},
+		fmt.Errorf("request cancelled (method: interface.commit): %w", cancelled.Err()),
+		nil,
+	} {
+		if c.ResetAfterTimeout(err) {
+			t.Errorf("ResetAfterTimeout(%v) dropped a connection", err)
+		}
+	}
+	close(f.release)
+	select {
+	case err := <-inflight:
+		if err != nil {
+			t.Errorf("in-flight call failed after a non-timeout error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight call did not finish")
+	}
+	if _, _, conns := f.snapshot(); conns != 1 {
+		t.Errorf("connections = %d, want 1", conns)
+	}
+}
+
+// After a local timeout, only the connection the timed-out request used is
+// dropped: a newer connection, and calls in flight on it, are left alone.
+func TestResetAfterTimeoutKeepsNewerConnection(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) { f.holdMethod = "system.info" })
 	c := insecureClient(t, f, Options{})
 
 	gen0, err := c.SessionGeneration(context.Background())
 	if err != nil {
-		t.Fatalf("first SessionGeneration: %v", err)
+		t.Fatal(err)
 	}
-	c.ResetConnection()
+	_, timeoutErr := c.CallWithTimeout(context.Background(), 50*time.Millisecond, "system.info")
+	if !errors.Is(timeoutErr, ErrRequestTimeout) {
+		t.Fatalf("err = %v, want ErrRequestTimeout", timeoutErr)
+	}
+	if !c.ResetAfterTimeout(timeoutErr) {
+		t.Fatal("ResetAfterTimeout did not drop the timed-out connection")
+	}
 	gen1, err := c.SessionGeneration(context.Background())
 	if err != nil {
-		t.Fatalf("second SessionGeneration: %v", err)
+		t.Fatal(err)
 	}
 	if gen1 <= gen0 {
-		t.Errorf("SessionGeneration did not advance after ResetConnection: gen0=%d gen1=%d", gen0, gen1)
+		t.Fatalf("no fresh session after reset: gen0=%d gen1=%d", gen0, gen1)
+	}
+
+	inflight := make(chan error, 1)
+	go func() {
+		_, err := c.Call(context.Background(), "system.info")
+		inflight <- err
+	}()
+	f.waitFrames(t, 4) // login, timed-out call, login, in-flight call
+
+	c.ResetAfterTimeout(timeoutErr) // stale: its connection is already gone
+	close(f.release)
+	select {
+	case err := <-inflight:
+		if err != nil {
+			t.Errorf("call on the newer connection failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight call did not finish")
+	}
+	if gen2, err := c.SessionGeneration(context.Background()); err != nil || gen2 != gen1 {
+		t.Errorf("newer session replaced: gen1=%d gen2=%d err=%v", gen1, gen2, err)
 	}
 	if _, _, conns := f.snapshot(); conns != 2 {
 		t.Errorf("connections = %d, want 2", conns)

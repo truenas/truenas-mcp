@@ -680,8 +680,13 @@ func TestMigrationBlockingCommitTimingAndWindowCap(t *testing.T) {
 		if p.CommittedAt != committedAt.Unix() {
 			t.Errorf("token committed_at = %d, want %d", p.CommittedAt, committedAt.Unix())
 		}
-		if p.ExpiresAt != rollbackAt.Add(checkinGrace).Unix() {
-			t.Errorf("token expires_at = %d, want %d", p.ExpiresAt, rollbackAt.Add(checkinGrace).Unix())
+		// The remaining window was not read, so the token also allows a
+		// timer armed after commit start.
+		if want := rollbackAt.Add(checkinGrace + 60*time.Second).Unix(); p.ExpiresAt != want {
+			t.Errorf("token expires_at = %d, want %d", p.ExpiresAt, want)
+		}
+		if p.RollbackAt != rollbackAt.Unix() {
+			t.Errorf("token rollback_at = %d, want %d", p.RollbackAt, rollbackAt.Unix())
 		}
 
 		r2, _ := netRegistryForSim(t, sim, "192.0.2.32")
@@ -816,4 +821,59 @@ func TestMigrationBlockingCommitTimingAndWindowCap(t *testing.T) {
 			t.Errorf("blocked non-migration commit took %v, want bounded by commitWaitCap/dropWaitCap", elapsed)
 		}
 	})
+}
+
+// TrueNAS arms its rollback timer when the apply finishes, which can be
+// well after commit start. When the remaining window was not read, a
+// handoff token must stay valid past the commit-start estimate plus
+// checkinGrace, so a check-in inside TrueNAS's real window still succeeds.
+func TestCheckinTokenExpiryCoversLateTimer(t *testing.T) {
+	now := time.Now().UTC()
+	change := &networkChange{CommittedAt: now.Add(-100 * time.Second), Timeout: 60, RollbackAt: now.Add(-40 * time.Second)}
+	if got, want := checkinTokenExpiry(change, true), change.RollbackAt.Add(checkinGrace); !got.Equal(want) {
+		t.Errorf("known remaining: expiry = %s, want %s", got, want)
+	}
+	if got, want := checkinTokenExpiry(change, false), change.RollbackAt.Add(checkinGrace+60*time.Second); !got.Equal(want) {
+		t.Errorf("unknown remaining: expiry = %s, want %s", got, want)
+	}
+
+	r1, sim, _ := netRegistry(t)
+	sim.setIface("ens2", simIface{ipv4DHCP: true, dhcpAddr: "192.0.2.10/24"})
+	sim.setLocalIP("192.0.2.10")
+	args := map[string]interface{}{
+		"interface":          "ens2",
+		"ipv4_dhcp":          false,
+		"add_aliases":        []interface{}{"192.0.2.32/24"},
+		"migrate_connection": true,
+	}
+	if _, err := r1.CallTool(t.Context(), "update_network_interface", approve(t, r1, "update_network_interface", args)); err != nil {
+		t.Fatalf("execute failed: %v", err)
+	}
+	sysID, err := readSystemIdentity(t.Context(), r1.client, "00:00:5e:00:53:01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mint := func(remainingKnown bool) string {
+		tok, _, err := mintCheckinTokenUntil(checkinKey(r1.client), sysID, "ens2",
+			ifaceSetting{Aliases: []string{"192.0.2.32/24"}, IPv4DHCP: false},
+			ifaceSetting{Aliases: []string{}, IPv4DHCP: true},
+			change.CommittedAt, change.RollbackAt, checkinTokenExpiry(change, remainingKnown))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	r2, fake2 := netRegistryForSim(t, sim, "192.0.2.32")
+	_, err = r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": mint(true)})
+	if body := replyBody(t, err); body["status"] != "blocked" || !strings.Contains(blockedText(body), "expired") {
+		t.Errorf("token past TrueNAS's reported window: %v", body)
+	}
+	out, err := r2.CallTool(t.Context(), "checkin_network_changes", map[string]interface{}{"checkin_token": mint(false)})
+	if err != nil || decode(t, out)["status"] != "checked_in" {
+		t.Fatalf("check-in with estimated window past rollback+grace: %v %s", err, out)
+	}
+	if n := len(fake2.called("interface.checkin")); n != 1 {
+		t.Errorf("interface.checkin sent %d times, want 1", n)
+	}
 }

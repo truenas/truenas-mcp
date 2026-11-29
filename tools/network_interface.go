@@ -304,7 +304,10 @@ type checkinTokenPayload struct {
 	Previous    ifaceSetting `json:"previous"`
 	CommittedAt int64        `json:"committed_at"`
 	ExpiresAt   int64        `json:"expires_at"`
-	Nonce       string       `json:"nonce"`
+	// RollbackAt is the expected rollback time. Tokens without it derive
+	// it as ExpiresAt minus checkinGrace.
+	RollbackAt int64  `json:"rollback_at,omitempty"`
+	Nonce      string `json:"nonce"`
 }
 
 // checkinTokenMAC is the HMAC-SHA256 tag over the token prefix and its
@@ -317,6 +320,27 @@ func checkinTokenMAC(key []byte, encodedPayload string) []byte {
 }
 
 func mintCheckinToken(key []byte, sysID, iface string, desired, previous ifaceSetting, committedAt, rollbackAt time.Time) (tok, nonce string, err error) {
+	return mintCheckinTokenUntil(key, sysID, iface, desired, previous, committedAt, rollbackAt, rollbackAt.Add(checkinGrace))
+}
+
+// checkinTokenExpiry is when a handoff token for change stops being
+// accepted. When TrueNAS reported the remaining window (remainingKnown),
+// change.RollbackAt is TrueNAS's own deadline and checkinGrace covers clock
+// skew. Otherwise RollbackAt is only estimated from the commit start, and
+// TrueNAS arms its timer when the apply finishes, which can be well after
+// that; the token then also allows one more full window. Check-in still
+// requires TrueNAS to report a pending change, so a longer expiry never
+// checks in a change that already rolled back.
+func checkinTokenExpiry(change *networkChange, remainingKnown bool) time.Time {
+	exp := change.RollbackAt.Add(checkinGrace)
+	if !remainingKnown {
+		exp = exp.Add(time.Duration(change.Timeout) * time.Second)
+	}
+	return exp
+}
+
+// mintCheckinTokenUntil is mintCheckinToken with an explicit expiry.
+func mintCheckinTokenUntil(key []byte, sysID, iface string, desired, previous ifaceSetting, committedAt, rollbackAt, expiresAt time.Time) (tok, nonce string, err error) {
 	if len(key) == 0 {
 		return "", "", errors.New("could not generate checkin token: no signing key (API key not set)")
 	}
@@ -332,7 +356,8 @@ func mintCheckinToken(key []byte, sysID, iface string, desired, previous ifaceSe
 		Desired:     desired,
 		Previous:    previous,
 		CommittedAt: committedAt.UTC().Unix(),
-		ExpiresAt:   rollbackAt.UTC().Add(checkinGrace).Unix(),
+		ExpiresAt:   expiresAt.UTC().Unix(),
+		RollbackAt:  rollbackAt.UTC().Unix(),
 		Nonce:       nonce,
 	}
 	raw, err := json.Marshal(payload)
@@ -1789,7 +1814,8 @@ func (r *Registry) finishMigrationHandoff(change *networkChange, key []byte, sys
 		}
 		return "", replyError("connection to TrueNAS lost during migrate_connection and check-in window elapsed; call get_pending_network_changes", reply)
 	}
-	tok, nonce, err := mintCheckinToken(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt)
+	tok, nonce, err := mintCheckinTokenUntil(key, sysID, change.Interface, change.Desired, change.Previous, change.CommittedAt, change.RollbackAt,
+		checkinTokenExpiry(change, remaining != nil))
 	if err != nil {
 		return "", err
 	}
@@ -1903,11 +1929,13 @@ func (r *Registry) executeUpdateNetworkInterface(ctx context.Context, client *tr
 	reconnected := false
 	var remaining *int
 	if commitErr != nil {
-		// If interface.commit timed out locally, the underlying WebSocket
-		// may be half-open (for example, after the old IP disappeared).
-		// Drop it now so post-error probes dial a fresh connection instead
-		// of hanging on the dead socket until keepalive expiry.
-		client.ResetConnection()
+		// If interface.commit timed out locally, the WebSocket it used may
+		// be half-open (for example, after the old IP disappeared). Drop
+		// that connection only, so post-error probes dial a fresh one
+		// instead of hanging on the dead socket until keepalive expiry.
+		// Other errors leave the connection (and calls in flight on it)
+		// alone.
+		client.ResetAfterTimeout(commitErr)
 		change.Outcome = "connection_lost"
 		r.setNetChange(change)
 		// The fast reconnect window always runs after the commit error,
@@ -2423,6 +2451,9 @@ func (r *Registry) verifyCheckinToken(ctx context.Context, client *truenas.Clien
 			p.Interface, strings.Join(diffs, "; "))
 	}
 	rollbackAt := expiresAt.Add(-checkinGrace)
+	if p.RollbackAt > 0 {
+		rollbackAt = time.Unix(p.RollbackAt, 0).UTC()
+	}
 	committedAt := time.Unix(p.CommittedAt, 0).UTC()
 	timeout := int(rollbackAt.Sub(committedAt) / time.Second)
 	if timeout < 0 {

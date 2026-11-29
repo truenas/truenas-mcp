@@ -496,6 +496,19 @@ the reply also has `outcome_pending: true`. Call
 `awaiting_checkin` if the change can still be verified and checked in. After
 `rollback_at`, call it again (reconnecting if needed) to see the final outcome.
 
+The wait for the `interface.commit` reply itself is bounded: at most 30
+seconds (10 seconds with `migrate_connection: true`), and never more than half
+the check-in window, leaving time to probe and to check in. If that
+wait runs out, the server drops only the connection the commit was sent on
+and continues as for a dropped connection; other errors leave the connection
+alone. If TrueNAS is reachable but its check-in timer never appears, the reply
+is `unknown` and says nothing was rolled back; call
+`get_pending_network_changes` to see the state. In every reply,
+`committed_at` is when the commit was sent, and `rollback_at` and
+`remaining_seconds` come from TrueNAS's own timer
+(`interface.checkin_waiting`) when it could be read, or are otherwise
+estimated from `committed_at`.
+
 For any change (not only `migrate_connection: true`), if the preview sees that
 an IPv4 address being removed is the first applied address in its subnet in
 live `state.aliases` (Linux kernel order, primaries first) while another
@@ -540,7 +553,9 @@ When a `checkin_token` returned by `update_network_interface` (or
 `get_pending_network_changes`) is passed to `checkin_network_changes`,
 including from a new server instance reconnected to the new IP, the server
 verifies that the token's signature is valid, that it is not expired (the
-rollback time plus 30 seconds), not already used on this instance, bound to
+rollback time plus 30 seconds; when the remaining time could not be read from
+TrueNAS, one more check-in window, because TrueNAS arms its timer only when
+the apply finishes), not already used on this instance, bound to
 the same TrueNAS system (hostname, serial, product and the interface MAC
 address) and interface, and that the live configured state matches the
 token's desired state before calling `interface.checkin`.

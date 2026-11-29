@@ -1150,23 +1150,42 @@ func (c *Client) roundTrip(ctx context.Context, conn *websocket.Conn, method str
 		return nil, fmt.Errorf("request cancelled (method: %s): %w", method, ctx.Err())
 	case <-timer.C:
 		c.abandonPending(key)
-		return nil, fmt.Errorf("request timed out after %s (method: %s)", timeout, method)
+		return nil, &RequestTimeoutError{Method: method, Timeout: timeout, conn: conn}
 	}
 }
 
-// ResetConnection drops the current WebSocket connection (if any) so the
-// next call dials a fresh session. Used after a timed-out call whose socket
-// may be half-open (for example, interface.commit moving the interface IP).
-func (c *Client) ResetConnection() {
-	if c == nil {
-		return
+// ErrRequestTimeout matches (via errors.Is) a request whose per-request
+// response timeout expired on this client before TrueNAS replied.
+var ErrRequestTimeout = errors.New("request timed out")
+
+// RequestTimeoutError is returned when a request's per-request response
+// timeout expires locally. The request may still run on TrueNAS. It records
+// the connection the request was sent on, for ResetAfterTimeout.
+type RequestTimeoutError struct {
+	Method  string
+	Timeout time.Duration
+	conn    *websocket.Conn
+}
+
+func (e *RequestTimeoutError) Error() string {
+	return fmt.Sprintf("request timed out after %s (method: %s)", e.Timeout, e.Method)
+}
+
+func (e *RequestTimeoutError) Is(target error) bool { return target == ErrRequestTimeout }
+
+// ResetAfterTimeout drops the connection a timed-out request was sent on,
+// so the next call dials a fresh session instead of waiting on a socket
+// that may be half-open (for example, after interface.commit moved the
+// interface IP). It does nothing unless err is a local RequestTimeoutError,
+// and it never closes a newer connection dialed since that request was sent.
+// It reports whether a connection was dropped.
+func (c *Client) ResetAfterTimeout(err error) bool {
+	var te *RequestTimeoutError
+	if c == nil || !errors.As(err, &te) || te.conn == nil {
+		return false
 	}
-	c.connMu.Lock()
-	conn := c.conn
-	c.connMu.Unlock()
-	if conn != nil {
-		c.dropConn(conn, errors.New("connection reset after request timeout"))
-	}
+	c.dropConn(te.conn, errors.New("connection reset after request timeout"))
+	return true
 }
 
 func (c *Client) Close() error {
