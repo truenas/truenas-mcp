@@ -1082,6 +1082,9 @@ func planDeleteApp(ctx context.Context, client *truenas.Client, args map[string]
 func queryAppConfig(ctx context.Context, client *truenas.Client, appName string) (map[string]interface{}, error) {
 	result, err := client.Call(ctx, "app.config", appName)
 	if err != nil {
+		if isAppNotFoundErr(err) {
+			return nil, appNotFoundError(appName)
+		}
 		return nil, fmt.Errorf("failed to get app config: %w", err)
 	}
 	var config map[string]interface{}
@@ -1493,24 +1496,6 @@ func fetchCatalogAppSchema(ctx context.Context, client *truenas.Client, catalogA
 	return extractAppSchemaVersion(details, version)
 }
 
-func queryInstalledApp(ctx context.Context, client *truenas.Client, appName string) (map[string]interface{}, error) {
-	result, err := client.Call(ctx, "app.query",
-		[]interface{}{[]interface{}{"name", "=", appName}},
-		map[string]interface{}{},
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query installed app: %w", err)
-	}
-	var apps []map[string]interface{}
-	if err := json.Unmarshal(result, &apps); err != nil {
-		return nil, fmt.Errorf("failed to parse app query: %w", err)
-	}
-	if len(apps) == 0 {
-		return nil, fmt.Errorf("app %q was not found", appName)
-	}
-	return apps[0], nil
-}
-
 func isCustomApp(app map[string]interface{}) bool {
 	v, ok := app["custom_app"].(bool)
 	return ok && v
@@ -1638,6 +1623,9 @@ func cloneJSON(v interface{}) interface{} {
 func fetchAppConfig(ctx context.Context, client *truenas.Client, appName string) (map[string]interface{}, error) {
 	result, err := client.Call(ctx, "app.config", appName)
 	if err != nil {
+		if isAppNotFoundErr(err) {
+			return nil, appNotFoundError(appName)
+		}
 		return nil, fmt.Errorf("failed to get current config: %w", err)
 	}
 	if len(result) == 0 || string(result) == "null" {

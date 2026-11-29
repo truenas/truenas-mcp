@@ -262,7 +262,10 @@ func TestGetAppConfig(t *testing.T) {
 		t.Errorf("missing app_name: err = %v, want an error naming app_name", err)
 	}
 	cfg := map[string]interface{}{"TZ": "UTC", "storage": map[string]interface{}{"data": map[string]interface{}{"type": "host_path"}}}
-	client, _ := newFakeClientWith(t, map[string]interface{}{"app.config": cfg}, nil)
+	client, _ := newFakeClientWith(t, map[string]interface{}{
+		"app.query":  []interface{}{appEntry("plex", "RUNNING")},
+		"app.config": cfg,
+	}, nil)
 	out, err := handleGetAppConfig(context.Background(), client, map[string]interface{}{"app_name": "plex"})
 	if err != nil {
 		t.Fatal(err)

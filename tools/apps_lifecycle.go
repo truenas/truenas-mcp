@@ -9,6 +9,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -664,22 +665,10 @@ func planUpgradeApp(ctx context.Context, client *truenas.Client, args map[string
 	}
 
 	// Get current app state
-	currentResult, err := client.Call(ctx, "app.query", []interface{}{
-		[]interface{}{"name", "=", appName},
-	})
+	currentApp, err := queryApp(ctx, client, appName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query app: %w", err)
+		return nil, err
 	}
-
-	var apps []map[string]interface{}
-	if err := json.Unmarshal(currentResult, &apps); err != nil {
-		return nil, fmt.Errorf("failed to parse app query: %w", err)
-	}
-
-	if len(apps) == 0 {
-		return nil, fmt.Errorf("app %s not found", appName)
-	}
-	currentApp := apps[0]
 
 	// Get upgrade summary
 	summaryResult, err := client.Call(ctx, "app.upgrade_summary", appName, map[string]interface{}{
@@ -922,6 +911,26 @@ const stopAppMethod = "app.stop"
 const upgradeAppMethod = "app.upgrade"
 const updateAppMethod = "app.update"
 
+func appNotFoundError(appName string) error {
+	return fmt.Errorf("app %q not found (use query_apps to see installed apps)", appName)
+}
+
+// isAppNotFoundErr reports whether err is a middleware error indicating that
+// the requested app is not installed (for example [ENOENT] Match not found
+// or Unable to locate '<app>' app).
+func isAppNotFoundErr(err error) bool {
+	if isENOENT(err) {
+		return true
+	}
+	var apiErr *truenas.APICallError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Message)
+	return strings.Contains(msg, "match not found") ||
+		strings.Contains(msg, "unable to locate")
+}
+
 func queryApp(ctx context.Context, client *truenas.Client, appName string) (map[string]interface{}, error) {
 	currentResult, err := client.Call(ctx, "app.query", []interface{}{
 		[]interface{}{"name", "=", appName},
@@ -934,8 +943,14 @@ func queryApp(ctx context.Context, client *truenas.Client, appName string) (map[
 	if err := json.Unmarshal(currentResult, &apps); err != nil {
 		return nil, fmt.Errorf("failed to parse app query result: %w", err)
 	}
+	if apps == nil {
+		return nil, fmt.Errorf("failed to parse app query result: expected an array")
+	}
 	if len(apps) == 0 {
-		return nil, fmt.Errorf("app not found: %s", appName)
+		return nil, appNotFoundError(appName)
+	}
+	if apps[0] == nil {
+		return nil, fmt.Errorf("failed to parse app query result: expected an object")
 	}
 	return apps[0], nil
 }
@@ -1144,8 +1159,15 @@ func handleGetAppConfig(ctx context.Context, client *truenas.Client, args map[st
 		return "", fmt.Errorf("app_name is required")
 	}
 
+	if _, err := queryApp(ctx, client, appName); err != nil {
+		return "", err
+	}
+
 	result, err := client.Call(ctx, "app.config", appName)
 	if err != nil {
+		if isAppNotFoundErr(err) {
+			return "", appNotFoundError(appName)
+		}
 		return "", fmt.Errorf("failed to get app config: %w", err)
 	}
 
@@ -1184,7 +1206,7 @@ func planUpdateApp(ctx context.Context, client *truenas.Client, args map[string]
 		return nil, err
 	}
 
-	app, err := queryInstalledApp(ctx, client, appName)
+	app, err := queryApp(ctx, client, appName)
 	if err != nil {
 		return nil, err
 	}
