@@ -79,11 +79,14 @@ func uploadTargetAbsent(next func(string, json.RawMessage) (interface{}, map[str
 // request and starts a filesystem.put job.
 type uploadFake struct {
 	*fsACLFake
-	umu      sync.Mutex
-	avail    float64
-	status   int    // /_upload reply status; 0 means 200
-	jobState string // state of the started job; "" means SUCCESS
-	requests []uploadRequest
+	umu           sync.Mutex
+	avail         float64
+	status        int    // /_upload reply status; 0 means 200
+	jobState      string // state of the started job; "" means SUCCESS
+	writtenSize   *int64 // optional override for target size recorded after SUCCESS
+	skipStatWrite bool   // when true, do not record target in u.stats after SUCCESS
+	partialOnFail *int64 // when non-nil and status != 200, leave a partial file of this size at target
+	requests      []uploadRequest
 }
 
 type uploadRequest struct {
@@ -151,8 +154,23 @@ func (u *uploadFake) serveUpload(w http.ResponseWriter, r *http.Request) {
 	u.umu.Lock()
 	u.requests = append(u.requests, req)
 	status, state := u.status, u.jobState
+	writtenSize, skipStatWrite, partialOnFail := u.writtenSize, u.skipStatWrite, u.partialOnFail
 	u.umu.Unlock()
+	var targetPath string
+	if params, ok := req.Data["params"].([]interface{}); ok && len(params) > 0 {
+		targetPath, _ = params[0].(string)
+	}
 	if status != 0 && status != http.StatusOK {
+		if partialOnFail != nil && targetPath != "" {
+			sz := float64(*partialOnFail)
+			u.mutate(func() {
+				u.stats[targetPath] = map[string]interface{}{
+					"realpath": targetPath, "type": "FILE", "size": sz,
+					"mtime": 1767225600.0, "inode": 999.0, "dev": 1.0, "mount_id": 10.0,
+					"uid": 0.0, "gid": 0.0, "mode": 0o100644,
+				}
+			})
+		}
 		http.Error(w, "refused by test; key 1-testkey", status)
 		return
 	}
@@ -166,6 +184,19 @@ func (u *uploadFake) serveUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if state == "SUCCESS" {
 		job["result"] = true
+		if !skipStatWrite && targetPath != "" {
+			sz := float64(len(req.File))
+			if writtenSize != nil {
+				sz = float64(*writtenSize)
+			}
+			u.mutate(func() {
+				u.stats[targetPath] = map[string]interface{}{
+					"realpath": targetPath, "type": "FILE", "size": sz,
+					"mtime": 1767225600.0, "inode": 999.0, "dev": 1.0, "mount_id": 10.0,
+					"uid": 0.0, "gid": 0.0, "mode": 0o100644,
+				}
+			})
+		}
 	} else {
 		job["error"] = "[EFAULT] disk full"
 	}
@@ -864,8 +895,11 @@ func TestUploadFileOverwrite(t *testing.T) {
 		t.Fatal("overwrite preview issued no token")
 	}
 	summary := strings.Join(confirmSummaryFacts(t, decodeObj(t, first)), "\n")
-	if !strings.Contains(summary, `overwrite: "yes: replaces the existing 1.00 MiB file"`) || !strings.Contains(summary, "Upload and replace") {
+	if !strings.Contains(summary, `overwrite: "yes: replaces the existing 1.00 MiB file"`) || !strings.Contains(summary, "replacing the existing file") {
 		t.Errorf("summary does not say it replaces the file:\n%s", summary)
+	}
+	if strings.Contains(summary, "Upload and replace") {
+		t.Errorf("summary still uses awkward 'Upload and replace' wording:\n%s", summary)
 	}
 	if !strings.Contains(first, "truncated and rewritten in place") {
 		t.Errorf("preview has no overwrite warning:\n%s", first)
@@ -1364,4 +1398,64 @@ func TestDisplayURLHidesQuery(t *testing.T) {
 	if got := displayURL(u); got != "https://example.com/a.iso?..." {
 		t.Errorf("displayURL = %q", got)
 	}
+}
+
+func TestUploadFilePostJobSizeVerification(t *testing.T) {
+	body := testISO()
+	local := filepath.Join(t.TempDir(), "local.iso")
+	if err := os.WriteFile(local, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("truncated file fails task despite job SUCCESS", func(t *testing.T) {
+		u := newUploadFake()
+		truncated := int64(len(body) / 2)
+		u.writtenSize = &truncated
+		r, _, mgr := u.registry(t, true)
+		args := map[string]interface{}{"path": uploadTestTarget, "source_path": local}
+		_, out := confirmAndRun(t, r, &fakeMiddleware{}, "upload_file", filesystemPutMethod, args)
+		task := waitTask(t, mgr, startedTaskID(t, out), finished)
+		if task.Status != tasks.TaskStatusFailed {
+			t.Fatalf("task status = %s, want failed; msg=%q", task.Status, task.StatusMessage)
+		}
+		for _, want := range []string{uploadTestTarget, fmt.Sprintf("%d bytes", truncated), fmt.Sprintf("%d bytes", len(body)), "overwrite=true"} {
+			if !strings.Contains(task.StatusMessage, want) {
+				t.Errorf("task message = %q, want %q", task.StatusMessage, want)
+			}
+		}
+	})
+
+	t.Run("missing file after job SUCCESS fails task", func(t *testing.T) {
+		u := newUploadFake()
+		u.skipStatWrite = true
+		r, _, mgr := u.registry(t, true)
+		args := map[string]interface{}{"path": uploadTestTarget, "source_path": local}
+		_, out := confirmAndRun(t, r, &fakeMiddleware{}, "upload_file", filesystemPutMethod, args)
+		task := waitTask(t, mgr, startedTaskID(t, out), finished)
+		if task.Status != tasks.TaskStatusFailed {
+			t.Fatalf("task status = %s, want failed; msg=%q", task.Status, task.StatusMessage)
+		}
+		if !strings.Contains(task.StatusMessage, "was not found") || !strings.Contains(task.StatusMessage, uploadTestTarget) {
+			t.Errorf("task message = %q, want not-found verification error", task.StatusMessage)
+		}
+	})
+
+	t.Run("client-side failure reports partial target path and size when present", func(t *testing.T) {
+		u := newUploadFake()
+		u.status = http.StatusInternalServerError
+		partial := int64(302 * 1024)
+		u.partialOnFail = &partial
+		r, _, mgr := u.registry(t, true)
+		args := map[string]interface{}{"path": uploadTestTarget, "source_path": local}
+		_, out := confirmAndRun(t, r, &fakeMiddleware{}, "upload_file", filesystemPutMethod, args)
+		task := waitTask(t, mgr, startedTaskID(t, out), finished)
+		if task.Status != tasks.TaskStatusFailed {
+			t.Fatalf("task status = %s, want failed; msg=%q", task.Status, task.StatusMessage)
+		}
+		for _, want := range []string{uploadTestTarget, formatBytes(partial), fmt.Sprintf("%d bytes", partial), "overwrite=true"} {
+			if !strings.Contains(task.StatusMessage, want) {
+				t.Errorf("task message = %q, want %q", task.StatusMessage, want)
+			}
+		}
+	})
 }

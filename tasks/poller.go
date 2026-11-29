@@ -306,6 +306,18 @@ func (p *Poller) updateTaskFromJob(ctx context.Context, task *Task, job map[stri
 			// the app is observed running, or report what state it is in.
 			// The result is reported in the bounded job summary.
 			newStatus, statusMessage = p.verifyApp(ctx, task)
+		} else if task.verifyJob != nil {
+			st, msg, result := task.verifyJob(ctx, job)
+			if st != "" {
+				newStatus = st
+			}
+			statusMessage, _ = BoundText(msg, MaxJobTextBytes)
+			if result != nil {
+				task.Result, task.ResultTruncated, task.ResultSizeBytes = BoundResult(result)
+				if !task.ResultTruncated {
+					task.ResultSizeBytes = 0
+				}
+			}
 		} else if task.outcome != nil {
 			msg, result := task.outcome(job)
 			statusMessage, _ = BoundText(msg, MaxJobTextBytes)
