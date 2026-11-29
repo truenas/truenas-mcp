@@ -151,6 +151,7 @@ var toolSafety = map[string]Safety{
 	"set_share_acl":      {Access: Destructive},
 	"get_share_acl":      {Access: Read},
 	"get_filesystem_acl": {Access: Read},
+	"stat_file":          {Access: Read},
 	// Replacing a filesystem ACL can lock users out or widen access, and a
 	// recursive change rewrites every ACL below the path; it executes only
 	// after confirmation bound to the path and its current ACL.

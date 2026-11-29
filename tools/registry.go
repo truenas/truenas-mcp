@@ -149,6 +149,7 @@ func (r *Registry) registerTools() {
 	r.registerShareActionTools()
 
 	r.registerACLTools()
+	r.registerStatFileTools()
 	r.registerFilesystemACLActionTools()
 	r.registerUploadTools()
 

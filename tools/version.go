@@ -90,6 +90,7 @@ var toolVersion = map[string]VersionRange{
 	"set_share_acl":             {Min: truenas.MinSupported},
 	"get_share_acl":             {Min: truenas.MinSupported},
 	"get_filesystem_acl":        {Min: truenas.MinSupported},
+	"stat_file":                 {Min: truenas.MinSupported},
 	"set_filesystem_acl":        {Min: truenas.MinSupported},
 	"upload_file":               {Min: truenas.MinSupported},
 	"analyze_capacity":          {Min: truenas.MinSupported},
