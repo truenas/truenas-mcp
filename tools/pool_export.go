@@ -27,9 +27,10 @@ func (r *Registry) registerPoolExportTools() {
 	r.tools["export_pool"] = Tool{
 		Definition: mcp.Tool{
 			Name: "export_pool",
-			Description: "Export (disconnect) a ZFS storage pool using pool.export, with an optional separate destroy=true opt-in to wipe all data on the pool's disks. " +
-				"Defaults to a dry-run preview listing the pool's datasets/zvols and every service consumer referencing the pool (SMB/NFS shares, apps / Apps pool, VMs, iSCSI extents, NVMe-oF namespaces). " +
-				"destroy, cascade, and restart_services are separate explicit opt-ins (all false by default). " +
+			Description: "Export (disconnect) a ZFS storage pool using pool.export. The data stays on the disks for a later re-import; this tool never destroys a pool. " +
+				"Defaults to a preview listing the pool's datasets/zvols and everything pool.attachments reports (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or containers, the Apps pool). " +
+				"Without cascade those are disabled until re-import; with cascade=true they are deleted and the Apps pool is unset. Processes holding files open on the pool are terminated. " +
+				"cascade and restart_services are separate explicit opt-ins (both false by default). " +
 				"Always refuses the boot pool and the pool holding the TrueNAS system dataset. Use dry_run=true to preview without requesting confirmation.",
 			InputSchema: map[string]interface{}{
 				"type":                 "object",
@@ -39,24 +40,19 @@ func (r *Registry) registerPoolExportTools() {
 						"type":        "string",
 						"description": "Name of the ZFS pool to export (e.g., 'tank'). Boot pool and system-dataset pool are always refused.",
 					},
-					"destroy": map[string]interface{}{
-						"type":        "boolean",
-						"description": "Permanently wipe/destroy all data on the pool's disks (default: false). When false, the pool is exported intact for later re-import.",
-						"default":     false,
-					},
 					"cascade": map[string]interface{}{
 						"type":        "boolean",
-						"description": "Delete TrueNAS configuration items (such as shares) associated with this pool (default: false).",
+						"description": "Delete everything pool.attachments lists for this pool (shares, tasks, iSCSI/NVMe-oF, ...) and unset the Apps pool if it is this pool, instead of disabling them until re-import (default: false).",
 						"default":     false,
 					},
 					"restart_services": map[string]interface{}{
 						"type":        "boolean",
-						"description": "Restart services that hold open files on this pool (default: false).",
+						"description": "Restart services that hold open files on this pool instead of only terminating their processes (default: false).",
 						"default":     false,
 					},
 					"dry_run": map[string]interface{}{
 						"type":        "boolean",
-						"description": "Preview what uses the pool and what would happen without executing (default: false).",
+						"description": "Only preview what uses the pool and what would happen. Omitting it also only previews unless a valid confirmation_token is supplied.",
 						"default":     false,
 					},
 				},
@@ -92,8 +88,6 @@ func planExportPool(ctx context.Context, client *truenas.Client, args map[string
 	if strings.Contains(poolName, "/") || datasetNameInvalidChars.MatchString(poolName) {
 		return nil, fmt.Errorf("invalid pool name %q", poolName)
 	}
-
-	destroy, _ := args["destroy"].(bool)
 	cascade, _ := args["cascade"].(bool)
 	restartServices, _ := args["restart_services"].(bool)
 
@@ -104,7 +98,6 @@ func planExportPool(ctx context.Context, client *truenas.Client, args map[string
 	if isBootPoolName(poolName, liveBootPool) {
 		return nil, fmt.Errorf("cannot export boot pool %q", poolName)
 	}
-
 	sysds, err := querySystemDatasetConfig(ctx, client)
 	if err != nil {
 		return nil, err
@@ -113,13 +106,11 @@ func planExportPool(ctx context.Context, client *truenas.Client, args map[string
 		return nil, fmt.Errorf("cannot export pool %q: it holds the TrueNAS system dataset (%s); move the system dataset to another pool first",
 			poolName, orDefault(sysds.Basename, poolName+"/.system"))
 	}
-
 	docker, err := queryDockerConfig(ctx, client)
 	if err != nil {
 		return nil, err
 	}
 
-	// Look up the pool.
 	raw, err := client.Call(ctx, "pool.query", []interface{}{[]interface{}{"name", "=", poolName}})
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pool %q: %w", poolName, err)
@@ -145,12 +136,7 @@ func planExportPool(ctx context.Context, client *truenas.Client, args map[string
 	poolGUID, _ := poolRow["guid"].(string)
 	poolStatus, _ := poolRow["status"].(string)
 	poolHealthy, _ := poolRow["healthy"].(bool)
-	poolPath, _ := poolRow["path"].(string)
-	if poolPath == "" {
-		poolPath = "/mnt/" + poolName
-	}
 
-	// List all datasets and zvols on the pool.
 	dsRaw, err := client.Call(ctx, "pool.dataset.query",
 		[]interface{}{[]interface{}{"name", "^", poolName}},
 		map[string]interface{}{"extra": map[string]interface{}{"retrieve_children": false}},
@@ -162,130 +148,63 @@ func planExportPool(ctx context.Context, client *truenas.Client, args map[string
 	if err := json.Unmarshal(dsRaw, &dsRows); err != nil {
 		return nil, fmt.Errorf("unexpected pool.dataset.query result")
 	}
-
-	var matchedDS []map[string]interface{}
-	for _, row := range dsRows {
-		rn, _ := row["name"].(string)
-		if rn == poolName || strings.HasPrefix(rn, poolName+"/") {
-			matchedDS = append(matchedDS, row)
-		}
-	}
-	sort.Slice(matchedDS, func(i, j int) bool {
-		ni, _ := matchedDS[i]["name"].(string)
-		nj, _ := matchedDS[j]["name"].(string)
+	sort.Slice(dsRows, func(i, j int) bool {
+		ni, _ := dsRows[i]["name"].(string)
+		nj, _ := dsRows[j]["name"].(string)
 		return ni < nj
 	})
-
-	datasetNames := map[string]bool{poolName: true}
-	mountpoints := []string{poolPath}
-	dsSummaries := make([]map[string]interface{}, 0, len(matchedDS))
-	dsBind := make([]map[string]interface{}, 0, len(matchedDS))
-	for _, row := range matchedDS {
+	dsSummaries := []map[string]interface{}{}
+	dsBind := []map[string]interface{}{}
+	for _, row := range dsRows {
 		rn, _ := row["name"].(string)
-		rt, _ := row["type"].(string)
-		datasetNames[rn] = true
-		if mp, _ := row["mountpoint"].(string); strings.HasPrefix(mp, "/") {
-			mountpoints = appendUniqueStr(mountpoints, mp)
+		if rn != poolName && !strings.HasPrefix(rn, poolName+"/") {
+			continue
 		}
+		rt, _ := row["type"].(string)
 		usedBytes, _ := extractZFSInt64(row["used"])
-		dsSummaries = append(dsSummaries, map[string]interface{}{
-			"name":       rn,
-			"type":       rt,
-			"used":       usedBytes,
-			"used_human": formatBytes(usedBytes),
-		})
-		dsBind = append(dsBind, map[string]interface{}{
-			"name": rn,
-			"type": rt,
-		})
+		dsSummaries = append(dsSummaries, map[string]interface{}{"name": rn, "type": rt, "used": usedBytes, "used_human": formatBytes(usedBytes)})
+		dsBind = append(dsBind, map[string]interface{}{"name": rn, "type": rt, "identity": datasetIdentity(row)})
 	}
 
-	consumers, err := findStorageConsumers(ctx, client, datasetNames, mountpoints, poolName)
+	// Exactly what pool.export disables (or, with cascade, deletes).
+	attachments, err := parseAttachments(client.Call(ctx, "pool.attachments", poolID))
 	if err != nil {
 		return nil, err
 	}
-	if docker.Pool == poolName || strings.HasPrefix(docker.Dataset, poolName+"/") {
-		consumers.AppsPool = fmt.Sprintf("Apps pool (docker.pool=%s, dataset=%s)", orDefault(docker.Pool, poolName), orDefault(docker.Dataset, poolName+"/ix-apps"))
-	}
-	allConsumers := consumers.all()
+	appsPool := docker.Pool == poolName || strings.HasPrefix(docker.Dataset, poolName+"/")
 
-	var warnings []string
-	if destroy {
-		warnings = append(warnings, fmt.Sprintf("destroy=true: permanently wipes all data on every disk in pool %q. The pool CANNOT be re-imported afterwards.", poolName))
-	} else {
-		warnings = append(warnings, fmt.Sprintf("Exports pool %q; data remains on disks for later re-import, and all datasets on the pool become unavailable until re-imported.", poolName))
+	warnings := []string{
+		fmt.Sprintf("Exports pool %q; data remains on the disks for later re-import, and every dataset on the pool is unavailable until then.", poolName),
+		fmt.Sprintf("pool.export terminates every process holding files open on pool %q (restart_services=%v only decides whether the affected services are restarted).", poolName, restartServices),
 	}
-	if consumers.AppsPool != "" {
-		warnings = append(warnings, fmt.Sprintf("Pool %q is configured as the TrueNAS Apps pool (%s).", poolName, consumers.AppsPool))
+	if len(attachments) > 0 {
+		verb := "disabled until the pool is re-imported"
+		if cascade {
+			verb = "permanently DELETED from the TrueNAS configuration (cascade=true)"
+		}
+		warnings = append(warnings, fmt.Sprintf("These %d item(s) using pool %q will be %s: %s.", len(attachments), poolName, verb, strings.Join(attachments, "; ")))
 	}
-	if len(allConsumers) > 0 {
-		warnings = append(warnings, fmt.Sprintf("Pool %q is referenced by %d consumer(s): %s.", poolName, len(allConsumers), summarizeNames(allConsumers, 6)))
+	if appsPool {
+		if cascade {
+			warnings = append(warnings, fmt.Sprintf("Pool %q is the Apps pool; cascade=true unsets it (docker.update pool=null), so apps stop until an Apps pool is chosen again.", poolName))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("Pool %q is the Apps pool; the Apps service is stopped until the pool is re-imported.", poolName))
+		}
 	}
+
+	headline := fmt.Sprintf("Export pool %q (%d dataset(s), %d attachment(s), keep data on disks)", poolName, len(dsSummaries), len(attachments))
 	if cascade {
-		warnings = append(warnings, "cascade=true will delete TrueNAS configuration items (such as shares) associated with this pool.")
+		headline = fmt.Sprintf("Export pool %q and DELETE its %d attachment(s) (%d dataset(s) kept on disks)", poolName, len(attachments), len(dsSummaries))
 	}
-	if restartServices {
-		warnings = append(warnings, "restart_services=true will restart services holding open files on this pool.")
-	}
-
-	actions := []PlannedAction{
-		{
-			Step:        1,
-			Description: fmt.Sprintf("Export pool %q (id %d, destroy=%v, cascade=%v, restart_services=%v)", poolName, poolID, destroy, cascade, restartServices),
-			Operation:   "export",
-			Target:      poolName,
-		},
-	}
-
-	headline := fmt.Sprintf("Export pool %q (%d dataset(s), keep data on disks)", poolName, len(dsSummaries))
-	if destroy {
-		headline = fmt.Sprintf("Export and DESTROY pool %q (wipes all data on disks, %d dataset(s))", poolName, len(dsSummaries))
-	}
-
-	shareCount := len(consumers.SMBShares) + len(consumers.NFSShares)
-	appsSummary := fmt.Sprintf("%d", len(consumers.Apps))
-	if consumers.AppsPool != "" {
-		appsSummary += " (configured as Apps pool)"
-	}
-	blockCount := len(consumers.ISCSI) + len(consumers.NVMeOF)
-
 	facts := []string{
 		confirmFact("pool", poolName),
 		confirmFact("pool id", fmt.Sprintf("%d", poolID)),
 		confirmFact("status", orDefault(poolStatus, "UNKNOWN")),
-		confirmBoolFact("destroy", destroy),
 		confirmBoolFact("cascade", cascade),
 		confirmBoolFact("restart_services", restartServices),
 		confirmFact("datasets", fmt.Sprintf("%d", len(dsSummaries))),
-		confirmFact("shares", fmt.Sprintf("%d", shareCount)),
-		confirmFact("apps", appsSummary),
-		confirmFact("VMs", fmt.Sprintf("%d", len(consumers.VMs))),
-		confirmFact("iSCSI/NVMe-oF", fmt.Sprintf("%d", blockCount)),
-	}
-
-	currentState := map[string]interface{}{
-		"id":             poolID,
-		"name":           poolName,
-		"guid":           poolGUID,
-		"status":         poolStatus,
-		"healthy":        poolHealthy,
-		"path":           poolPath,
-		"dataset_count":  len(dsSummaries),
-		"datasets":       dsSummaries,
-		"consumer_count": len(allConsumers),
-		"consumers":      consumers.previewMap(),
-	}
-
-	bind := map[string]interface{}{
-		"id":               poolID,
-		"name":             poolName,
-		"guid":             poolGUID,
-		"status":           poolStatus,
-		"destroy":          destroy,
-		"cascade":          cascade,
-		"restart_services": restartServices,
-		"datasets":         dsBind,
-		"consumers":        nonNilStrings(allConsumers),
+		confirmFact("attachments", fmt.Sprintf("%d", len(attachments))),
+		confirmBoolFact("Apps pool", appsPool),
 	}
 
 	return &writePlan{
@@ -294,23 +213,31 @@ func planExportPool(ctx context.Context, client *truenas.Client, args map[string
 		CallParams: []interface{}{poolID, map[string]interface{}{
 			"cascade":          cascade,
 			"restart_services": restartServices,
-			"destroy":          destroy,
+			"destroy":          false,
 		}},
-		ParamNames:     []string{"id", "options"},
-		Description:    headline,
-		Operation:      "export",
-		CurrentState:   currentState,
-		Actions:        actions,
-		Warnings:       warnings,
-		Bind:           bind,
+		ParamNames:  []string{"id", "options"},
+		Description: headline,
+		Operation:   "export",
+		CurrentState: map[string]interface{}{
+			"id": poolID, "name": poolName, "guid": poolGUID, "status": poolStatus, "healthy": poolHealthy,
+			"dataset_count": len(dsSummaries), "datasets": dsSummaries,
+			"attachments": attachments, "apps_pool": appsPool,
+		},
+		Actions: []PlannedAction{{
+			Step:        1,
+			Description: fmt.Sprintf("Export pool %q (id %d, cascade=%v, restart_services=%v)", poolName, poolID, cascade, restartServices),
+			Operation:   "export",
+			Target:      poolName,
+		}},
+		Warnings: warnings,
+		Bind: map[string]interface{}{
+			"id": poolID, "name": poolName, "guid": poolGUID, "status": poolStatus,
+			"cascade": cascade, "restart_services": restartServices,
+			"datasets": dsBind, "attachments": attachments, "apps_pool": appsPool,
+		},
 		TargetName:     poolName,
 		ConfirmSummary: newConfirmSummary(headline, facts...),
-		Result: map[string]interface{}{
-			"id":               poolID,
-			"destroy":          destroy,
-			"cascade":          cascade,
-			"restart_services": restartServices,
-		},
+		Result:         map[string]interface{}{"id": poolID, "cascade": cascade, "restart_services": restartServices},
 	}, nil
 }
 
@@ -320,7 +247,6 @@ func (r *Registry) executeExportPool(ctx context.Context, client *truenas.Client
 	}
 	poolName := plan.TargetName
 	poolID, _ := plan.Result["id"].(int64)
-	destroy, _ := plan.Result["destroy"].(bool)
 	cascade, _ := plan.Result["cascade"].(bool)
 	restartServices, _ := plan.Result["restart_services"].(bool)
 
@@ -337,12 +263,11 @@ func (r *Registry) executeExportPool(ctx context.Context, client *truenas.Client
 		"pool":             poolName,
 		"id":               poolID,
 		"job_id":           jobID,
-		"destroy":          destroy,
 		"cascade":          cascade,
 		"restart_services": restartServices,
 	}
 
-	job, waitErr := waitForPoolExportJob(ctx, client, jobID, poolExportJobWait, poolExportJobPoll)
+	job, waitErr := waitForPoolJob(ctx, client, poolExportMethod, jobID, poolExportJobWait, poolExportJobPoll)
 	if job == nil {
 		msg := fmt.Sprintf("TrueNAS accepted pool export for %q (job %d), but the job did not finish", poolName, jobID)
 		if waitErr != nil {
@@ -381,53 +306,6 @@ func (r *Registry) executeExportPool(ctx context.Context, client *truenas.Client
 	}
 
 	response["exported"] = true
-	response["destroyed"] = destroy
-	if destroy {
-		response["message"] = fmt.Sprintf("Exported and destroyed pool %q (job %d).", poolName, jobID)
-	} else {
-		response["message"] = fmt.Sprintf("Exported pool %q (job %d). Data remains on the disks for later re-import.", poolName, jobID)
-	}
+	response["message"] = fmt.Sprintf("Exported pool %q (job %d). Data remains on the disks for later re-import.", poolName, jobID)
 	return marshalJSON(response)
-}
-
-func waitForPoolExportJob(ctx context.Context, client *truenas.Client, jobID int, wait, every time.Duration) (map[string]interface{}, error) {
-	gen, genErr := client.SessionGeneration(ctx)
-	deadline := time.Now().Add(wait)
-	var lastErr error
-	for {
-		raw, err := client.Call(ctx, "core.get_jobs", []interface{}{[]interface{}{"id", "=", jobID}})
-		var rows []map[string]interface{}
-		if err == nil {
-			err = json.Unmarshal(raw, &rows)
-		}
-		if err == nil && genErr == nil {
-			if now, gerr := client.SessionGeneration(ctx); gerr == nil && now != gen {
-				return nil, jobLost("the connection to TrueNAS was re-established, so job %d can no longer be identified", jobID)
-			}
-		}
-		switch {
-		case err != nil:
-			lastErr = err
-		case len(rows) == 0:
-			return nil, jobLost("job %d is no longer listed (TrueNAS may have restarted)", jobID)
-		default:
-			job := rows[0]
-			if m, _ := job["method"].(string); m != poolExportMethod {
-				return nil, jobLost("job %d is not a %s job (TrueNAS may have restarted)", jobID, poolExportMethod)
-			}
-			switch job["state"] {
-			case "SUCCESS", "FAILED", "ABORTED":
-				return job, nil
-			}
-			lastErr = nil
-		}
-		if !time.Now().Before(deadline) {
-			return nil, lastErr
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(every):
-		}
-	}
 }

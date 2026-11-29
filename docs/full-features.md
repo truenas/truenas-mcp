@@ -14,7 +14,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
 - **system_info** - Get system information (version, hostname, platform)
   - Datetimes (`buildtime`, `boottime`, `datetime`) are ISO-8601 UTC strings (e.g. `"2026-01-01T00:00:00Z"`) instead of the middleware's `{"$date": <ms>}` objects. Values outside 2000-01-01..now+10 years are passed through raw
 - **get_ui_certificate** - Get the active TrueNAS web UI TLS certificate metadata and its SHA-256 fingerprint in canonical `SHA256:AA:BB:...` format (matching `truenas-mcp setup` and `TRUENAS_TLS_PIN`)
-  - Read-only; reads `system.general.config` (falling back to `certificate.query` when needed) and never returns private keys or raw PEM
+  - Read-only; parses the certificate PEM from `system.general.config` (or `certificate.query`, selecting only `id`, `name` and `certificate`) and returns the fingerprint, subject, SANs, issuer and validity, never private keys or raw PEM
   - Compare the fingerprint out-of-band (TrueNAS web UI `Credentials > Certificates` or `openssl s_client`) to verify a trust-on-first-use pin
 - **system_health** - Check system health including alerts, active jobs, and capacity warnings
   - `alerts` lists only active (not dismissed) alerts. `alert_count` counts them; `critical_alert_count` counts active CRITICAL/ALERT/EMERGENCY alerts and `dismissed_alert_count` dismissed ones, which are not listed (use `list_alerts` with `dismissed: true` or `include_dismissed: true` to see them)
@@ -34,11 +34,11 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - Disks carrying labels from an exported (not-imported) pool are refused by default with a message naming that pool; set `allow_wipe_exported_pool_disks: true` to wipe and reuse them (the preview names the exported pool and warns that its data will be permanently destroyed)
   - The preview lists the pool name, each vdev's layout, every disk's name, size and serial/identifier, raw size (`raw_size`) and an approximate pre-overhead usable capacity estimate (`estimated_usable`), and an erasure warning
   - Runs `pool.create` as a job, waits for completion (tracking it as a `tasks_get` task if it outlives the wait window), then queries the pool and its root dataset back to report its name, status, health, raw capacity (`raw_size`/`raw_free`, ZFS pool-level figures including RAIDZ parity), usable capacity (`usable_size`/`usable_free` from the root dataset's `used + available`, falling back to `estimated_usable` from the preview if the root dataset cannot be read), and topology summary
-- **export_pool** - Export (disconnect) a ZFS storage pool, with an optional separate `destroy` opt-in to wipe all data on its disks (**destructive**)
-  - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the pool's id, guid, status, options (`destroy`, `cascade`, `restart_services`), datasets/zvols, and active consumers
-  - Input: `pool` (pool name), optional `destroy` (default `false`; wipes all data on disks when `true`), optional `cascade` (default `false`), optional `restart_services` (default `false`), and optional `dry_run`
+- **export_pool** - Export (disconnect) a ZFS storage pool; the data stays on its disks for a later re-import, and the tool never destroys a pool (**destructive**)
+  - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the pool's id, guid, status, options (`cascade`, `restart_services`), datasets/zvols (with their creation identity), and the full `pool.attachments` list
+  - Input: `pool` (pool name), optional `cascade` (default `false`), optional `restart_services` (default `false`), and optional `dry_run`
   - Always refuses the boot pool and the pool holding the TrueNAS system dataset (`systemdataset.config`)
-  - The preview lists every dataset and zvol on the pool and every service consumer referencing it (SMB/NFS shares, apps and Apps pool configuration, VMs, iSCSI extents, NVMe-oF namespaces)
+  - The preview lists every dataset and zvol on the pool and everything `pool.attachments` reports (shares, iSCSI/NVMe-oF, snapshot, replication, cloud sync, rsync and cloud backup tasks, running VMs and apps, Incus or containers, the Apps pool). Without `cascade` those are disabled until re-import; with `cascade: true` they are deleted and the Apps pool is unset. It also warns that processes holding files open on the pool are terminated
   - Runs `pool.export` as a job and waits for completion (tracking it as a `tasks_get` task if it outlives the wait window)
 - **query_datasets** - Query datasets with intelligent filtering and sorting
   - Returns simplified, human-readable dataset information (~15 fields instead of 40+)
@@ -331,13 +331,14 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
 - **update_dataset** - Update editable ZFS properties on an existing dataset or zvol (**destructive**)
   - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the dataset's current values for the changed properties
   - Supports `comments`, `compression`, `sync`, `atime`, `readonly`, `exec`, `deduplication`, `checksum`, `snapdir`, `recordsize`, `aclmode`, `acltype`, `quota`, `refquota`, `reservation`, `refreservation`, and `volsize` (VOLUME grow-only)
-  - Preview shows `current -> new` values and warns on risky settings (`sync=DISABLED`, `readonly=ON`, `deduplication=ON/VERIFY`, `checksum=OFF`, `acltype` changes)
+  - Preview shows `current -> new` values and warns on risky settings (`sync=DISABLED`, `readonly=ON`, `deduplication=ON/VERIFY`, `checksum=OFF`, `acltype` changes, a `reservation`/`refreservation` increase above half of the dataset's free space); when `readonly`, `exec`, `acltype` or `aclmode` change it names what uses the dataset (`pool.dataset.attachments`)
   - Refuses pool roots, boot pool / system / `ix-apps` / hidden datasets, locked datasets, shrinking a zvol, quotas below 1 GiB (other than `0`), and immutable/high-risk arguments (`encryption`, `casesensitivity`, `volblocksize`, `type`, `sparse`, `share_type`, `new_name`, `force_size`)
 - **delete_dataset** - Permanently delete a ZFS dataset or zvol (**destructive**)
-  - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the dataset's identity, children, snapshots (`createtxg`/holds/clones), and consumers
+  - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the dataset's identity (including its creation time, so a dataset recreated under the same name invalidates the token), children (with their identity), snapshots (`createtxg`/holds/clones), and consumers
   - Input: `name` (`<pool>/<dataset>`), optional `recursive` (default `false`), optional `force` (default `false`), and optional `dry_run`
   - Without `recursive: true`, refuses datasets that have child datasets/zvols or snapshots; with `recursive: true`, lists every child dataset, zvol, and snapshot in the preview
-  - Always refuses pool roots, boot pool datasets, the system dataset, `ix-apps` / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, and datasets in use by SMB/NFS shares, VMs, apps, iSCSI extents, or NVMe-oF namespaces, naming every consumer
+  - Always refuses pool roots, boot pool datasets, the system dataset, `ix-apps` / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, and datasets with anything `pool.dataset.attachments` lists (shares, iSCSI/NVMe-oF, snapshot, replication, cloud sync, rsync and cloud backup tasks, running VMs and apps, Incus or container disks) or a disk of any VM, running or stopped, naming every consumer; a failed lookup refuses
+  - With `recursive: true`, refuses when the children's used space does not add up to the dataset's `usedbychildren`, since `pool.dataset.query` hides TrueNAS-internal descendants (names containing `/.system`, `/ix-applications`, `/ix-apps` or `/.ix-virt`) that the delete would also destroy
 
 ### Share Management
 - **create_smb_share** - Create SMB shares for Windows/macOS file sharing

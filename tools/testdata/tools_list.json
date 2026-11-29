@@ -1486,7 +1486,7 @@
   },
   {
     "name": "delete_dataset",
-    "description": "Permanently delete a ZFS dataset or zvol using pool.dataset.delete. Defaults to a dry-run preview showing the dataset, its used space, and (when recursive=true) every child dataset, zvol, and snapshot that would be destroyed. recursive and force are separate explicit opt-ins (both false by default): without recursive=true, any dataset with child datasets or snapshots is refused. Always refuses pool root datasets, boot pool datasets, the system dataset, ix-apps / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, and datasets in use by SMB/NFS shares, VMs, apps, iSCSI extents, or NVMe-oF namespaces, naming every consumer. Use dry_run=true to preview without requesting confirmation. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "description": "Permanently delete a ZFS dataset or zvol using pool.dataset.delete. Defaults to a dry-run preview showing the dataset, its used space, and (when recursive=true) every child dataset, zvol, and snapshot that would be destroyed. recursive and force are separate explicit opt-ins (both false by default): without recursive=true, any dataset with child datasets or snapshots is refused. Always refuses pool root datasets, boot pool datasets, the system dataset, ix-apps / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, a recursive delete whose children's used space does not match the listed children (hidden TrueNAS-internal descendants), and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks) or any VM disk, naming every consumer. Use dry_run=true to preview without requesting confirmation. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1496,7 +1496,7 @@
         },
         "dry_run": {
           "default": false,
-          "description": "Preview what would be deleted without executing (default: false).",
+          "description": "Only preview what would be deleted. Omitting it also only previews unless a valid confirmation_token is supplied.",
           "type": "boolean"
         },
         "force": {
@@ -1874,27 +1874,22 @@
   },
   {
     "name": "export_pool",
-    "description": "Export (disconnect) a ZFS storage pool using pool.export, with an optional separate destroy=true opt-in to wipe all data on the pool's disks. Defaults to a dry-run preview listing the pool's datasets/zvols and every service consumer referencing the pool (SMB/NFS shares, apps / Apps pool, VMs, iSCSI extents, NVMe-oF namespaces). destroy, cascade, and restart_services are separate explicit opt-ins (all false by default). Always refuses the boot pool and the pool holding the TrueNAS system dataset. Use dry_run=true to preview without requesting confirmation. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "description": "Export (disconnect) a ZFS storage pool using pool.export. The data stays on the disks for a later re-import; this tool never destroys a pool. Defaults to a preview listing the pool's datasets/zvols and everything pool.attachments reports (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or containers, the Apps pool). Without cascade those are disabled until re-import; with cascade=true they are deleted and the Apps pool is unset. Processes holding files open on the pool are terminated. cascade and restart_services are separate explicit opt-ins (both false by default). Always refuses the boot pool and the pool holding the TrueNAS system dataset. Use dry_run=true to preview without requesting confirmation. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "cascade": {
           "default": false,
-          "description": "Delete TrueNAS configuration items (such as shares) associated with this pool (default: false).",
+          "description": "Delete everything pool.attachments lists for this pool (shares, tasks, iSCSI/NVMe-oF, ...) and unset the Apps pool if it is this pool, instead of disabling them until re-import (default: false).",
           "type": "boolean"
         },
         "confirmation_token": {
           "description": "Required to execute. Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
           "type": "string"
         },
-        "destroy": {
-          "default": false,
-          "description": "Permanently wipe/destroy all data on the pool's disks (default: false). When false, the pool is exported intact for later re-import.",
-          "type": "boolean"
-        },
         "dry_run": {
           "default": false,
-          "description": "Preview what uses the pool and what would happen without executing (default: false).",
+          "description": "Only preview what uses the pool and what would happen. Omitting it also only previews unless a valid confirmation_token is supplied.",
           "type": "boolean"
         },
         "pool": {
@@ -1903,7 +1898,7 @@
         },
         "restart_services": {
           "default": false,
-          "description": "Restart services that hold open files on this pool (default: false).",
+          "description": "Restart services that hold open files on this pool instead of only terminating their processes (default: false).",
           "type": "boolean"
         }
       },
@@ -4353,7 +4348,7 @@
         },
         "dry_run": {
           "default": false,
-          "description": "Preview the property changes without applying them (default: false).",
+          "description": "Only preview the property changes. Omitting it also only previews unless a valid confirmation_token is supplied.",
           "type": "boolean"
         },
         "exec": {

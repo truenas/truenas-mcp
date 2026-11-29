@@ -40,7 +40,9 @@ func (r *Registry) registerDatasetActionTools() {
 				"and (when recursive=true) every child dataset, zvol, and snapshot that would be destroyed. " +
 				"recursive and force are separate explicit opt-ins (both false by default): without recursive=true, any dataset with child datasets or snapshots is refused. " +
 				"Always refuses pool root datasets, boot pool datasets, the system dataset, ix-apps / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, " +
-				"and datasets in use by SMB/NFS shares, VMs, apps, iSCSI extents, or NVMe-oF namespaces, naming every consumer. Use dry_run=true to preview without requesting confirmation.",
+				"a recursive delete whose children's used space does not match the listed children (hidden TrueNAS-internal descendants), " +
+				"and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks) or any VM disk, naming every consumer. " +
+				"Use dry_run=true to preview without requesting confirmation.",
 			InputSchema: map[string]interface{}{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -61,7 +63,7 @@ func (r *Registry) registerDatasetActionTools() {
 					},
 					"dry_run": map[string]interface{}{
 						"type":        "boolean",
-						"description": "Preview what would be deleted without executing (default: false).",
+						"description": "Only preview what would be deleted. Omitting it also only previews unless a valid confirmation_token is supplied.",
 						"default":     false,
 					},
 				},
@@ -173,7 +175,7 @@ func (r *Registry) registerDatasetActionTools() {
 					},
 					"dry_run": map[string]interface{}{
 						"type":        "boolean",
-						"description": "Preview the property changes without applying them (default: false).",
+						"description": "Only preview the property changes. Omitting it also only previews unless a valid confirmation_token is supplied.",
 						"default":     false,
 					},
 				},
@@ -309,124 +311,40 @@ func pathMatchesAnyMountpoint(p string, mountpoints []string) bool {
 	return false
 }
 
-type storageConsumers struct {
-	SMBShares []string
-	NFSShares []string
-	VMs       []string
-	Apps      []string
-	AppsPool  string
-	ISCSI     []string
-	NVMeOF    []string
-}
-
-func (c *storageConsumers) all() []string {
-	var out []string
-	if c.AppsPool != "" {
-		out = append(out, c.AppsPool)
+// parseAttachments reads a pool.attachments (pool id) or
+// pool.dataset.attachments (dataset name) reply as "Type: name" lines,
+// sorted. These are exactly the items pool.export and pool.dataset.delete
+// delete, disable or stop: shares, iSCSI and NVMe-oF, snapshot, replication,
+// cloud sync, rsync and cloud backup tasks, running VMs and apps, Incus or
+// container disks, and the Apps pool. A failed lookup is an error, never
+// "nothing attached". Call it as parseAttachments(client.Call(...)).
+func parseAttachments(raw json.RawMessage, err error) ([]string, error) {
+	if err != nil {
+		return nil, fmt.Errorf("failed to check what uses this storage (attachments): %w", err)
 	}
-	out = append(out, c.SMBShares...)
-	out = append(out, c.NFSShares...)
-	out = append(out, c.VMs...)
-	out = append(out, c.Apps...)
-	out = append(out, c.ISCSI...)
-	out = append(out, c.NVMeOF...)
+	var rows []struct {
+		Type        string        `json:"type"`
+		Attachments []interface{} `json:"attachments"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil || rows == nil {
+		return nil, fmt.Errorf("unexpected attachments result")
+	}
+	out := []string{}
+	for _, r := range rows {
+		for _, a := range r.Attachments {
+			out = append(out, fmt.Sprintf("%s: %v", r.Type, a))
+		}
+	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
-func (c *storageConsumers) previewMap() map[string]interface{} {
-	m := map[string]interface{}{
-		"smb_shares":        nonNilStrings(c.SMBShares),
-		"nfs_shares":        nonNilStrings(c.NFSShares),
-		"vms":               nonNilStrings(c.VMs),
-		"apps":              nonNilStrings(c.Apps),
-		"iscsi_extents":     nonNilStrings(c.ISCSI),
-		"nvmeof_namespaces": nonNilStrings(c.NVMeOF),
-	}
-	if c.AppsPool != "" {
-		m["apps_pool"] = c.AppsPool
-	}
-	return m
-}
-
-func appendUniqueStr(dst []string, s string) []string {
-	for _, existing := range dst {
-		if existing == s {
-			return dst
-		}
-	}
-	return append(dst, s)
-}
-
-// findStorageConsumers checks SMB shares, NFS shares, VMs, installed apps,
-// iSCSI extents, and NVMe-oF namespaces referencing any dataset in datasets,
-// any mountpoint in mountpoints, or (when poolScope != "") the whole pool.
-// Every query fails closed so active usage is never silently missed.
-func findStorageConsumers(ctx context.Context, client *truenas.Client, datasets map[string]bool, mountpoints []string, poolScope string) (*storageConsumers, error) {
-	out := &storageConsumers{}
-
-	zvolHit := func(zn string) bool {
-		if zn == "" {
-			return false
-		}
-		if datasets[zn] {
-			return true
-		}
-		if poolScope != "" && (zn == poolScope || strings.HasPrefix(zn, poolScope+"/")) {
-			return true
-		}
-		return false
-	}
-
-	// 1. SMB shares
-	raw, err := client.Call(ctx, "sharing.smb.query", []interface{}{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to check SMB shares: %w", err)
-	}
-	var smbShares []map[string]interface{}
-	if err := json.Unmarshal(raw, &smbShares); err != nil {
-		return nil, fmt.Errorf("unexpected sharing.smb.query result")
-	}
-	for _, sh := range smbShares {
-		p, _ := sh["path"].(string)
-		if pathMatchesAnyMountpoint(p, mountpoints) {
-			name, _ := sh["name"].(string)
-			id, _ := extractZFSInt64(sh["id"])
-			out.SMBShares = appendUniqueStr(out.SMBShares, fmt.Sprintf("SMB share %q (id %d, path %s)", name, id, p))
-		}
-	}
-
-	// 2. NFS shares
-	raw, err = client.Call(ctx, "sharing.nfs.query", []interface{}{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to check NFS shares: %w", err)
-	}
-	var nfsShares []map[string]interface{}
-	if err := json.Unmarshal(raw, &nfsShares); err != nil {
-		return nil, fmt.Errorf("unexpected sharing.nfs.query result")
-	}
-	for _, sh := range nfsShares {
-		id, _ := extractZFSInt64(sh["id"])
-		var paths []string
-		if p, ok := sh["path"].(string); ok && p != "" {
-			paths = append(paths, p)
-		}
-		if list, ok := sh["paths"].([]interface{}); ok {
-			for _, item := range list {
-				if s, ok := item.(string); ok && s != "" {
-					paths = append(paths, s)
-				}
-			}
-		}
-		for _, p := range paths {
-			if pathMatchesAnyMountpoint(p, mountpoints) {
-				out.NFSShares = appendUniqueStr(out.NFSShares, fmt.Sprintf("NFS share id %d (path %s)", id, p))
-			}
-		}
-	}
-
-	// 3. VMs (DISK zvols, CDROM/RAW file paths)
-	raw, err = client.Call(ctx, "vm.query", []interface{}{}, map[string]interface{}{"select": vmQuerySelect})
+// vmDiskUsers names every VM, running or stopped, with a device on zvol
+// root or below, or on a file under one of mountpoints. The attachments
+// APIs list only running VMs, and a stopped VM would be left pointing at a
+// destroyed disk.
+func vmDiskUsers(ctx context.Context, client *truenas.Client, root string, mountpoints []string) ([]string, error) {
+	raw, err := client.Call(ctx, "vm.query", []interface{}{}, map[string]interface{}{"select": vmQuerySelect})
 	if err != nil {
 		return nil, fmt.Errorf("failed to check VMs: %w", err)
 	}
@@ -434,114 +352,43 @@ func findStorageConsumers(ctx context.Context, client *truenas.Client, datasets 
 	if err := json.Unmarshal(raw, &vms); err != nil {
 		return nil, fmt.Errorf("unexpected vm.query result")
 	}
+	out := []string{}
 	for _, vm := range vms {
 		vmName, _ := vm["name"].(string)
 		vmID, _ := extractZFSInt64(vm["id"])
 		devs, _ := vm["devices"].([]interface{})
 		for _, d := range devs {
-			dm, ok := d.(map[string]interface{})
-			if !ok {
-				continue
-			}
+			dm, _ := d.(map[string]interface{})
 			attrs, _ := dm["attributes"].(map[string]interface{})
-			dtype, _ := attrs["dtype"].(string)
 			p, _ := attrs["path"].(string)
-			if p == "" {
-				continue
-			}
-			if zn, ok := zvolPathToName(p); ok && zvolHit(zn) {
-				out.VMs = appendUniqueStr(out.VMs, fmt.Sprintf("VM %q (id %d, %s %s)", vmName, vmID, dtype, p))
-				continue
-			}
-			if pathMatchesAnyMountpoint(p, mountpoints) {
-				out.VMs = appendUniqueStr(out.VMs, fmt.Sprintf("VM %q (id %d, %s %s)", vmName, vmID, dtype, p))
+			zn, isZvol := zvolPathToName(p)
+			if (isZvol && (zn == root || strings.HasPrefix(zn, root+"/"))) || pathMatchesAnyMountpoint(p, mountpoints) {
+				out = append(out, fmt.Sprintf("VM %q (id %d, device %s)", vmName, vmID, p))
 			}
 		}
 	}
-
-	// 4. Installed apps host-path storage
-	raw, err = client.Call(ctx, "app.query", []interface{}{}, map[string]interface{}{"select": []string{"name"}})
-	if err != nil {
-		return nil, fmt.Errorf("failed to check installed apps: %w", err)
-	}
-	var apps []map[string]interface{}
-	if err := json.Unmarshal(raw, &apps); err != nil {
-		return nil, fmt.Errorf("unexpected app.query result")
-	}
-	for _, appRow := range apps {
-		appName, _ := appRow["name"].(string)
-		if appName == "" {
-			continue
-		}
-		cfgRaw, err := client.Call(ctx, "app.config", appName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check app %q storage configuration: %w", appName, err)
-		}
-		var appCfg map[string]interface{}
-		if err := json.Unmarshal(cfgRaw, &appCfg); err != nil {
-			return nil, fmt.Errorf("unexpected app.config result for %q", appName)
-		}
-		for _, hp := range deleteAppHostPathStoragePaths(appCfg) {
-			if pathMatchesAnyMountpoint(hp, mountpoints) {
-				out.Apps = appendUniqueStr(out.Apps, fmt.Sprintf("app %q (host path %s)", appName, hp))
-			}
-		}
-	}
-
-	// 5. iSCSI extents (both DISK zvols and FILE paths)
-	raw, err = client.Call(ctx, "iscsi.extent.query", []interface{}{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to check iSCSI extents: %w", err)
-	}
-	var extents []map[string]interface{}
-	if err := json.Unmarshal(raw, &extents); err != nil {
-		return nil, fmt.Errorf("unexpected iscsi.extent.query result")
-	}
-	for _, e := range extents {
-		name, _ := e["name"].(string)
-		id, _ := extractZFSInt64(e["id"])
-		matched := false
-		for _, key := range []string{"path", "disk"} {
-			p, _ := e[key].(string)
-			if zn, ok := zvolFromSharePath(p); ok && zvolHit(zn) {
-				out.ISCSI = appendUniqueStr(out.ISCSI, fmt.Sprintf("iSCSI extent %q (id %d, zvol %s)", name, id, zn))
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			if p, _ := e["path"].(string); pathMatchesAnyMountpoint(p, mountpoints) {
-				out.ISCSI = appendUniqueStr(out.ISCSI, fmt.Sprintf("iSCSI extent %q (id %d, path %s)", name, id, p))
-			}
-		}
-	}
-
-	// 6. NVMe-oF namespaces (ZVOL and FILE)
-	raw, err = client.Call(ctx, "nvmet.namespace.query", []interface{}{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to check NVMe-oF namespaces: %w", err)
-	}
-	var namespaces []map[string]interface{}
-	if err := json.Unmarshal(raw, &namespaces); err != nil {
-		return nil, fmt.Errorf("unexpected nvmet.namespace.query result")
-	}
-	for _, n := range namespaces {
-		id, _ := extractZFSInt64(n["id"])
-		p, _ := n["device_path"].(string)
-		if zn, ok := zvolFromSharePath(p); ok && zvolHit(zn) {
-			out.NVMeOF = appendUniqueStr(out.NVMeOF, fmt.Sprintf("NVMe-oF namespace id %d (zvol %s)", id, zn))
-		} else if pathMatchesAnyMountpoint(p, mountpoints) {
-			out.NVMeOF = appendUniqueStr(out.NVMeOF, fmt.Sprintf("NVMe-oF namespace id %d (path %s)", id, p))
-		}
-	}
-
-	sort.Strings(out.SMBShares)
-	sort.Strings(out.NFSShares)
-	sort.Strings(out.VMs)
-	sort.Strings(out.Apps)
-	sort.Strings(out.ISCSI)
-	sort.Strings(out.NVMeOF)
+	sort.Strings(out)
 	return out, nil
+}
+
+// datasetIdentity is what tells a dataset apart from one deleted and
+// recreated under the same name: guid and createtxg when the row has them,
+// and the creation time, which pool.dataset.query always returns.
+func datasetIdentity(row map[string]interface{}) map[string]interface{} {
+	id := map[string]interface{}{}
+	for _, k := range []string{"guid", "createtxg", "creation"} {
+		switch v := row[k].(type) {
+		case map[string]interface{}:
+			if rv, ok := v["rawvalue"]; ok && rv != nil {
+				id[k] = fmt.Sprint(rv)
+			} else if pv, ok := v["parsed"]; ok && pv != nil {
+				id[k] = fmt.Sprint(pv)
+			}
+		case string, float64:
+			id[k] = fmt.Sprint(v)
+		}
+	}
+	return id
 }
 
 // --- delete_dataset ---
@@ -628,11 +475,12 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	var mountpoints []string
 	addMount := func(row map[string]interface{}) {
 		if mp, _ := row["mountpoint"].(string); strings.HasPrefix(mp, "/") {
-			mountpoints = appendUniqueStr(mountpoints, mp)
+			mountpoints = append(mountpoints, mp)
 		}
 	}
 	addMount(targetRow)
 
+	var listedChildUsed int64
 	childSummaries := make([]map[string]interface{}, 0, len(childRows))
 	childBind := make([]map[string]interface{}, 0, len(childRows))
 	for _, ch := range childRows {
@@ -644,6 +492,9 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		affectedDatasets[cn] = true
 		addMount(ch)
 		usedBytes, _ := extractZFSInt64(ch["used"])
+		if !strings.Contains(cn[len(name)+1:], "/") {
+			listedChildUsed += usedBytes
+		}
 		childSummaries = append(childSummaries, map[string]interface{}{
 			"name":       cn,
 			"type":       ct,
@@ -651,8 +502,9 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 			"used_human": formatBytes(usedBytes),
 		})
 		childBind = append(childBind, map[string]interface{}{
-			"name": cn,
-			"type": ct,
+			"name":     cn,
+			"type":     ct,
+			"identity": datasetIdentity(ch),
 		})
 	}
 
@@ -723,12 +575,29 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		snapBind = append(snapBind, s.bind())
 	}
 
-	// Check active consumers (shares, VMs, apps, iSCSI, NVMe-oF).
-	consumers, err := findStorageConsumers(ctx, client, affectedDatasets, mountpoints, "")
+	// pool.dataset.query hides TrueNAS-internal datasets (any name containing
+	// /.system, /ix-applications, /ix-apps or /.ix-virt) and does not descend
+	// into them, but a recursive delete destroys them too. The direct
+	// children's used space must add up to the target's usedbychildren.
+	usedByChildren, ucOK := extractZFSInt64(targetRow["usedbychildren"])
+	if recursive && (!ucOK || usedByChildren != listedChildUsed) {
+		blocked = append(blocked, fmt.Sprintf("dataset %q has %d bytes used by child datasets (usedbychildren read: %v), but the listed children account for %d bytes: "+
+			"it may have hidden or TrueNAS-managed descendants (names containing /.system, /ix-applications, /ix-apps or /.ix-virt) "+
+			"that a recursive delete would also destroy; delete the children individually instead",
+			name, usedByChildren, ucOK, listedChildUsed))
+	}
+
+	// What pool.dataset.delete itself deletes or stops (shares, tasks, running
+	// VMs and apps, Incus/container disks), plus VMs that are stopped.
+	inUse, err := parseAttachments(client.Call(ctx, "pool.dataset.attachments", name))
 	if err != nil {
 		return nil, err
 	}
-	inUse := consumers.all()
+	vmUsers, err := vmDiskUsers(ctx, client, name, mountpoints)
+	if err != nil {
+		return nil, err
+	}
+	inUse = append(inUse, vmUsers...)
 	if len(inUse) > 0 {
 		blocked = append(blocked, fmt.Sprintf("dataset %q is in use by %s; remove or detach those before deleting",
 			name, strings.Join(inUse, "; ")))
@@ -739,7 +608,6 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	usedBytes, _ := extractZFSInt64(targetRow["used"])
 	usedByDS, _ := extractZFSInt64(targetRow["usedbydataset"])
 	usedBySnaps, _ := extractZFSInt64(targetRow["usedbysnapshots"])
-	usedByChildren, _ := extractZFSInt64(targetRow["usedbychildren"])
 	encrypted, _ := targetRow["encrypted"].(bool)
 	locked, _ := targetRow["locked"].(bool)
 
@@ -802,6 +670,7 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		"mountpoint": mountpoint,
 		"encrypted":  encrypted,
 		"locked":     locked,
+		"identity":   datasetIdentity(targetRow),
 		"recursive":  recursive,
 		"force":      force,
 		"children":   childBind,
@@ -1126,6 +995,13 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 		if newBytes == 0 && key != "volsize" {
 			newDisp = "unlimited (0)"
 		}
+		if (key == "reservation" || key == "refreservation") && newBytes > curBytes {
+			if avail, ok := extractZFSInt64(row["available"]); !ok {
+				warnings = append(warnings, fmt.Sprintf("%s=%s: the free space on this pool could not be read; a large reservation can leave other datasets out of space.", key, formatBytes(newBytes)))
+			} else if newBytes-curBytes > avail/2 {
+				warnings = append(warnings, fmt.Sprintf("%s=%s reserves more than half of the %s still free to this dataset; other datasets on the pool can run out of space.", key, formatBytes(newBytes), formatBytes(avail)))
+			}
+		}
 		currentProps[key] = curBytes
 		changes = append(changes, map[string]interface{}{
 			"property": key,
@@ -1137,6 +1013,19 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("no changes requested for dataset %q: supplied values match current configuration", name)
+	}
+
+	var consumers []string
+	for _, k := range []string{"readonly", "exec", "acltype", "aclmode"} {
+		if _, ok := payload[k]; ok {
+			if consumers, err = parseAttachments(client.Call(ctx, "pool.dataset.attachments", name)); err != nil {
+				return nil, err
+			}
+			if len(consumers) > 0 {
+				warnings = append(warnings, fmt.Sprintf("Changing readonly, exec, acltype or aclmode affects what uses dataset %q: %s.", name, strings.Join(consumers, "; ")))
+			}
+			break
+		}
 	}
 
 	headline := fmt.Sprintf("Update dataset %q (%d property change(s))", name, len(changes))
@@ -1162,10 +1051,11 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 		"changes": changes,
 	}
 	bind := map[string]interface{}{
-		"name":    name,
-		"type":    dsType,
-		"current": currentProps,
-		"payload": payload,
+		"name":      name,
+		"type":      dsType,
+		"current":   currentProps,
+		"payload":   payload,
+		"consumers": nonNilStrings(consumers),
 	}
 
 	return &writePlan{

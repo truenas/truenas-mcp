@@ -8,20 +8,15 @@ import (
 )
 
 type poolExportFakeState struct {
-	bootPool  string
-	sysds     map[string]interface{}
-	docker    map[string]interface{}
-	pools     []map[string]interface{}
-	datasets  []map[string]interface{}
-	smbShares []map[string]interface{}
-	nfsShares []map[string]interface{}
-	vms       []map[string]interface{}
-	apps      []map[string]interface{}
-	appCfgs   map[string]map[string]interface{}
-	iscsi     []map[string]interface{}
-	nvmet     []map[string]interface{}
-	jobState  string
-	jobErr    string
+	bootPool       string
+	sysds          map[string]interface{}
+	docker         map[string]interface{}
+	pools          []map[string]interface{}
+	datasets       []map[string]interface{}
+	attachments    []interface{}
+	attachmentsErr bool
+	jobState       string
+	jobErr         string
 }
 
 func defaultPoolExportFakeState() *poolExportFakeState {
@@ -44,8 +39,8 @@ func defaultPoolExportFakeState() *poolExportFakeState {
 			{"id": "tank/data", "name": "tank/data", "type": "FILESYSTEM", "mountpoint": "/mnt/tank/data", "used": map[string]interface{}{"parsed": 1048576.0}},
 			{"id": "tank/vms/vol0", "name": "tank/vms/vol0", "type": "VOLUME", "mountpoint": nil, "used": map[string]interface{}{"parsed": 2097152.0}},
 		},
-		appCfgs:  map[string]map[string]interface{}{},
-		jobState: "SUCCESS",
+		attachments: []interface{}{},
+		jobState:    "SUCCESS",
 	}
 }
 
@@ -72,29 +67,11 @@ func (st *poolExportFakeState) buildRegistry(t *testing.T) (*Registry, *fakeMidd
 			return toIfaceSlice(st.pools), nil, true
 		case "pool.dataset.query":
 			return toIfaceSlice(st.datasets), nil, true
-		case "sharing.smb.query":
-			return toIfaceSlice(st.smbShares), nil, true
-		case "sharing.nfs.query":
-			return toIfaceSlice(st.nfsShares), nil, true
-		case "vm.query":
-			return toIfaceSlice(st.vms), nil, true
-		case "app.query":
-			return toIfaceSlice(st.apps), nil, true
-		case "app.config":
-			var p []interface{}
-			_ = json.Unmarshal(params, &p)
-			if len(p) > 0 {
-				if name, ok := p[0].(string); ok {
-					if cfg, found := st.appCfgs[name]; found {
-						return cfg, nil, true
-					}
-				}
+		case "pool.attachments":
+			if st.attachmentsErr {
+				return nil, map[string]interface{}{"code": -32001, "message": "attachments lookup failed"}, true
 			}
-			return map[string]interface{}{}, nil, true
-		case "iscsi.extent.query":
-			return toIfaceSlice(st.iscsi), nil, true
-		case "nvmet.namespace.query":
-			return toIfaceSlice(st.nvmet), nil, true
+			return st.attachments, nil, true
 		case "pool.export":
 			return 42.0, nil, true
 		case "core.get_jobs":
@@ -112,38 +89,28 @@ func (st *poolExportFakeState) buildRegistry(t *testing.T) (*Registry, *fakeMidd
 	return NewRegistry(client, nil), fake
 }
 
-func TestExportPoolPreviewListsConsumersAndDefaultsDestroyFalse(t *testing.T) {
+func exportAttachments() []interface{} {
+	return []interface{}{
+		map[string]interface{}{"type": "SMB Share", "service": "cifs", "attachments": []interface{}{"files"}},
+		map[string]interface{}{"type": "Replication", "service": nil, "attachments": []interface{}{"tank/data to backup"}},
+		map[string]interface{}{"type": "Docker", "service": "docker", "attachments": []interface{}{"tank"}},
+	}
+}
+
+func TestExportPoolPlainExportWarnsAboutAttachmentsAndProceeds(t *testing.T) {
 	st := defaultPoolExportFakeState()
 	st.docker = map[string]interface{}{"pool": "tank", "dataset": "tank/ix-apps"}
-	st.smbShares = []map[string]interface{}{{"id": 1.0, "name": "files", "path": "/mnt/tank/data"}}
-	st.nfsShares = []map[string]interface{}{{"id": 2.0, "path": "/mnt/tank/data"}}
-	st.vms = []map[string]interface{}{{
-		"id": 3.0, "name": "appvm",
-		"devices": []interface{}{map[string]interface{}{
-			"attributes": map[string]interface{}{"dtype": "DISK", "path": "/dev/zvol/tank/vms/vol0"},
-		}},
-	}}
-	st.apps = []map[string]interface{}{{"name": "photos"}}
-	st.appCfgs["photos"] = map[string]interface{}{
-		"storage": map[string]interface{}{
-			"data": map[string]interface{}{
-				"type":             "host_path",
-				"host_path_config": map[string]interface{}{"path": "/mnt/tank/data/photos"},
-			},
-		},
-	}
+	st.attachments = exportAttachments()
 	r, fake := st.buildRegistry(t)
 
 	preview, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank"})
 	if err != nil {
 		t.Fatalf("preview: %v", err)
 	}
-	if !strings.Contains(preview, "confirmation_required") {
-		t.Fatalf("expected confirmation_required, got: %s", preview)
-	}
 	for _, want := range []string{
-		"tank/data", "tank/vms/vol0",
-		`SMB share \"files\"`, "NFS share id 2", `VM \"appvm\"`, `app \"photos\"`, "Apps pool",
+		"confirmation_required", "tank/data", "tank/vms/vol0",
+		"SMB Share: files", "Replication: tank/data to backup", "Docker: tank",
+		"disabled until the pool is re-imported", "terminates every process", "Apps pool",
 	} {
 		if !strings.Contains(preview, want) {
 			t.Errorf("preview missing %q:\n%s", want, preview)
@@ -153,11 +120,9 @@ func TestExportPoolPreviewListsConsumersAndDefaultsDestroyFalse(t *testing.T) {
 		t.Fatalf("pool.export called during preview")
 	}
 
-	// Confirming exports with destroy=false, cascade=false, restart_services=false.
-	tok := replyToken(t, preview)
 	out, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{
 		"pool":               "tank",
-		"confirmation_token": tok,
+		"confirmation_token": replyToken(t, preview),
 	})
 	if err != nil {
 		t.Fatalf("execute export: %v", err)
@@ -170,51 +135,98 @@ func TestExportPoolPreviewListsConsumersAndDefaultsDestroyFalse(t *testing.T) {
 	if string(calls[0].Params) != wantParams {
 		t.Errorf("pool.export params = %s, want %s", string(calls[0].Params), wantParams)
 	}
-	if !strings.Contains(out, `"exported": true`) || !strings.Contains(out, `"destroyed": false`) {
+	if !strings.Contains(out, `"exported": true`) {
 		t.Errorf("unexpected output: %s", out)
 	}
 }
 
-func TestExportPoolDestroyOptInAndBinding(t *testing.T) {
+func TestExportPoolCascadeShowsDeletionsAndNeedsItsOwnToken(t *testing.T) {
 	st := defaultPoolExportFakeState()
+	st.docker = map[string]interface{}{"pool": "tank", "dataset": "tank/ix-apps"}
+	st.attachments = exportAttachments()
 	r, fake := st.buildRegistry(t)
 
-	// Preview with destroy=false; trying to reuse that token with destroy=true MUST fail!
-	safePreview, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank"})
+	plain, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank"})
 	if err != nil {
-		t.Fatalf("safe preview: %v", err)
+		t.Fatalf("plain preview: %v", err)
 	}
 	if _, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{
-		"pool": "tank", "destroy": true, "confirmation_token": replyToken(t, safePreview),
+		"pool": "tank", "cascade": true, "confirmation_token": replyToken(t, plain),
 	}); err == nil {
-		t.Fatalf("expected token rejection when escalating destroy=false to destroy=true")
-	}
-	if len(fake.called("pool.export")) != 0 {
-		t.Fatalf("pool.export called with mismatched destroy flag")
+		t.Fatalf("plain-export token accepted for cascade=true")
 	}
 
-	// Explicit destroy=true preview & confirm.
-	destroyArgs := map[string]interface{}{"pool": "tank", "destroy": true}
-	destroyPreview, err := r.CallTool(t.Context(), "export_pool", destroyArgs)
+	args := map[string]interface{}{"pool": "tank", "cascade": true}
+	preview, err := r.CallTool(t.Context(), "export_pool", args)
 	if err != nil {
-		t.Fatalf("destroy preview: %v", err)
+		t.Fatalf("cascade preview: %v", err)
 	}
-	if !strings.Contains(destroyPreview, "permanently wipes all data") {
-		t.Errorf("destroy preview missing wipe warning:\n%s", destroyPreview)
+	for _, want := range []string{"permanently DELETED", "SMB Share: files", "cascade=true unsets it"} {
+		if !strings.Contains(preview, want) {
+			t.Errorf("cascade preview missing %q:\n%s", want, preview)
+		}
 	}
-	out, err := r.CallTool(t.Context(), "export_pool", tokenArgs(destroyArgs, map[string]interface{}{
-		"confirmation_token": replyToken(t, destroyPreview),
-	}))
-	if err != nil {
-		t.Fatalf("execute destroy: %v", err)
+	if _, err := r.CallTool(t.Context(), "export_pool", tokenArgs(args, map[string]interface{}{"confirmation_token": replyToken(t, preview)})); err != nil {
+		t.Fatalf("cascade execute: %v", err)
 	}
 	calls := fake.called("pool.export")
-	if len(calls) != 1 || !strings.Contains(string(calls[0].Params), `"destroy":true`) {
-		t.Errorf("unexpected pool.export destroy params: %+v", calls)
+	if len(calls) != 1 || !strings.Contains(string(calls[0].Params), `"cascade":true`) || !strings.Contains(string(calls[0].Params), `"destroy":false`) {
+		t.Errorf("unexpected pool.export calls: %+v", calls)
 	}
-	if !strings.Contains(out, `"destroyed": true`) {
-		t.Errorf("unexpected destroy output: %s", out)
+}
+
+func TestExportPoolTokenBindsDatasetsAttachmentsAndGUID(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(st *poolExportFakeState)
+	}{
+		{"dataset added after preview", func(st *poolExportFakeState) {
+			st.datasets = append(st.datasets, map[string]interface{}{"id": "tank/new", "name": "tank/new", "type": "FILESYSTEM", "mountpoint": "/mnt/tank/new"})
+		}},
+		{"dataset recreated under the same name", func(st *poolExportFakeState) {
+			st.datasets[1]["creation"] = map[string]interface{}{"rawvalue": "1700009999"}
+		}},
+		{"attachment added after preview", func(st *poolExportFakeState) {
+			st.attachments = []interface{}{map[string]interface{}{"type": "NFS Share", "attachments": []interface{}{"/mnt/tank/data"}}}
+		}},
+		{"different pool under the same name", func(st *poolExportFakeState) {
+			st.pools[0]["guid"] = "999"
+		}},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := defaultPoolExportFakeState()
+			st.datasets[1]["creation"] = map[string]interface{}{"rawvalue": "1700000000"}
+			r, fake := st.buildRegistry(t)
+			preview, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank"})
+			if err != nil {
+				t.Fatalf("preview: %v", err)
+			}
+			tc.mutate(st)
+			if _, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{
+				"pool": "tank", "confirmation_token": replyToken(t, preview),
+			}); err == nil {
+				t.Fatalf("stale token accepted")
+			}
+			if len(fake.called("pool.export")) != 0 {
+				t.Fatalf("pool.export called on a stale token")
+			}
+		})
+	}
+}
+
+func TestExportPoolAttachmentsLookupFailsClosedAndDestroyIsGone(t *testing.T) {
+	st := defaultPoolExportFakeState()
+	st.attachmentsErr = true
+	r, fake := st.buildRegistry(t)
+	if _, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank"}); err == nil || !strings.Contains(err.Error(), "attachments lookup failed") {
+		t.Errorf("err = %v, want attachments lookup failure", err)
+	}
+	st.attachmentsErr = false
+	if _, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank", "destroy": true}); err == nil {
+		t.Errorf("destroy=true accepted; export_pool must not offer destroy")
+	}
+	assertNoWriteCalls(t, fake)
 }
 
 func TestExportPoolRefusalsAndJobFailure(t *testing.T) {
@@ -235,7 +247,7 @@ func TestExportPoolRefusalsAndJobFailure(t *testing.T) {
 		st := defaultPoolExportFakeState()
 		st.sysds = map[string]interface{}{"pool": "tank", "basename": "tank/.system"}
 		r, fake := st.buildRegistry(t)
-		_, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank", "destroy": true})
+		_, err := r.CallTool(t.Context(), "export_pool", map[string]interface{}{"pool": "tank"})
 		if err == nil || !strings.Contains(err.Error(), "system dataset") {
 			t.Errorf("err = %v, want system dataset refusal", err)
 		}

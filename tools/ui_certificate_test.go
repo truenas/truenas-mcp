@@ -88,11 +88,8 @@ func TestGetUICertificateFromPEMAndStripsPrivateKey(t *testing.T) {
 }
 
 func TestGetUICertificateFallbackToCertificateQuery(t *testing.T) {
-	rawHex := strings.Repeat("ab", 32)
-	wantFP, err := truenas.ParsePin(rawHex)
-	if err != nil {
-		t.Fatalf("ParsePin: %v", err)
-	}
+	pemStr, der := generateTestCertPEM(t)
+	wantFP := truenas.Fingerprint(der)
 
 	client, fake := newFakeClientWith(t, map[string]interface{}{
 		"system.general.config": map[string]interface{}{
@@ -100,17 +97,7 @@ func TestGetUICertificateFallbackToCertificateQuery(t *testing.T) {
 			"ui_certificate": 7.0,
 		},
 		"certificate.query": []interface{}{
-			map[string]interface{}{
-				"id":          7.0,
-				"name":        "custom-ui",
-				"common":      "nas.example.test",
-				"san":         []interface{}{"DNS:nas.example.test", "IP:192.0.2.20"},
-				"issuer":      "self-signed",
-				"from":        "Thu Jan  1 00:00:00 2026",
-				"until":       "Sat Jan  1 00:00:00 2028",
-				"expired":     false,
-				"fingerprint": rawHex,
-			},
+			map[string]interface{}{"id": 7.0, "name": "custom-ui", "certificate": pemStr},
 		},
 	}, nil)
 	r := NewRegistry(client, nil)
@@ -126,8 +113,14 @@ func TestGetUICertificateFallbackToCertificateQuery(t *testing.T) {
 	if got["fingerprint"] != wantFP {
 		t.Errorf("fingerprint = %v, want %s", got["fingerprint"], wantFP)
 	}
-	if got["id"] != 7.0 || got["name"] != "custom-ui" {
+	if got["id"] != 7.0 || got["name"] != "custom-ui" || got["https_port"] != 8443.0 {
 		t.Errorf("got = %v", got)
+	}
+	if san, _ := got["san"].([]interface{}); len(san) != 2 || san[1] != "192.0.2.10" {
+		t.Errorf("san = %v", got["san"])
+	}
+	if got["valid_until"] != "2028-01-01T00:00:00Z" {
+		t.Errorf("valid_until = %v", got["valid_until"])
 	}
 	// Ensure certificate.query never asked for privatekey.
 	for _, c := range fake.calls {
@@ -147,19 +140,16 @@ func TestGetUICertificateErrors(t *testing.T) {
 			t.Errorf("err = %v, want missing certificate error", err)
 		}
 	})
-	t.Run("invalid fingerprint without PEM", func(t *testing.T) {
+	t.Run("no PEM anywhere", func(t *testing.T) {
 		client, _ := newFakeClientWith(t, map[string]interface{}{
 			"system.general.config": map[string]interface{}{
-				"ui_certificate": map[string]interface{}{
-					"id":          1.0,
-					"name":        "broken",
-					"fingerprint": "not-hex",
-				},
+				"ui_certificate": map[string]interface{}{"id": 1.0, "name": "broken", "fingerprint": "not-hex"},
 			},
+			"certificate.query": []interface{}{map[string]interface{}{"id": 1.0, "name": "broken"}},
 		}, nil)
 		r := NewRegistry(client, nil)
-		if _, err := r.CallTool(t.Context(), "get_ui_certificate", nil); err == nil || !strings.Contains(err.Error(), "not a valid SHA-256 fingerprint") {
-			t.Errorf("err = %v, want invalid fingerprint error", err)
+		if _, err := r.CallTool(t.Context(), "get_ui_certificate", nil); err == nil || !strings.Contains(err.Error(), "no PEM certificate") {
+			t.Errorf("err = %v, want missing PEM error", err)
 		}
 	})
 }

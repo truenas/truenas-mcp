@@ -12,13 +12,10 @@ type datasetFakeState struct {
 	docker    map[string]interface{}
 	datasets  []map[string]interface{}
 	snapshots []map[string]interface{}
-	smbShares []map[string]interface{}
-	nfsShares []map[string]interface{}
 	vms       []map[string]interface{}
-	apps      []map[string]interface{}
-	appCfgs   map[string]map[string]interface{}
-	iscsi     []map[string]interface{}
-	nvmet     []map[string]interface{}
+	// attachments is what pool.dataset.attachments returns per dataset.
+	attachments    map[string][]interface{}
+	attachmentsErr bool
 }
 
 func defaultDatasetFakeState() *datasetFakeState {
@@ -70,7 +67,7 @@ func defaultDatasetFakeState() *datasetFakeState {
 				"volsize":         map[string]interface{}{"parsed": 10737418240.0},
 			},
 		},
-		appCfgs: map[string]map[string]interface{}{},
+		attachments: map[string][]interface{}{},
 	}
 }
 
@@ -101,29 +98,19 @@ func (st *datasetFakeState) buildRegistry(t *testing.T) (*Registry, *fakeMiddlew
 				out[i] = s
 			}
 			return out, nil, true
-		case "sharing.smb.query":
-			return toIfaceSlice(st.smbShares), nil, true
-		case "sharing.nfs.query":
-			return toIfaceSlice(st.nfsShares), nil, true
 		case "vm.query":
 			return toIfaceSlice(st.vms), nil, true
-		case "app.query":
-			return toIfaceSlice(st.apps), nil, true
-		case "app.config":
-			var p []interface{}
-			_ = json.Unmarshal(params, &p)
-			if len(p) > 0 {
-				if name, ok := p[0].(string); ok {
-					if cfg, found := st.appCfgs[name]; found {
-						return cfg, nil, true
-					}
-				}
+		case "pool.dataset.attachments":
+			if st.attachmentsErr {
+				return nil, map[string]interface{}{"code": -32001, "message": "attachments lookup failed"}, true
 			}
-			return map[string]interface{}{}, nil, true
-		case "iscsi.extent.query":
-			return toIfaceSlice(st.iscsi), nil, true
-		case "nvmet.namespace.query":
-			return toIfaceSlice(st.nvmet), nil, true
+			var p []string
+			_ = json.Unmarshal(params, &p)
+			out := []interface{}{}
+			if len(p) > 0 && st.attachments[p[0]] != nil {
+				out = st.attachments[p[0]]
+			}
+			return out, nil, true
 		case "pool.dataset.delete":
 			return true, nil, true
 		case "pool.dataset.update":
@@ -190,6 +177,7 @@ func TestDeleteDatasetRecursiveAndForceOptIns(t *testing.T) {
 		"mountpoint": "/mnt/tank/data/child",
 		"used":       map[string]interface{}{"parsed": 2048.0},
 	})
+	st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 2048.0}
 	st.snapshots = []map[string]interface{}{
 		{
 			"id":      "tank/data@snap1",
@@ -314,23 +302,23 @@ func TestDeleteDatasetRefusals(t *testing.T) {
 			wantSub string
 		}{
 			{
-				name:   "SMB share",
+				name:   "SMB share attachment",
 				target: "tank/data",
 				setup: func(st *datasetFakeState) {
-					st.smbShares = []map[string]interface{}{{"id": 3.0, "name": "docs", "path": "/mnt/tank/data/sub"}}
+					st.attachments["tank/data"] = []interface{}{map[string]interface{}{"type": "SMB Share", "service": "cifs", "attachments": []interface{}{"docs"}}}
 				},
-				wantSub: `SMB share "docs"`,
+				wantSub: "SMB Share: docs",
 			},
 			{
-				name:   "NFS share",
+				name:   "periodic snapshot task attachment",
 				target: "tank/data",
 				setup: func(st *datasetFakeState) {
-					st.nfsShares = []map[string]interface{}{{"id": 4.0, "path": "/mnt/tank/data"}}
+					st.attachments["tank/data"] = []interface{}{map[string]interface{}{"type": "Snapshot Task", "service": nil, "attachments": []interface{}{"tank/data - auto-%Y-%m-%d"}}}
 				},
-				wantSub: "NFS share id 4",
+				wantSub: "Snapshot Task: tank/data",
 			},
 			{
-				name:   "VM disk zvol",
+				name:   "stopped VM disk zvol",
 				target: "tank/vms/vol0",
 				setup: func(st *datasetFakeState) {
 					st.vms = []map[string]interface{}{{
@@ -343,36 +331,12 @@ func TestDeleteDatasetRefusals(t *testing.T) {
 				wantSub: `VM "dbvm"`,
 			},
 			{
-				name:   "App host path",
+				name:   "attachments lookup fails closed",
 				target: "tank/data",
 				setup: func(st *datasetFakeState) {
-					st.apps = []map[string]interface{}{{"name": "mediaapp"}}
-					st.appCfgs["mediaapp"] = map[string]interface{}{
-						"storage": map[string]interface{}{
-							"media": map[string]interface{}{
-								"type":             "host_path",
-								"host_path_config": map[string]interface{}{"path": "/mnt/tank/data/media"},
-							},
-						},
-					}
+					st.attachmentsErr = true
 				},
-				wantSub: `app "mediaapp"`,
-			},
-			{
-				name:   "iSCSI extent",
-				target: "tank/vms/vol0",
-				setup: func(st *datasetFakeState) {
-					st.iscsi = []map[string]interface{}{{"id": 2.0, "name": "lun0", "disk": "zvol/tank/vms/vol0"}}
-				},
-				wantSub: `iSCSI extent "lun0"`,
-			},
-			{
-				name:   "NVMe-oF namespace",
-				target: "tank/vms/vol0",
-				setup: func(st *datasetFakeState) {
-					st.nvmet = []map[string]interface{}{{"id": 5.0, "device_path": "zvol/tank/vms/vol0"}}
-				},
-				wantSub: "NVMe-oF namespace id 5",
+				wantSub: "attachments lookup failed",
 			},
 		}
 		for _, tc := range cases {
@@ -563,4 +527,134 @@ func TestUpdateDatasetRefusalsAndWarnings(t *testing.T) {
 			}
 		}
 	})
+}
+
+// recursiveDeleteState is tank/data with one child whose used space matches
+// usedbychildren, so a recursive delete previews cleanly.
+func recursiveDeleteState() *datasetFakeState {
+	st := defaultDatasetFakeState()
+	st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 2048.0}
+	st.datasets[0]["creation"] = map[string]interface{}{"rawvalue": "1700000000"}
+	st.datasets = append(st.datasets, map[string]interface{}{
+		"id": "tank/data/child", "name": "tank/data/child", "type": "FILESYSTEM",
+		"mountpoint": "/mnt/tank/data/child", "used": map[string]interface{}{"parsed": 2048.0},
+		"creation": map[string]interface{}{"rawvalue": "1700000100"},
+	})
+	return st
+}
+
+func TestDeleteDatasetTokenBindsChildrenAndIdentity(t *testing.T) {
+	args := map[string]interface{}{"name": "tank/data", "recursive": true}
+	cases := []struct {
+		name   string
+		mutate func(st *datasetFakeState)
+	}{
+		{"child appears after preview", func(st *datasetFakeState) {
+			// usedbychildren stays consistent, so only the children bind catches it.
+			st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 3072.0}
+			st.datasets = append(st.datasets, map[string]interface{}{
+				"id": "tank/data/late", "name": "tank/data/late", "type": "FILESYSTEM",
+				"mountpoint": "/mnt/tank/data/late", "used": map[string]interface{}{"parsed": 1024.0},
+			})
+		}},
+		{"target recreated under the same name", func(st *datasetFakeState) {
+			st.datasets[0]["creation"] = map[string]interface{}{"rawvalue": "1700009999"}
+		}},
+		{"child recreated under the same name", func(st *datasetFakeState) {
+			st.datasets[2]["creation"] = map[string]interface{}{"rawvalue": "1700009999"}
+		}},
+		{"attachment appears after preview", func(st *datasetFakeState) {
+			st.attachments["tank/data"] = []interface{}{map[string]interface{}{"type": "Rsync Task", "attachments": []interface{}{"/mnt/tank/data"}}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := recursiveDeleteState()
+			r, fake := st.buildRegistry(t)
+			preview, err := r.CallTool(t.Context(), "delete_dataset", args)
+			if err != nil {
+				t.Fatalf("preview: %v", err)
+			}
+			tc.mutate(st)
+			if _, err := r.CallTool(t.Context(), "delete_dataset", tokenArgs(args, map[string]interface{}{"confirmation_token": replyToken(t, preview)})); err == nil {
+				t.Fatalf("stale token accepted")
+			}
+			if n := len(fake.called("pool.dataset.delete")); n != 0 {
+				t.Fatalf("pool.dataset.delete called %d time(s) on a stale token", n)
+			}
+		})
+	}
+}
+
+func TestDeleteDatasetRecursiveRefusesHiddenAndProtectedDescendants(t *testing.T) {
+	t.Run("children used space does not add up", func(t *testing.T) {
+		st := recursiveDeleteState()
+		// A hidden tank/data/ix-apps-copy style descendant is not listed.
+		st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 1048576.0}
+		r, fake := st.buildRegistry(t)
+		_, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": "tank/data", "recursive": true})
+		if err == nil || !strings.Contains(err.Error(), "hidden or TrueNAS-managed descendants") {
+			t.Fatalf("err = %v, want hidden descendant refusal", err)
+		}
+		assertNoWriteCalls(t, fake)
+	})
+	t.Run("usedbychildren missing fails closed", func(t *testing.T) {
+		st := recursiveDeleteState()
+		delete(st.datasets[0], "usedbychildren")
+		r, _ := st.buildRegistry(t)
+		if _, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": "tank/data", "recursive": true}); err == nil {
+			t.Fatalf("recursive delete allowed without usedbychildren")
+		}
+	})
+	t.Run("protected child refused", func(t *testing.T) {
+		// Only the per-child check sees this: the target name itself is fine.
+		st := recursiveDeleteState()
+		st.datasets[2]["id"], st.datasets[2]["name"] = "tank/data/.hidden", "tank/data/.hidden"
+		r, fake := st.buildRegistry(t)
+		_, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": "tank/data", "recursive": true})
+		if err == nil || !strings.Contains(err.Error(), "TrueNAS-managed dataset \"tank/data/.hidden\"") {
+			t.Fatalf("err = %v, want protected child refusal", err)
+		}
+		assertNoWriteCalls(t, fake)
+	})
+}
+
+func TestUpdateDatasetReservationAndConsumerWarnings(t *testing.T) {
+	st := defaultDatasetFakeState()
+	st.datasets[0]["available"] = map[string]interface{}{"parsed": 10737418240.0} // 10 GiB
+	st.attachments["tank/data"] = []interface{}{map[string]interface{}{"type": "NFS Share", "attachments": []interface{}{"/mnt/tank/data"}}}
+	r, _ := st.buildRegistry(t)
+
+	out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{"name": "tank/data", "refreservation": 8589934592.0, "dry_run": true})
+	if err != nil || !strings.Contains(out, "more than half") {
+		t.Errorf("large refreservation: err=%v out=%s", err, out)
+	}
+	out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{"name": "tank/data", "reservation": 1073741824.0, "dry_run": true})
+	if err != nil || strings.Contains(out, "more than half") {
+		t.Errorf("small reservation: err=%v out=%s", err, out)
+	}
+	out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{"name": "tank/data", "exec": "OFF", "dry_run": true})
+	if err != nil || !strings.Contains(out, "NFS Share: /mnt/tank/data") {
+		t.Errorf("exec change: err=%v out=%s", err, out)
+	}
+	out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{"name": "tank/data", "compression": "ZSTD", "dry_run": true})
+	if err != nil || strings.Contains(out, "NFS Share") {
+		t.Errorf("compression change should not look up consumers: err=%v out=%s", err, out)
+	}
+
+	// The consumers named in the preview are bound into the token.
+	execArgs := map[string]interface{}{"name": "tank/data", "exec": "OFF"}
+	preview, err := r.CallTool(t.Context(), "update_dataset", execArgs)
+	if err != nil {
+		t.Fatalf("exec preview: %v", err)
+	}
+	st.attachments["tank/data"] = append(st.attachments["tank/data"], map[string]interface{}{"type": "Apps", "attachments": []interface{}{"media"}})
+	if _, err := r.CallTool(t.Context(), "update_dataset", tokenArgs(execArgs, map[string]interface{}{"confirmation_token": replyToken(t, preview)})); err == nil {
+		t.Errorf("token accepted after a new consumer appeared")
+	}
+
+	st.attachmentsErr = true
+	if _, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{"name": "tank/data", "readonly": "ON", "dry_run": true}); err == nil {
+		t.Errorf("readonly change with failed attachments lookup did not fail closed")
+	}
 }

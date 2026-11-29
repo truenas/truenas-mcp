@@ -67,6 +67,9 @@ var fakeResults = map[string]interface{}{
 	"sharing.smb.getacl": shareFixtureACL(),
 	// delete_user reads the SMB guest account.
 	"smb.config": map[string]interface{}{"guest": "nobody"},
+	// delete_dataset, update_dataset and export_pool: nothing attached.
+	"pool.attachments":         []interface{}{},
+	"pool.dataset.attachments": []interface{}{},
 }
 
 func (f *fakeMiddleware) serve(w http.ResponseWriter, r *http.Request) {
