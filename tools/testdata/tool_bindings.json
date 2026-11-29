@@ -103,6 +103,12 @@
     "execute": "executeDeleteBootEnvironment"
   },
   {
+    "name": "delete_dataset",
+    "handler": "(*Registry).handleDeleteDataset",
+    "plan": "planDeleteDataset",
+    "execute": "executeDeleteDataset"
+  },
+  {
     "name": "delete_group",
     "handler": "(*Registry).handleDeleteGroup",
     "plan": "planDeleteGroup",
@@ -159,6 +165,12 @@
     "name": "download_update",
     "handler": "(*Registry).handleDownloadUpdateWithDryRun",
     "plan": "planDownloadUpdate"
+  },
+  {
+    "name": "export_pool",
+    "handler": "(*Registry).handleExportPool",
+    "plan": "planExportPool",
+    "execute": "(*Registry).executeExportPool"
   },
   {
     "name": "get_app_catalog_details",
@@ -219,6 +231,10 @@
   {
     "name": "get_system_metrics",
     "handler": "handleGetSystemMetrics"
+  },
+  {
+    "name": "get_ui_certificate",
+    "handler": "handleGetUICertificate"
   },
   {
     "name": "get_ups_metrics",
@@ -447,6 +463,10 @@
     "execute": "(*Registry).executeStartVM"
   },
   {
+    "name": "stat_file",
+    "handler": "handleStatFile"
+  },
+  {
     "name": "stop_app",
     "handler": "(*Registry).handleStopAppWithDryRun",
     "plan": "planStopApp",
@@ -485,6 +505,12 @@
     "handler": "(*Registry).handleUpdateAppWithDryRun",
     "plan": "planUpdateApp",
     "execute": "(*Registry).executeUpdateApp"
+  },
+  {
+    "name": "update_dataset",
+    "handler": "(*Registry).handleUpdateDataset",
+    "plan": "planUpdateDataset",
+    "execute": "executeUpdateDataset"
   },
   {
     "name": "update_group",

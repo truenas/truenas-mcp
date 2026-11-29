@@ -135,6 +135,7 @@ var accountRefusedArgs = func() map[string]map[string]string {
 		"create_group": createGroup, "update_group": updateGroup,
 		"delete_user": deleteUser, "delete_group": deleteGroup,
 		"set_filesystem_acl": filesystemACLRefusedArgs,
+		"update_dataset":     datasetUpdateRefusedArgs,
 	}
 }()
 

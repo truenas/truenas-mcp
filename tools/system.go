@@ -147,6 +147,8 @@ func (r *Registry) registerSystemTools() {
 		Plan:    planSystemReboot,
 		Execute: executeSystemReboot,
 	}
+
+	r.registerUICertificateTools()
 }
 
 // Tool handlers

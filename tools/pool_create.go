@@ -792,7 +792,7 @@ func (r *Registry) executeCreatePool(ctx context.Context, client *truenas.Client
 		"job_id": jobID,
 	}
 
-	job, waitErr := waitForPoolCreateJob(ctx, client, jobID, poolCreateJobWait, poolCreateJobPoll)
+	job, waitErr := waitForPoolJob(ctx, client, poolCreateMethod, jobID, poolCreateJobWait, poolCreateJobPoll)
 	if job == nil {
 		msg := fmt.Sprintf("TrueNAS accepted pool creation for '%s' (job %d), but the job was not seen to finish", poolName, jobID)
 		if waitErr != nil {
@@ -1098,10 +1098,10 @@ func createPoolPlanDisks(plan *writePlan) ([]string, map[string][]string) {
 	return names, exported
 }
 
-// waitForPoolCreateJob polls core.get_jobs for jobID until it ends, wait
-// passes or ctx ends. A row that is gone or runs another method, or a new
-// login session, ends the wait with a *serviceJobLostError.
-func waitForPoolCreateJob(ctx context.Context, client *truenas.Client, jobID int, wait, every time.Duration) (map[string]interface{}, error) {
+// waitForPoolJob polls core.get_jobs for jobID, a job of method, until it
+// ends, wait passes or ctx ends. A row that is gone or runs another method,
+// or a new login session, ends the wait with a *serviceJobLostError.
+func waitForPoolJob(ctx context.Context, client *truenas.Client, method string, jobID int, wait, every time.Duration) (map[string]interface{}, error) {
 	gen, genErr := client.SessionGeneration(ctx)
 	deadline := time.Now().Add(wait)
 	var lastErr error
@@ -1123,8 +1123,8 @@ func waitForPoolCreateJob(ctx context.Context, client *truenas.Client, jobID int
 			return nil, jobLost("job %d is no longer listed (TrueNAS may have restarted)", jobID)
 		default:
 			job := rows[0]
-			if m, _ := job["method"].(string); m != poolCreateMethod {
-				return nil, jobLost("job %d is not a %s job (TrueNAS may have restarted)", jobID, poolCreateMethod)
+			if m, _ := job["method"].(string); m != method {
+				return nil, jobLost("job %d is not a %s job (TrueNAS may have restarted)", jobID, method)
 			}
 			switch job["state"] {
 			case "SUCCESS", "FAILED", "ABORTED":

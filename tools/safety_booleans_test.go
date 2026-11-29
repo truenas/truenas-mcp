@@ -11,7 +11,7 @@ import (
 const secretDryRunValue = "true-secret-must-not-be-echoed"
 
 func writeishMiddlewareMethod(method string) bool {
-	for _, suffix := range []string{".query", ".info", ".status", ".config", ".list", ".login_ex", ".get_instance", ".get_jobs", "upgrade_summary", ".pool_choices", ".available", ".get_app_details", ".has_pending_changes", ".checkin_waiting", ".websocket_local_ip", ".system_routes", ".getacl", ".get_state", ".details", ".stat", ".statfs", ".listdir", ".virtualization_details", ".maximum_supported_vcpus", ".disk_choices", ".nic_attach_choices", ".bind_choices", ".get_available_memory", ".get_guest_network_interfaces", ".device_list", ".me"} {
+	for _, suffix := range []string{".query", ".info", ".status", ".config", ".list", ".login_ex", ".get_instance", ".get_jobs", "upgrade_summary", ".pool_choices", ".available", ".get_app_details", ".has_pending_changes", ".checkin_waiting", ".websocket_local_ip", ".system_routes", ".getacl", ".get_state", ".details", ".stat", ".statfs", ".listdir", ".virtualization_details", ".maximum_supported_vcpus", ".disk_choices", ".nic_attach_choices", ".bind_choices", ".get_available_memory", ".get_guest_network_interfaces", ".device_list", ".me", ".attachments"} {
 		if strings.HasSuffix(method, suffix) {
 			return false
 		}
@@ -50,6 +50,9 @@ func toolArgsForSafetyFlagTest(name string) map[string]interface{} {
 		"create_scrub_schedule": {"pool": "tank", "schedule": map[string]interface{}{"minute": "00", "hour": "00", "dom": "*", "dow": "7", "month": "*"}},
 		"run_scrub":             {"pool": "tank"},
 		"create_dataset":        {"name": "tank/x"},
+		"update_dataset":        {"name": "tank/apps/jellyfin/config", "compression": "LZ4"},
+		"delete_dataset":        {"name": "tank/apps/jellyfin/config"},
+		"export_pool":           {"pool": "tank"},
 		"create_pool": {
 			"name": "newpool",
 			"topology": map[string]interface{}{
@@ -139,11 +142,14 @@ func TestNonBooleanDryRunAndConfirmRejected(t *testing.T) {
 		"directoryservices.status": map[string]interface{}{"type": "ACTIVEDIRECTORY", "status": "HEALTHY", "status_msg": nil},
 		"update.status":            updateStatusAvailable("25.10.1"),
 		"core.get_jobs":            []interface{}{},
-		"pool.dataset.query":       []interface{}{map[string]interface{}{"name": fixtureTaskDataset}},
-		"replication.query":        replicationTaskFixtures()["replication.query"],
-		"pool.snapshottask.query":  replicationTaskFixtures()["pool.snapshottask.query"],
-		"pool.snapshot.query":      replicationTaskFixtures()["pool.snapshot.query"],
-		"service.query":            registryServiceFixtures(),
+		"pool.dataset.query": []interface{}{
+			map[string]interface{}{"name": fixtureTaskDataset},
+			map[string]interface{}{"id": "tank/apps/jellyfin/config", "name": "tank/apps/jellyfin/config", "type": "FILESYSTEM"},
+		},
+		"replication.query":       replicationTaskFixtures()["replication.query"],
+		"pool.snapshottask.query": replicationTaskFixtures()["pool.snapshottask.query"],
+		"pool.snapshot.query":     replicationTaskFixtures()["pool.snapshot.query"],
+		"service.query":           registryServiceFixtures(),
 	}))), nil)
 	prevHandle := uploadTargetAbsent(fake.handle)
 	fake.handle = func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {

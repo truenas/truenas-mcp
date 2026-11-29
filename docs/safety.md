@@ -82,7 +82,7 @@ is set (`upgrade_app` may be named; it stays limited to dry runs).
 TRUENAS_MCP_ALLOW_TOOLS=query_apps,start_app,stop_app,tasks_get ./truenas-mcp
 ```
 
-**Confirmation for destructive tools.** These forty-six tools execute only after
+**Confirmation for destructive tools.** These forty-nine tools execute only after
 confirmation. When the MCP client supports form elicitation, the server asks
 the user to approve a short preview in the client and executes only if they
 accept. Otherwise the tools execute only with a `confirmation_token` from a
@@ -122,6 +122,9 @@ preview of the same call:
 | `set_share_acl` | Replaces the share-level ACL as a whole and can lock users, administrators included, out of the share (directory service accounts are refused). Confirmation is bound to the share and its current share ACL |
 | `set_filesystem_acl` | Replaces a path's filesystem ACL as a whole and can lock users out or widen access; with `recursive`, every ACL below the path in its dataset is replaced. Confirmation is bound to the path's identity, its dataset, its current ACL and the principals named |
 | `create_pool` | Wipes and reformats every selected disk to create a new ZFS pool (`pool.create`). Refuses existing pool names, invalid or reserved names, unknown disks, duplicate disks, insufficient disk counts, duplicate serials, disks attached to a VM as DISK/RAW devices, boot-pool or imported-pool disks (no override), and, on TrueNAS 27.0 and later, over-wide (MIRROR > 4, RAIDZ > 15) or mixed-width redundant data vdevs. Refuses disks belonging to an exported pool by default, naming that pool; `allow_wipe_exported_pool_disks=true` opts in to wiping them and warns explicitly in the preview. Confirmation is bound to the pool name, topology, opt-in flag, and each selected disk's identity, size and state |
+| `export_pool` | Disconnects a ZFS storage pool (`pool.export`), making all of its datasets and services unavailable and terminating processes that hold files open on it; the data stays on the disks (the tool has no destroy option). Without `cascade`, everything `pool.attachments` lists is disabled until re-import; with `cascade=true` it is deleted and the Apps pool is unset. Always refuses the boot pool and the pool holding the TrueNAS system dataset. Preview lists every dataset/zvol and every attachment. Confirmation is bound to the pool id, guid and status, options (`cascade`, `restart_services`), datasets, and attachments |
+| `update_dataset` | Replaces ZFS dataset or zvol properties in place (`pool.dataset.update`), which can block writes (`readonly=ON`), weaken durability (`sync=DISABLED`, `checksum=OFF`), change ACL semantics, or enforce quotas. Refuses pool roots, boot pool / system / `ix-apps` / hidden datasets, locked datasets, shrinking a zvol, and immutable or high-risk settings (`encryption`, `casesensitivity`, `volblocksize`, `type`, `sparse`, `share_type`, `new_name`, `force_size`). Preview shows `current -> new` values and confirmation is bound to the dataset's current property values |
+| `delete_dataset` | Permanently destroys a ZFS dataset or zvol (`pool.dataset.delete`). `recursive` and `force` are separate explicit opt-ins (both false by default); without `recursive=true`, datasets with children or snapshots are refused. Always refuses pool roots, boot pool datasets, the system dataset, `ix-apps` / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, datasets with anything `pool.dataset.attachments` lists (which the delete would otherwise remove or stop) iSCSI/NVMe-oF/Incus users of a zvol being deleted, a disk of any VM or a host path of any app (running or stopped), and a recursive delete whose children's used space does not match the listed children at any level (hidden internal descendants), naming every consumer. Confirmation is bound to the dataset identity (creation time), children, snapshots (`createtxg`/holds/clones), and consumers |
 | `offline_disk` | Reduces the redundancy of the disk's vdev until the disk is back online. Refused unless the vdev keeps at least one disk's worth of redundancy. Confirmation is bound to the pool topology and the disk |
 | `online_disk` | Starts a resilver of the data written while the disk was offline. Confirmation is bound to the pool topology and the disk |
 | `replace_disk` | Destroys everything on the replacement disk and starts a full resilver. Confirmation is bound to the pool topology, the disk being replaced, and the replacement disk's identity, size and unused state |
@@ -214,7 +217,7 @@ execute (`stop_app`, `delete_boot_environment`, `delete_app`,
 `update_network_interface`, `create_dataset`, `create_snapshot` (with `recursive: true`), `release_snapshot`, `rollback_snapshot`,
 `delete_snapshot`, `control_service`, `create_user`, `update_user`,
 `create_group`, `update_group`, `update_smb_share`, `delete_smb_share`,
-`update_nfs_share`, `delete_nfs_share`, `set_share_acl`, `create_pool`, `offline_disk`, `online_disk`,
+`update_nfs_share`, `delete_nfs_share`, `set_share_acl`, `create_pool`, `export_pool`, `update_dataset`, `delete_dataset`, `offline_disk`, `online_disk`,
 `replace_disk`, `delete_user`, `delete_group`, `set_filesystem_acl`, `upload_file`, `create_vm`, `start_vm`, `stop_vm`, `poweroff_vm`, `restart_vm`, `reset_vm`, `update_vm_device`, `delete_vm_device`, `delete_vm`, `open_vm_console`), the token is also bound to
 a hash of the planned middleware method and parameters, so it cannot
 execute a different planned operation. For `release_snapshot` the hash also
@@ -425,7 +428,7 @@ schema), `host_path_config.acl_enable` must also be a JSON boolean.
 [tool annotations](https://modelcontextprotocol.io/specification/2025-03-26/server/tools)
 (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
 derived from the same table, so clients can apply their own approval prompts.
-`destructiveHint` is true for the forty-six destructive tools (the ones that need a
+`destructiveHint` is true for the forty-nine destructive tools (the ones that need a
 confirmation token, `update_app` included) and false for every other tool.
 `openWorldHint` is true only for `upload_file`, which downloads arbitrary
 URLs; every other tool talks only to the TrueNAS system.

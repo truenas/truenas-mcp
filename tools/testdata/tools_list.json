@@ -1498,6 +1498,48 @@
     }
   },
   {
+    "name": "delete_dataset",
+    "description": "Permanently delete a ZFS dataset or zvol using pool.dataset.delete. Defaults to a dry-run preview showing the dataset, its used space, and (when recursive=true) every child dataset, zvol, and snapshot that would be destroyed. recursive and force are separate explicit opt-ins (both false by default): without recursive=true, any dataset with child datasets or snapshots is refused. Always refuses pool root datasets, boot pool datasets, the system dataset, ix-apps / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, a recursive delete whose children's used space does not match the listed children (hidden TrueNAS-internal descendants), and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks) iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol, or any VM disk or app host path (running or stopped), naming every consumer. Use dry_run=true to preview without requesting confirmation. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "confirmation_token": {
+          "description": "Required to execute. Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
+          "type": "string"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "Only preview what would be deleted. Omitting it also only previews unless a valid confirmation_token is supplied.",
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "description": "Force unmount if the dataset is busy (default: false). Separate explicit opt-in.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Full dataset or zvol path including pool (e.g., 'tank/shares/old' or 'tank/vms/disk0'). Pool root datasets are refused.",
+          "type": "string"
+        },
+        "recursive": {
+          "default": false,
+          "description": "Also delete all child datasets, zvols, and snapshots under this dataset (default: false). Required if the dataset has children or snapshots.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "delete_group",
     "description": "Delete one local group with group.delete. No user is deleted or changed except that the group's members lose their membership (delete_users false is sent). Files keep the group's numeric gid as their group, and filesystem ACL entries that name the gid stay. Refused for groups that are still the primary group of any user (such as the group created with a user; delete the user first, or give it another primary group with update_user), built-in groups, administrative groups (such as builtin_administrators, wheel or root), groups with gid 0, groups with TrueNAS roles or sudo, directory service groups, and groups the account this server signs in as belongs to. The preview shows the group and its members; the confirmation is bound to the group's current settings and members, so a change after the preview needs a new one. Use dry_run to preview. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
@@ -1844,6 +1886,48 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "export_pool",
+    "description": "Export (disconnect) a ZFS storage pool using pool.export. The data stays on the disks for a later re-import; this tool never destroys a pool. Defaults to a preview listing the pool's datasets/zvols and everything pool.attachments reports (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or containers, the Apps pool). Without cascade those are disabled until re-import; with cascade=true they are deleted and the Apps pool is unset. Processes holding files open on the pool are terminated. cascade and restart_services are separate explicit opt-ins (both false by default). Always refuses the boot pool and the pool holding the TrueNAS system dataset. Use dry_run=true to preview without requesting confirmation. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cascade": {
+          "default": false,
+          "description": "Delete everything pool.attachments lists for this pool (shares, tasks, iSCSI/NVMe-oF, ...) and unset the Apps pool if it is this pool, instead of disabling them until re-import (default: false).",
+          "type": "boolean"
+        },
+        "confirmation_token": {
+          "description": "Required to execute. Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
+          "type": "string"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "Only preview what uses the pool and what would happen. Omitting it also only previews unless a valid confirmation_token is supplied.",
+          "type": "boolean"
+        },
+        "pool": {
+          "description": "Name of the ZFS pool to export (e.g., 'tank'). Boot pool and system-dataset pool are always refused.",
+          "type": "string"
+        },
+        "restart_services": {
+          "default": false,
+          "description": "Restart services that hold open files on this pool instead of only terminating their processes (default: false).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pool"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false
     }
@@ -2207,6 +2291,21 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_ui_certificate",
+    "description": "Get the active TrueNAS web UI TLS certificate metadata and its SHA-256 fingerprint in canonical SHA256:AA:BB:... format (matching truenas-mcp setup and TRUENAS_TLS_PIN). Read-only; never returns private keys. Compare the fingerprint out-of-band (for example against Credentials \u003e Certificates in the TrueNAS web UI or openssl s_client) to confirm a trust-on-first-use pin.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
       "type": "object"
     },
     "annotations": {
@@ -3942,6 +4041,29 @@
     }
   },
   {
+    "name": "stat_file",
+    "description": "Return read-only file or directory metadata (type, size, timestamps, owner, group, mode, inode, link count, and ACL presence) for a path under /mnt/\u003cpool\u003e using filesystem.stat. Walks path components to refuse paths outside /mnt/\u003cpool\u003e, hidden /mnt/.* paths, and symlinks that escape /mnt/\u003cpool\u003e. Server-side file hashing is not included because TrueNAS middleware does not expose a server-side hash RPC.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Canonical absolute path under /mnt/\u003cpool\u003e (e.g., '/mnt/tank/isos/debian.iso').",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "stop_app",
     "description": "Stop a running TrueNAS application. Job-based; use tasks_get with returned task_id to track progress. Supports dry_run to preview the action without executing it. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
     "inputSchema": {
@@ -4153,6 +4275,200 @@
       "required": [
         "app_name",
         "values"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_dataset",
+    "description": "Update editable ZFS properties on an existing dataset or zvol using pool.dataset.update, with a preview of current -\u003e new values and confirmation bound to current state. Supports comments, compression, sync, atime, readonly, exec, deduplication, checksum, snapdir, recordsize, aclmode, acltype, quota, refquota, reservation, refreservation, and volsize (VOLUME grow-only). Refuses pool root datasets, boot pool / system / ix-apps / hidden datasets, locked datasets, shrinking a zvol, and immutable or high-risk settings such as encryption or casesensitivity. Use dry_run=true to preview. **DESTRUCTIVE: requires confirmation.** If the client supports MCP elicitation, the server asks the user to approve a short preview in the client and executes only if they accept. Otherwise it changes nothing and returns a preview plus a single-use confirmation_token, valid for 5 minutes and only for these exact arguments; after explicit approval, call again with the same arguments plus confirmation_token.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "aclmode": {
+          "description": "FILESYSTEM only: chmod interaction with ACLs (PASSTHROUGH, RESTRICTED, DISCARD, or INHERIT).",
+          "enum": [
+            "PASSTHROUGH",
+            "RESTRICTED",
+            "DISCARD",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "acltype": {
+          "description": "FILESYSTEM only: ACL type (OFF, NFSV4, POSIX, or INHERIT).",
+          "enum": [
+            "OFF",
+            "NFSV4",
+            "POSIX",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "atime": {
+          "description": "FILESYSTEM only: update access times on reads (ON, OFF, or INHERIT).",
+          "enum": [
+            "ON",
+            "OFF",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "checksum": {
+          "description": "Checksum algorithm or INHERIT.",
+          "enum": [
+            "ON",
+            "OFF",
+            "FLETCHER2",
+            "FLETCHER4",
+            "SHA256",
+            "SHA512",
+            "SKEIN",
+            "EDONR",
+            "BLAKE3",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "comments": {
+          "description": "Optional dataset description (empty string clears, 'INHERIT' inherits from parent).",
+          "type": "string"
+        },
+        "compression": {
+          "description": "Compression algorithm or INHERIT.",
+          "enum": [
+            "ON",
+            "OFF",
+            "LZ4",
+            "ZSTD",
+            "ZSTD-FAST",
+            "GZIP",
+            "GZIP-1",
+            "GZIP-9",
+            "ZLE",
+            "LZJB",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "confirmation_token": {
+          "description": "Required to execute. Omit it first: the server returns a preview and a confirmation_token and changes nothing. After the user has explicitly approved the preview, repeat the call with exactly the same arguments plus this token. Single use, valid for 5 minutes.",
+          "type": "string"
+        },
+        "deduplication": {
+          "description": "ZFS deduplication (OFF, ON, VERIFY, or INHERIT). Warning: uses significant RAM.",
+          "enum": [
+            "OFF",
+            "ON",
+            "VERIFY",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "Only preview the property changes. Omitting it also only previews unless a valid confirmation_token is supplied.",
+          "type": "boolean"
+        },
+        "exec": {
+          "description": "FILESYSTEM only: allow executing binaries from this dataset (ON, OFF, or INHERIT).",
+          "enum": [
+            "ON",
+            "OFF",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "description": "Full dataset or zvol path including pool (e.g., 'tank/shares/docs'). Pool root datasets are refused.",
+          "type": "string"
+        },
+        "quota": {
+          "description": "FILESYSTEM only: quota in bytes for this dataset and children (0 removes quota; non-zero must be at least 1 GiB).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "readonly": {
+          "description": "Read-only mode (ON, OFF, or INHERIT).",
+          "enum": [
+            "ON",
+            "OFF",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "recordsize": {
+          "description": "FILESYSTEM only: maximum block size (512 through 16M, or INHERIT).",
+          "enum": [
+            "512",
+            "1K",
+            "2K",
+            "4K",
+            "8K",
+            "16K",
+            "32K",
+            "64K",
+            "128K",
+            "256K",
+            "512K",
+            "1M",
+            "2M",
+            "4M",
+            "8M",
+            "16M",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "refquota": {
+          "description": "FILESYSTEM only: quota in bytes for this dataset only (0 removes refquota; non-zero must be at least 1 GiB).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refreservation": {
+          "description": "Guaranteed space in bytes for this dataset only (0 removes refreservation).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reservation": {
+          "description": "Guaranteed space in bytes for this dataset and children (0 removes reservation).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapdir": {
+          "description": "FILESYSTEM only: .zfs snapshot directory visibility (DISABLED, VISIBLE, HIDDEN, or INHERIT).",
+          "enum": [
+            "DISABLED",
+            "VISIBLE",
+            "HIDDEN",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "sync": {
+          "description": "Synchronous write behavior (STANDARD, ALWAYS, DISABLED, or INHERIT).",
+          "enum": [
+            "STANDARD",
+            "ALWAYS",
+            "DISABLED",
+            "INHERIT"
+          ],
+          "type": "string"
+        },
+        "volsize": {
+          "description": "VOLUME only: new zvol size in bytes (must be greater than or equal to current size; shrinking is refused).",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },

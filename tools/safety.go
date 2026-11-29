@@ -66,13 +66,14 @@ type Safety struct {
 // one-way change must be Destructive.
 var toolSafety = map[string]Safety{
 	// System
-	"system_info":     {Access: Read},
-	"system_health":   {Access: Read},
-	"check_updates":   {Access: Read},
-	"update_status":   {Access: Read},
-	"download_update": {Access: Write},
-	"apply_update":    {Access: Destructive},
-	"system_reboot":   {Access: Destructive},
+	"system_info":        {Access: Read},
+	"system_health":      {Access: Read},
+	"get_ui_certificate": {Access: Read},
+	"check_updates":      {Access: Read},
+	"update_status":      {Access: Read},
+	"download_update":    {Access: Write},
+	"apply_update":       {Access: Destructive},
+	"system_reboot":      {Access: Destructive},
 
 	// Boot environments
 	"query_boot_environments":      {Access: Read},
@@ -105,6 +106,7 @@ var toolSafety = map[string]Safety{
 	// Creating a pool wipes and reformats every selected disk; it executes
 	// only after confirmation bound to the pool name, topology and disk state.
 	"create_pool":     {Access: Destructive},
+	"export_pool":     {Access: Destructive},
 	"query_datasets":  {Access: Read},
 	"query_snapshots": {Access: Read},
 	// Creating a snapshot only adds data, but a recursive one covers every
@@ -147,6 +149,8 @@ var toolSafety = map[string]Safety{
 	// only adds a reversible share entry without modifying existing shares
 	// or data.
 	"create_dataset":   {Access: Destructive},
+	"update_dataset":   {Access: Destructive, Idempotent: true},
+	"delete_dataset":   {Access: Destructive},
 	"create_smb_share": {Access: Write},
 	"create_nfs_share": {Access: Write},
 	// Changing or deleting a share, or replacing its share ACL, can cut
@@ -159,6 +163,7 @@ var toolSafety = map[string]Safety{
 	"set_share_acl":      {Access: Destructive},
 	"get_share_acl":      {Access: Read},
 	"get_filesystem_acl": {Access: Read},
+	"stat_file":          {Access: Read},
 	// Replacing a filesystem ACL can lock users out or widen access, and a
 	// recursive change rewrites every ACL below the path; it executes only
 	// after confirmation bound to the path and its current ACL.

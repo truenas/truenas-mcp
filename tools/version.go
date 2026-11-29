@@ -24,13 +24,14 @@ type VersionRange struct {
 var toolVersionMu sync.RWMutex
 var toolVersion = map[string]VersionRange{
 	// System
-	"system_info":     {Min: truenas.MinSupported},
-	"system_health":   {Min: truenas.MinSupported},
-	"check_updates":   {Min: truenas.MinSupported},
-	"update_status":   {Min: truenas.MinSupported},
-	"download_update": {Min: truenas.MinSupported},
-	"apply_update":    {Min: truenas.MinSupported},
-	"system_reboot":   {Min: truenas.MinSupported},
+	"system_info":        {Min: truenas.MinSupported},
+	"system_health":      {Min: truenas.MinSupported},
+	"get_ui_certificate": {Min: truenas.MinSupported},
+	"check_updates":      {Min: truenas.MinSupported},
+	"update_status":      {Min: truenas.MinSupported},
+	"download_update":    {Min: truenas.MinSupported},
+	"apply_update":       {Min: truenas.MinSupported},
+	"system_reboot":      {Min: truenas.MinSupported},
 	// Boot environments
 	"query_boot_environments":      {Min: truenas.MinSupported},
 	"get_current_boot_environment": {Min: truenas.MinSupported},
@@ -62,6 +63,7 @@ var toolVersion = map[string]VersionRange{
 	// Storage and shares
 	"query_pools":               {Min: truenas.MinSupported},
 	"create_pool":               {Min: truenas.MinSupported},
+	"export_pool":               {Min: truenas.MinSupported},
 	"query_datasets":            {Min: truenas.MinSupported},
 	"query_snapshots":           {Min: truenas.MinSupported},
 	"query_shares":              {Min: truenas.MinSupported},
@@ -81,6 +83,8 @@ var toolVersion = map[string]VersionRange{
 	"send_vm_console_keys":      {Min: truenas.MinSupported},
 	"close_vm_console":          {Min: truenas.MinSupported},
 	"create_dataset":            {Min: truenas.MinSupported},
+	"update_dataset":            {Min: truenas.MinSupported},
+	"delete_dataset":            {Min: truenas.MinSupported},
 	"create_smb_share":          {Min: truenas.MinSupported},
 	"create_nfs_share":          {Min: truenas.MinSupported},
 	"update_smb_share":          {Min: truenas.MinSupported},
@@ -90,6 +94,7 @@ var toolVersion = map[string]VersionRange{
 	"set_share_acl":             {Min: truenas.MinSupported},
 	"get_share_acl":             {Min: truenas.MinSupported},
 	"get_filesystem_acl":        {Min: truenas.MinSupported},
+	"stat_file":                 {Min: truenas.MinSupported},
 	"set_filesystem_acl":        {Min: truenas.MinSupported},
 	"upload_file":               {Min: truenas.MinSupported},
 	"analyze_capacity":          {Min: truenas.MinSupported},

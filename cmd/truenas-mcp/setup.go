@@ -130,6 +130,7 @@ type setup struct {
 	tlsConfig *tls.Config
 	pin       string // canonical fingerprint when the connection is pinned
 	savePin   bool   // the pin was confirmed in this run and should be saved
+	tofuPin   bool   // the pin was accepted interactively on first use
 
 	sess *truenas.Session
 }
@@ -473,7 +474,9 @@ func (s *setup) confirmCertificate(ue *truenas.UntrustedCertError) *setupError {
 	fprintf(w, "  reason:      %s\n", printable(ue.Err.Error()))
 	describeCert(w, ue.Leaf)
 	fprintf(w, "  fingerprint: %s\n", fp)
-	fprintln(w, "Compare the fingerprint with the certificate the TrueNAS web UI uses (for example: openssl x509 -noout -fingerprint -sha256 -in <certificate file>) before trusting it.")
+	fprintln(w, "Verify this fingerprint independently before trusting it:")
+	fprintln(w, "  - TrueNAS web UI: Credentials > Certificates (check the active UI certificate's SHA-256 fingerprint)")
+	fprintln(w, "  - or from a trusted host: openssl s_client -connect <host>:443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256")
 	if !s.io.isTTY {
 		return failf(exitSetupTLS, "stopped at an untrusted certificate; after checking it, run setup again with --trust-fingerprint %s (or --tls-ca)", fp)
 	}
@@ -482,6 +485,7 @@ func (s *setup) confirmCertificate(ue *truenas.UntrustedCertError) *setupError {
 		return failf(exitSetupTLS, "certificate not trusted; nothing was sent to TrueNAS")
 	}
 	s.usePin(fp, true)
+	s.tofuPin = true
 	return nil
 }
 
@@ -1057,6 +1061,9 @@ func (s *setup) report(owner string, k *apiKeyEntry, v truenas.Version) *setupEr
 	fprintf(w, "Key %q (id %d), owner %s, expires %s.\n", k.Name, k.ID, owner, expires)
 	if s.savePin {
 		fprintf(w, "Pinned the TrueNAS certificate %s in %s.\n", s.pin, s.pinPath)
+		if s.tofuPin {
+			fprintln(w, "Note: this certificate was trusted on first use. Confirm the fingerprint against the TrueNAS web UI (Credentials > Certificates) or run the get_ui_certificate tool to inspect the active UI certificate.")
+		}
 	}
 	fprintf(w, "Verified: the new key logged in and read system.info (TrueNAS %s).\n", v)
 	fprintf(w, "To revoke it: in the TrueNAS web UI open Credentials > Users > %s > View API Keys (or the user menu > My API Keys when signed in as %s), delete %q, then delete %s.\n", owner, owner, k.Name, s.keyPath)

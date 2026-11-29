@@ -2258,3 +2258,85 @@ func TestResetVMMethodNotFoundIsFriendly(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateVMDeviceCountAndNumbering(t *testing.T) {
+	env := newVMFakeEnv("27.0.0")
+	r, _, _ := env.buildRegistry(t, false)
+	args := map[string]interface{}{
+		"name":                        "numvm",
+		"memory":                      2048.0,
+		"allow_wildcard_display_bind": true,
+		"devices": []interface{}{
+			map[string]interface{}{"dtype": "DISK", "path": "/dev/zvol/tank/vms/free0"},
+			map[string]interface{}{"dtype": "NIC", "nic_attach": "eno1"},
+			map[string]interface{}{"dtype": "DISPLAY", "type": "SPICE", "bind": "0.0.0.0"},
+		},
+	}
+
+	preview, err := r.CallTool(t.Context(), "create_vm", args)
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	var prevMap map[string]interface{}
+	if err := json.Unmarshal([]byte(preview), &prevMap); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	inner, _ := prevMap["preview"].(map[string]interface{})
+	warnings, _ := inner["warnings"].([]interface{})
+	var warnJoined []string
+	for _, w := range warnings {
+		if s, ok := w.(string); ok {
+			warnJoined = append(warnJoined, s)
+		}
+	}
+	allWarnings := strings.Join(warnJoined, "\n")
+	for _, want := range []string{"devices[1] (NIC):", "devices[2] (DISPLAY):"} {
+		if !strings.Contains(allWarnings, want) {
+			t.Errorf("warnings missing %q:\n%s", want, allWarnings)
+		}
+	}
+	for _, unwanted := range []string{"NIC 1", "DISPLAY 2"} {
+		if strings.Contains(allWarnings, unwanted) {
+			t.Errorf("warnings still contain inconsistent label %q:\n%s", unwanted, allWarnings)
+		}
+	}
+
+	plan, err := planCreateVM(t.Context(), r.client, args)
+	if err != nil {
+		t.Fatalf("planCreateVM: %v", err)
+	}
+	if plan.ConfirmSummary == nil {
+		t.Fatal("missing ConfirmSummary")
+	}
+	factsJoined := strings.Join(plan.ConfirmSummary.Facts, "\n")
+	for _, want := range []string{"devices[0]:", "devices[1]:", "devices[2]:"} {
+		if !strings.Contains(factsJoined, want) {
+			t.Errorf("ConfirmSummary.Facts missing %q:\n%s", want, factsJoined)
+		}
+	}
+	for _, unwanted := range []string{"device 1:", "device 2:", "device 3:"} {
+		if strings.Contains(factsJoined, unwanted) {
+			t.Errorf("ConfirmSummary.Facts still contain 1-based label %q:\n%s", unwanted, factsJoined)
+		}
+	}
+
+	execArgs := copyMapShallow(args)
+	execArgs["confirmation_token"] = confirmTokenFromPreview(t, preview)
+	out, err := r.CallTool(t.Context(), "create_vm", execArgs)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	var res map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal execute: %v", err)
+	}
+	topCount, _ := res["device_count"].(float64)
+	vmMap, _ := res["vm"].(map[string]interface{})
+	vmCount, _ := vmMap["device_count"].(float64)
+	if int(topCount) != 3 {
+		t.Errorf("top-level device_count = %v, want 3", topCount)
+	}
+	if int(vmCount) != 3 {
+		t.Errorf("nested vm.device_count = %v, want 3 (full vm: %+v)", vmCount, vmMap)
+	}
+}
