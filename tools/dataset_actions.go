@@ -41,7 +41,7 @@ func (r *Registry) registerDatasetActionTools() {
 				"recursive and force are separate explicit opt-ins (both false by default): without recursive=true, any dataset with child datasets or snapshots is refused. " +
 				"Always refuses pool root datasets, boot pool datasets, the system dataset, ix-apps / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, " +
 				"a recursive delete whose children's used space does not match the listed children (hidden TrueNAS-internal descendants), " +
-				"and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks), iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol, or any VM disk or app host path (running or stopped), naming every consumer. " +
+				"and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks), disabled SMB/NFS shares or disabled snapshot/replication tasks, iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol, or any VM disk or app host path (running or stopped), naming every consumer. " +
 				"Use dry_run=true to preview without requesting confirmation.",
 			InputSchema: map[string]interface{}{
 				"type":                 "object",
@@ -406,6 +406,132 @@ func stoppedStorageUsers(ctx context.Context, client *truenas.Client, root strin
 	return out, nil
 }
 
+func datasetOnOrUnder(ds, root string) bool {
+	if ds == "" || root == "" {
+		return false
+	}
+	return ds == root || strings.HasPrefix(ds, root+"/")
+}
+
+// disabledStorageUsers names disabled SMB/NFS shares whose path is on or under
+// mountpoints and disabled periodic snapshot or replication tasks whose local
+// dataset is root or a descendant. TrueNAS pool.dataset.attachments omits
+// disabled shares and tasks, so deleting the dataset would otherwise leave
+// them pointing at a missing path or dataset. Any failed read is an error.
+func disabledStorageUsers(ctx context.Context, client *truenas.Client, root string, mountpoints []string) ([]string, error) {
+	isDisabled := func(row map[string]interface{}) bool {
+		enabled, ok := row["enabled"].(bool)
+		return ok && !enabled
+	}
+	disabledFilter := []interface{}{[]interface{}{"enabled", "=", false}}
+	out := []string{}
+
+	if len(mountpoints) > 0 {
+		smbRows, err := queryShareRows(ctx, client, false, disabledFilter, []interface{}{"id", "name", "path", "enabled"}, isDisabled)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check disabled SMB shares: %w", err)
+		}
+		if smbRows == nil {
+			return nil, fmt.Errorf("unexpected sharing.smb.query result")
+		}
+		for _, s := range smbRows {
+			p, _ := s["path"].(string)
+			if !pathMatchesAnyMountpoint(p, mountpoints) {
+				continue
+			}
+			shareName, _ := s["name"].(string)
+			id, _ := extractZFSInt64(s["id"])
+			out = append(out, fmt.Sprintf("disabled SMB share %q (id %d, path %s)", shareName, id, p))
+		}
+
+		nfsRows, err := queryShareRows(ctx, client, true, disabledFilter, []interface{}{"id", "path", "enabled"}, isDisabled)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check disabled NFS shares: %w", err)
+		}
+		if nfsRows == nil {
+			return nil, fmt.Errorf("unexpected sharing.nfs.query result")
+		}
+		for _, s := range nfsRows {
+			p, _ := s["path"].(string)
+			if !pathMatchesAnyMountpoint(p, mountpoints) {
+				continue
+			}
+			id, _ := extractZFSInt64(s["id"])
+			out = append(out, fmt.Sprintf("disabled NFS share %q (id %d)", p, id))
+		}
+	}
+
+	raw, err := client.Call(ctx, "pool.snapshottask.query", disabledFilter, map[string]interface{}{"order_by": []string{"id"}})
+	if err != nil {
+		return nil, fmt.Errorf("failed to check disabled periodic snapshot tasks: %w", err)
+	}
+	var snapTasks []map[string]interface{}
+	if err := json.Unmarshal(raw, &snapTasks); err != nil || snapTasks == nil {
+		return nil, fmt.Errorf("unexpected pool.snapshottask.query result")
+	}
+	for _, task := range snapTasks {
+		if !isDisabled(task) {
+			continue
+		}
+		ds, _ := task["dataset"].(string)
+		if !datasetOnOrUnder(ds, root) {
+			continue
+		}
+		id, _ := extractZFSInt64(task["id"])
+		schema, _ := task["naming_schema"].(string)
+		if schema != "" {
+			out = append(out, fmt.Sprintf("disabled periodic snapshot task id %d (%s, %s)", id, ds, schema))
+		} else {
+			out = append(out, fmt.Sprintf("disabled periodic snapshot task id %d (%s)", id, ds))
+		}
+	}
+
+	raw, err = client.Call(ctx, "replication.query", disabledFilter, map[string]interface{}{"order_by": []string{"id"}})
+	if err != nil {
+		return nil, fmt.Errorf("failed to check disabled replication tasks: %w", err)
+	}
+	var replTasks []map[string]interface{}
+	if err := json.Unmarshal(raw, &replTasks); err != nil || replTasks == nil {
+		return nil, fmt.Errorf("unexpected replication.query result")
+	}
+	for _, task := range replTasks {
+		if !isDisabled(task) {
+			continue
+		}
+		dir, _ := task["direction"].(string)
+		transport, _ := task["transport"].(string)
+		seen := map[string]bool{}
+		var matched []string
+		addDS := func(ds string) {
+			if datasetOnOrUnder(ds, root) && !seen[ds] {
+				seen[ds] = true
+				matched = append(matched, ds)
+			}
+		}
+		if dir == "PUSH" || transport == "LOCAL" {
+			for _, src := range stringList(task["source_datasets"]) {
+				addDS(src)
+			}
+		}
+		if target, _ := task["target_dataset"].(string); target != "" && (dir == "PULL" || transport == "LOCAL") {
+			addDS(target)
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		id, _ := extractZFSInt64(task["id"])
+		taskName, _ := task["name"].(string)
+		if taskName != "" {
+			out = append(out, fmt.Sprintf("disabled replication task %q (id %d, dataset %s)", taskName, id, strings.Join(matched, ", ")))
+		} else {
+			out = append(out, fmt.Sprintf("disabled replication task id %d (dataset %s)", id, strings.Join(matched, ", ")))
+		}
+	}
+
+	sort.Strings(out)
+	return out, nil
+}
+
 // datasetIdentity is what tells a dataset apart from one deleted and
 // recreated under the same name: guid and createtxg when the row has them,
 // and the creation time, which pool.dataset.query always returns.
@@ -645,6 +771,11 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		return nil, err
 	}
 	inUse = append(inUse, stopped...)
+	disabled, err := disabledStorageUsers(ctx, client, name, mountpoints)
+	if err != nil {
+		return nil, err
+	}
+	inUse = append(inUse, disabled...)
 	var zvols []string
 	for _, row := range append([]map[string]interface{}{targetRow}, childRows...) {
 		if t, _ := row["type"].(string); t == "VOLUME" {
@@ -708,7 +839,9 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 	if force {
 		warnings = append(warnings, "force=true will forcibly unmount the dataset if it is busy.")
 	}
-	warnings = append(warnings, "Disabled shares and tasks are not listed by TrueNAS; they are left in place pointing at a missing path.")
+	if len(mountpoints) > 0 {
+		warnings = append(warnings, "Disabled cloud sync, rsync, and cloud backup tasks are not listed by TrueNAS and are not checked here; if any exist, they are left pointing at a missing path.")
+	}
 
 	actions := []PlannedAction{
 		{
