@@ -403,20 +403,20 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 		}
 	})
 
-	t.Run("75pct elevated usable pool warns in query_pools, get_pool_capacity_details, and system_health", func(t *testing.T) {
-		elevatedPool := map[string]interface{}{
+	t.Run("75pct warning-level usable pool warns in query_pools, get_pool_capacity_details, and system_health", func(t *testing.T) {
+		warningPool := map[string]interface{}{
 			"id": 5.0, "name": "tank", "status": "ONLINE", "healthy": true, "warning": false,
 			"size": float64(100 << 30), "allocated": float64(10 << 30), "free": float64(90 << 30),
 			"topology": map[string]interface{}{"data": []interface{}{}},
 		}
-		elevatedRows := []interface{}{
+		warningRows := []interface{}{
 			map[string]interface{}{
 				"id": "tank", "name": "tank", "type": "FILESYSTEM", "pool": "tank", "encrypted": false,
 				"used":      map[string]interface{}{"parsed": float64(75 << 30), "value": "75G"},
 				"available": map[string]interface{}{"parsed": float64(25 << 30), "value": "25G"},
 			},
 		}
-		fake := newHealthFake(elevatedPool, elevatedRows, false)
+		fake := newHealthFake(warningPool, warningRows, false)
 		r := capacityDetailsRegistry(t, fake)
 
 		out, err := r.CallTool(t.Context(), "get_pool_capacity_details", map[string]interface{}{"pool_name": "tank"})
@@ -622,7 +622,7 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 	const unit = int64(1 << 20) // 1 MiB; 1000 * unit gives exact tenth-of-a-percent steps.
 
-	runQueryPools := func(t *testing.T, pool map[string]interface{}, dsUsed, dsAvail int64, dsErr bool) map[string]interface{} {
+	capacityRegistry := func(t *testing.T, pool map[string]interface{}, dsUsed, dsAvail int64, dsErr bool) *Registry {
 		t.Helper()
 		fake := &fakeMiddleware{
 			results: map[string]interface{}{"pool.query": []interface{}{pool}},
@@ -643,7 +643,12 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 				return datasetQueryLikeMiddleware(t, params, rows), nil, true
 			},
 		}
-		r := queryFilterRegistry(t, fake)
+		return queryFilterRegistry(t, fake)
+	}
+
+	runQueryPools := func(t *testing.T, pool map[string]interface{}, dsUsed, dsAvail int64, dsErr bool) map[string]interface{} {
+		t.Helper()
+		r := capacityRegistry(t, pool, dsUsed, dsAvail, dsErr)
 		out, err := r.CallTool(t.Context(), "query_pools", map[string]interface{}{})
 		if err != nil {
 			t.Fatalf("query_pools: %v", err)
@@ -653,6 +658,22 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 			t.Fatalf("query_pools count = %d, want 1: %s", len(pools), out)
 		}
 		return pools[0]
+	}
+
+	// runCapacityDetails returns the tank entry from get_pool_capacity_details
+	// for the same fake pool, so each boundary case can check both tools.
+	runCapacityDetails := func(t *testing.T, pool map[string]interface{}, dsUsed, dsAvail int64, dsErr bool) map[string]interface{} {
+		t.Helper()
+		r := capacityRegistry(t, pool, dsUsed, dsAvail, dsErr)
+		out, err := r.CallTool(t.Context(), "get_pool_capacity_details", map[string]interface{}{"pool_name": "tank"})
+		if err != nil {
+			t.Fatalf("get_pool_capacity_details: %v", err)
+		}
+		tank, ok := findPool(decode(t, out), "tank")
+		if !ok {
+			t.Fatalf("get_pool_capacity_details missing tank: %s", out)
+		}
+		return tank
 	}
 
 	makePool := func(rawAlloc, rawFree int64, truenasWarning bool) map[string]interface{} {
@@ -682,6 +703,10 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 				got := runQueryPools(t, pool, tc.usedPerMill*unit, (1000-tc.usedPerMill)*unit, false)
 				if got["capacity_level"] != tc.wantLevel {
 					t.Errorf("capacity_level = %v, want %q", got["capacity_level"], tc.wantLevel)
+				}
+				details := runCapacityDetails(t, pool, tc.usedPerMill*unit, (1000-tc.usedPerMill)*unit, false)
+				if details["capacity_warning"] != tc.wantLevel || details["capacity_warning_basis"] != "usable" {
+					t.Errorf("get_pool_capacity_details capacity_warning = %v (basis %v), want %q (usable)", details["capacity_warning"], details["capacity_warning_basis"], tc.wantLevel)
 				}
 				if got["capacity_warning_basis"] != "usable" {
 					t.Errorf("capacity_warning_basis = %v, want usable", got["capacity_warning_basis"])
@@ -714,6 +739,10 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 				got := runQueryPools(t, pool, 0, 0, true)
 				if got["capacity_level"] != tc.wantLevel {
 					t.Errorf("capacity_level = %v, want %q", got["capacity_level"], tc.wantLevel)
+				}
+				details := runCapacityDetails(t, pool, 0, 0, true)
+				if details["capacity_warning"] != tc.wantLevel || details["capacity_warning_basis"] != "raw_fallback" {
+					t.Errorf("get_pool_capacity_details capacity_warning = %v (basis %v), want %q (raw_fallback)", details["capacity_warning"], details["capacity_warning_basis"], tc.wantLevel)
 				}
 				if got["capacity_warning_basis"] != "raw_fallback" {
 					t.Errorf("capacity_warning_basis = %v, want raw_fallback", got["capacity_warning_basis"])
@@ -769,10 +798,33 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 			"topology": map[string]interface{}{"data": []interface{}{}},
 		}
 		got := runQueryPools(t, pool, 0, 0, true)
-		for _, k := range []string{"capacity_level", "capacity_warning_basis", "truenas_warning"} {
+		for _, k := range []string{"capacity_level", "capacity_warning_basis", "truenas_warning", "warning"} {
 			if v, present := got[k]; present {
 				t.Errorf("%s = %v, want absent", k, v)
 			}
+		}
+	})
+
+	t.Run("warning is missing or null, not false, without a TrueNAS flag at healthy capacity", func(t *testing.T) {
+		pool := makePool(100*unit, 900*unit, false)
+		delete(pool, "warning")
+		got := runQueryPools(t, pool, 100*unit, 900*unit, false)
+		if got["capacity_level"] != "healthy" {
+			t.Errorf("capacity_level = %v, want healthy", got["capacity_level"])
+		}
+		for _, k := range []string{"warning", "truenas_warning"} {
+			if v, present := got[k]; present {
+				t.Errorf("no TrueNAS flag: %s = %v, want absent", k, v)
+			}
+		}
+
+		pool["warning"] = nil
+		got = runQueryPools(t, pool, 100*unit, 900*unit, false)
+		if v, present := got["warning"]; !present || v != nil {
+			t.Errorf("null TrueNAS flag: warning = %v (present %v), want null", v, present)
+		}
+		if v, present := got["truenas_warning"]; present {
+			t.Errorf("null TrueNAS flag: truenas_warning = %v, want absent", v)
 		}
 	})
 
