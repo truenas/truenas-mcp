@@ -90,7 +90,7 @@ func (r *Registry) handleTasksGet(ctx context.Context, client *truenas.Client, a
 		return "", fmt.Errorf("task_id is required")
 	}
 
-	task, err := r.taskManager.Get(taskID)
+	task, err := r.taskManager.GetFresh(ctx, taskID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get task: %w", err)
 	}

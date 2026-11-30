@@ -8,12 +8,18 @@ import (
 	"log"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/truenas/truenas-mcp/internal/safego"
 	"github.com/truenas/truenas-mcp/redact"
 	"github.com/truenas/truenas-mcp/truenas"
 )
+
+type taskPollLock struct {
+	mu   sync.Mutex
+	refs int
+}
 
 // Poller handles background polling of TrueNAS for task updates
 type Poller struct {
@@ -24,6 +30,9 @@ type Poller struct {
 	// pollTask polls one task; nil means the default. Tests replace it to
 	// inject failures.
 	pollTask func(*Task)
+
+	locksMu   sync.Mutex
+	taskLocks map[string]*taskPollLock
 }
 
 // NewPoller creates a new poller
@@ -71,10 +80,57 @@ func (p *Poller) pollAllTasks(ctx context.Context) {
 	}
 }
 
-// pollOne polls a single task. If that panics, the task is marked failed so
-// it is not retried (and does not panic again) on every tick, and the
-// remaining tasks are still polled.
+func (p *Poller) lockTask(taskID string) func() {
+	p.locksMu.Lock()
+	if p.taskLocks == nil {
+		p.taskLocks = make(map[string]*taskPollLock)
+	}
+	entry, ok := p.taskLocks[taskID]
+	if !ok {
+		entry = &taskPollLock{}
+		p.taskLocks[taskID] = entry
+	}
+	entry.refs++
+	p.locksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		p.locksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(p.taskLocks, taskID)
+		}
+		p.locksMu.Unlock()
+	}
+}
+
+// pollOne polls a single task on the background schedule. If that panics, the
+// task is marked failed so it is not retried (and does not panic again) on
+// every tick, and the remaining tasks are still polled.
 func (p *Poller) pollOne(ctx context.Context, task *Task) {
+	p.pollOneMode(ctx, task, false)
+}
+
+// refreshOne refreshes a single task on demand (for example from tasks_get).
+// Transient RPC errors or a missing job row leave the background consecutive
+// failure/missing-job counters untouched so rapid status reads cannot
+// prematurely trip background failure thresholds.
+func (p *Poller) refreshOne(ctx context.Context, task *Task) {
+	p.pollOneMode(ctx, task, true)
+}
+
+func (p *Poller) pollOneMode(ctx context.Context, task *Task, onDemand bool) {
+	unlock := p.lockTask(task.TaskID)
+	defer unlock()
+	if p.store != nil {
+		if latest, err := p.store.Get(task.TaskID); err == nil {
+			if latest.Status.Terminal() {
+				return
+			}
+			task = latest
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("task poller panicked on task %s: %s\n%s", task.TaskID, safego.Describe(r), debug.Stack())
@@ -88,7 +144,7 @@ func (p *Poller) pollOne(ctx context.Context, task *Task) {
 		return
 	}
 	if task.OperationType == OperationTypeJob {
-		p.pollJobTask(ctx, task)
+		p.pollJobTask(ctx, task, onDemand)
 	}
 }
 
@@ -183,14 +239,21 @@ func (p *Poller) failTask(task *Task, msg string) {
 // same job the task was created for (same method and start time); a job that
 // is gone, or whose id now belongs to another job, ends the task as failed.
 // Read errors keep the task working but are reported once they repeat.
-func (p *Poller) pollJobTask(ctx context.Context, task *Task) {
+func (p *Poller) pollJobTask(ctx context.Context, task *Task, onDemand bool) {
 	if task.JobID == nil {
 		return
 	}
 
 	job, gen, err := p.readJob(ctx, *task.JobID)
 	if err != nil {
+		if onDemand || ctx.Err() != nil {
+			return
+		}
 		p.pollFailed(task, err)
+		return
+	}
+
+	if job == nil && onDemand {
 		return
 	}
 
@@ -221,7 +284,16 @@ func (p *Poller) pollJobTask(ctx context.Context, task *Task) {
 	method, started := jobIdentity(job)
 	switch {
 	case task.identityKnown:
-		if method != task.jobMethod || started != task.jobStarted {
+		if method != task.jobMethod {
+			p.failTask(task, restartMessage(task, true))
+			return
+		}
+		if task.jobStarted == "" && started != "" && task.genKnown && gen == task.sessionGen {
+			// A job initially observed in WAITING state may not have a
+			// time_started yet; record it once it starts in the same session.
+			task.jobStarted = started
+			dirty = true
+		} else if started != task.jobStarted {
 			p.failTask(task, restartMessage(task, true))
 			return
 		}

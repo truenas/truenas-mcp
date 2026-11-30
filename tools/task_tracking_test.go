@@ -24,11 +24,12 @@ import (
 // reconnects and logs in again (a new session generation), as it does after a
 // middleware restart.
 type jobFake struct {
-	mu     sync.Mutex
-	jobs   []interface{}          // core.get_jobs answer
-	rpcErr map[string]interface{} // when set, core.get_jobs fails with it
-	drop   bool                   // close the connection after the next reply
-	logins int
+	mu          sync.Mutex
+	jobs        []interface{}          // core.get_jobs answer
+	rpcErr      map[string]interface{} // when set, core.get_jobs fails with it
+	drop        bool                   // close the connection after the next reply
+	logins      int
+	getJobCalls int
 }
 
 func (f *jobFake) set(fn func(f *jobFake)) {
@@ -58,6 +59,7 @@ func (f *jobFake) serve(w http.ResponseWriter, r *http.Request) {
 			f.logins++
 			resp["result"] = map[string]interface{}{"response_type": "SUCCESS"}
 		case "core.get_jobs":
+			f.getJobCalls++
 			if f.rpcErr != nil {
 				resp["error"] = f.rpcErr
 			} else {
@@ -360,5 +362,71 @@ func TestTaskUnknownStateClearsPollErrorMessage(t *testing.T) {
 	st := taskState(t, r, task.TaskID)
 	if msg, _ := st["statusMessage"].(string); strings.Contains(msg, "consecutive") || st["status"] != "working" {
 		t.Errorf("task = %v / %q, want working with the poll-error message cleared", st["status"], msg)
+	}
+}
+
+// tasks_get refreshes a non-terminal job task from core.get_jobs instead of
+// returning stale "working 0%" state until the next background poll tick, and
+// does not issue extra RPCs once the task is terminal.
+func TestTasksGetRefreshesNonTerminalJobLive(t *testing.T) {
+	r, mgr, f := newJobFakeRegistry(t, tasks.PollerConfig{})
+	f.set(func(f *jobFake) {
+		f.jobs = []interface{}{jobRow(42, "vm.stop", "RUNNING", 1_700_000_000_000)}
+	})
+	task, err := mgr.CreateJobTask(context.Background(), "stop_vm", nil, 42, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Job finishes on TrueNAS before any background PollNow() tick runs.
+	f.set(func(f *jobFake) {
+		done := jobRow(42, "vm.stop", "SUCCESS", 1_700_000_000_000)
+		done["progress"] = map[string]interface{}{"percent": 100.0, "description": "Done"}
+		f.jobs = []interface{}{done}
+	})
+
+	st := taskState(t, r, task.TaskID)
+	if st["status"] != "completed" {
+		t.Fatalf("tasks_get status = %v, want completed (stale state: %v)", st["status"], st)
+	}
+
+	// Subsequent tasks_get on the now-terminal task should not poll TrueNAS again.
+	f.mu.Lock()
+	callsAfterComplete := f.getJobCalls
+	f.mu.Unlock()
+
+	st2 := taskState(t, r, task.TaskID)
+	if st2["status"] != "completed" {
+		t.Fatalf("second tasks_get status = %v, want completed", st2["status"])
+	}
+	f.mu.Lock()
+	callsAfterSecondRead := f.getJobCalls
+	f.mu.Unlock()
+	if callsAfterSecondRead != callsAfterComplete {
+		t.Errorf("terminal tasks_get made %d extra core.get_jobs call(s)", callsAfterSecondRead-callsAfterComplete)
+	}
+}
+
+// A job initially observed in WAITING with no time_started transitions cleanly
+// once TrueNAS starts it in the same session, rather than failing as a restart.
+func TestTasksGetWaitingToRunningInSameSession(t *testing.T) {
+	r, mgr, f := newJobFakeRegistry(t, tasks.PollerConfig{})
+	f.set(func(f *jobFake) {
+		f.jobs = []interface{}{map[string]interface{}{
+			"id":           77,
+			"method":       "vm.stop",
+			"state":        "WAITING",
+			"time_started": nil,
+		}}
+	})
+	task, err := mgr.CreateJobTask(context.Background(), "stop_vm", nil, 77, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *jobFake) {
+		f.jobs = []interface{}{jobRow(77, "vm.stop", "SUCCESS", 1_700_000_005_000)}
+	})
+	st := taskState(t, r, task.TaskID)
+	if st["status"] != "completed" {
+		t.Fatalf("tasks_get after WAITING->SUCCESS = %v / %v, want completed", st["status"], st["statusMessage"])
 	}
 }
