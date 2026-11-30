@@ -49,7 +49,7 @@ func (r *Registry) registerCapacityTools() {
 	r.tools["get_pool_capacity_details"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "get_pool_capacity_details",
-			Description: "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free, usable_utilization_pct), a capacity_note, and breakdown by dataset. capacity_warning uses the reservation-aware usable_utilization_pct when available (falling back to raw utilization_pct); utilization_pct stays on the raw pool basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
+			Description: "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free/raw_utilization_pct, including RAIDZ parity and excluding ZFS reservations), root-dataset usable capacity (usable_size/usable_used/usable_free/usable_utilization_pct), a capacity_note, and breakdown by dataset. Legacy fields total_bytes, used_bytes, available_bytes, and utilization_pct are on the raw pool basis (marked by legacy_fields_basis='raw') and can appear low even when reservations fill the pool; prefer usable_* and usable_utilization_pct for reservation-aware space. capacity_warning (70%/85%) uses the higher of usable_utilization_pct and raw_utilization_pct when both are available (falling back to raw when usable cannot be read), and reports the basis in capacity_warning_basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -590,6 +590,9 @@ func handleGetPoolCapacityDetails(ctx context.Context, client *truenas.Client, a
 		_, hasRawAlloc := capacity["raw_allocated_bytes"]
 		_, hasRawFree := capacity["raw_free_bytes"]
 		hasRaw := hasRawSize || hasRawAlloc || hasRawFree
+		if hasRaw {
+			capacity["legacy_fields_basis"] = "raw"
+		}
 		usable, hasUsable := rootDatasetUsableFromList(top, name)
 		if hasUsable {
 			capacity["usable_size_bytes"] = usable.size
@@ -601,13 +604,17 @@ func handleGetPoolCapacityDetails(ctx context.Context, client *truenas.Client, a
 			capacity["usable_utilization_pct"] = usable.utilizationPct()
 		}
 		if note := poolCapacityNote(poolHasRAIDZ(pool), hasRaw, hasUsable); note != "" {
+			if hasRaw {
+				note += " Legacy fields total_bytes, used_bytes, available_bytes and utilization_pct are on the raw pool basis (excluding ZFS reservations); prefer usable_* and usable_utilization_pct for reservation-aware space."
+			}
 			capacity["capacity_note"] = note
 		}
 		poolAnalysis["capacity"] = capacity
 
 		// Determine warning level
-		if utilPct, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
+		if utilPct, basis, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
 			poolAnalysis["capacity_warning"] = determineCapacityStatus(utilPct, 70.0, 85.0)
+			poolAnalysis["capacity_warning_basis"] = basis
 		}
 
 		analysis = append(analysis, poolAnalysis)

@@ -273,7 +273,7 @@ func (r *Registry) planUpload(ctx context.Context, client *truenas.Client, args 
 	parent := path.Dir(p)
 	target, parentSt, err := resolveACLPath(ctx, client, parent)
 	if err != nil {
-		return nil, fmt.Errorf("the directory %s cannot be used: %w (it must already exist; no directories are created)", parent, err)
+		return nil, fmt.Errorf("the directory %s cannot be used: %w (it must already exist; no directories are created)", truncateErrValue(parent), err)
 	}
 	if target != parent {
 		return nil, fmt.Errorf("the directory %s goes through a symlink (it resolves to %s); give the real path", parent, target)

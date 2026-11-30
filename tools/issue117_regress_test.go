@@ -180,7 +180,7 @@ func TestIssue117PassthroughToolsAllowListOutput(t *testing.T) {
 			"id", "name", "guid", "path", "status", "status_code", "status_detail",
 			"healthy", "warning", "freeing",
 			"raw_size_bytes", "raw_size", "raw_allocated_bytes", "raw_allocated",
-			"raw_free_bytes", "raw_free", "capacity_note",
+			"raw_free_bytes", "raw_free", "capacity_note", "capacity_warning_basis",
 			"fragmentation", "is_upgraded",
 			"autotrim", "scan", "topology", "expand",
 		})

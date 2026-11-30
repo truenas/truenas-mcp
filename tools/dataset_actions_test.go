@@ -31,12 +31,16 @@ type datasetFakeState struct {
 	attachmentsErr bool
 	smbShares      []map[string]interface{}
 	smbErr         bool
+	smbNull        bool
 	nfsShares      []map[string]interface{}
 	nfsErr         bool
+	nfsNull        bool
 	snapTasks      []map[string]interface{}
 	snapTasksErr   bool
+	snapTasksNull  bool
 	replTasks      []map[string]interface{}
 	replTasksErr   bool
+	replTasksNull  bool
 }
 
 func defaultDatasetFakeState() *datasetFakeState {
@@ -178,20 +182,32 @@ func (st *datasetFakeState) buildRegistry(t *testing.T) (*Registry, *fakeMiddlew
 			if st.smbErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "smb lookup failed"}, true
 			}
+			if st.smbNull {
+				return nil, nil, true
+			}
 			return toIfaceSlice(st.smbShares), nil, true
 		case "sharing.nfs.query":
 			if st.nfsErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "nfs lookup failed"}, true
+			}
+			if st.nfsNull {
+				return nil, nil, true
 			}
 			return toIfaceSlice(st.nfsShares), nil, true
 		case "pool.snapshottask.query":
 			if st.snapTasksErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "snapshottask lookup failed"}, true
 			}
+			if st.snapTasksNull {
+				return nil, nil, true
+			}
 			return toIfaceSlice(st.snapTasks), nil, true
 		case "replication.query":
 			if st.replTasksErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "replication lookup failed"}, true
+			}
+			if st.replTasksNull {
+				return nil, nil, true
 			}
 			return toIfaceSlice(st.replTasks), nil, true
 		case "pool.dataset.delete":
@@ -1088,6 +1104,107 @@ func TestDeleteDatasetRefusesDisabledSharesAndTasks(t *testing.T) {
 			},
 			wantSubs: []string{"replication lookup failed"},
 		},
+		{
+			name:   "disabled LOCAL push replication task targeting dataset",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.replTasks = []map[string]interface{}{
+					{
+						"id": 43.0, "name": "local-copy", "enabled": false,
+						"direction": "PUSH", "transport": "LOCAL",
+						"source_datasets": []interface{}{"tank/other"},
+						"target_dataset":  "tank/data",
+					},
+				}
+			},
+			wantSubs: []string{"disabled", `replication task "local-copy"`, "id 43", "tank/data"},
+		},
+		{
+			name:   "disabled LOCAL pull replication task sourcing dataset",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.replTasks = []map[string]interface{}{
+					{
+						"id": 44.0, "name": "local-pull", "enabled": false,
+						"direction": "PULL", "transport": "LOCAL",
+						"source_datasets": []interface{}{"tank/data"},
+						"target_dataset":  "tank/backup",
+					},
+				}
+			},
+			wantSubs: []string{"disabled", `replication task "local-pull"`, "id 44", "tank/data"},
+		},
+		{
+			name:      "disabled LOCAL replication task on child dataset refuses recursive delete",
+			target:    "tank/data",
+			recursive: true,
+			setup: func(st *datasetFakeState) {
+				st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 2048.0}
+				st.datasets = append(st.datasets, map[string]interface{}{
+					"id": "tank/data/child", "name": "tank/data/child", "type": "FILESYSTEM",
+					"mountpoint": "/mnt/tank/data/child", "used": map[string]interface{}{"parsed": 2048.0},
+					"usedbychildren": map[string]interface{}{"parsed": 0.0},
+				})
+				st.replTasks = []map[string]interface{}{
+					{
+						"id": 45.0, "name": "local-child", "enabled": false,
+						"direction": "PUSH", "transport": "LOCAL",
+						"source_datasets": []interface{}{"tank/other"},
+						"target_dataset":  "tank/data/child",
+					},
+				}
+			},
+			wantSubs: []string{"disabled", `replication task "local-child"`, "id 45", "tank/data/child"},
+		},
+		{
+			name:      "disabled periodic snapshot task on child dataset refuses recursive delete",
+			target:    "tank/data",
+			recursive: true,
+			setup: func(st *datasetFakeState) {
+				st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 2048.0}
+				st.datasets = append(st.datasets, map[string]interface{}{
+					"id": "tank/data/child", "name": "tank/data/child", "type": "FILESYSTEM",
+					"mountpoint": "/mnt/tank/data/child", "used": map[string]interface{}{"parsed": 2048.0},
+					"usedbychildren": map[string]interface{}{"parsed": 0.0},
+				})
+				st.snapTasks = []map[string]interface{}{
+					{"id": 31.0, "dataset": "tank/data/child", "naming_schema": "auto-%Y-%m-%d", "enabled": false},
+				}
+			},
+			wantSubs: []string{"disabled", "periodic snapshot task id 31", "tank/data/child"},
+		},
+		{
+			name:   "null SMB share query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.smbNull = true
+			},
+			wantSubs: []string{"unexpected sharing.smb.query result"},
+		},
+		{
+			name:   "null NFS share query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.nfsNull = true
+			},
+			wantSubs: []string{"unexpected sharing.nfs.query result"},
+		},
+		{
+			name:   "null snapshot task query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.snapTasksNull = true
+			},
+			wantSubs: []string{"unexpected pool.snapshottask.query result"},
+		},
+		{
+			name:   "null replication query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.replTasksNull = true
+			},
+			wantSubs: []string{"unexpected replication.query result"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1165,5 +1282,187 @@ func TestDeleteDatasetRefusesDisabledSharesAndTasks(t *testing.T) {
 		if strings.Contains(preview, "Disabled cloud sync") {
 			t.Errorf("zvol preview should not include filesystem task note:\n%s", preview)
 		}
+	})
+}
+
+func TestDatasetActionsRejectLeadingTrailingWhitespace(t *testing.T) {
+	st := defaultDatasetFakeState()
+	r, fake := st.buildRegistry(t)
+
+	for _, name := range []string{" tank/data", "tank/data ", "\ttank/data", "tank/data\n"} {
+		if _, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": name, "dry_run": true}); err == nil || !strings.Contains(err.Error(), "leading or trailing whitespace") {
+			t.Errorf("delete_dataset(%q): err = %v, want whitespace refusal", name, err)
+		}
+		if _, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{"name": name, "compression": "ZSTD", "dry_run": true}); err == nil || !strings.Contains(err.Error(), "leading or trailing whitespace") {
+			t.Errorf("update_dataset(%q): err = %v, want whitespace refusal", name, err)
+		}
+	}
+	if _, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": "   ", "dry_run": true}); err == nil || !strings.Contains(err.Error(), "dataset name is required") {
+		t.Errorf("delete_dataset whitespace-only: err = %v, want required error", err)
+	}
+	if len(fake.called("pool.dataset.query")) != 0 {
+		t.Errorf("whitespace-padded dataset names should be rejected before querying TrueNAS")
+	}
+	assertNoWriteCalls(t, fake)
+}
+
+func TestUpdateDatasetWarningsAndOversizedReservation(t *testing.T) {
+	const gib = 1073741824.0
+
+	t.Run("checksum FLETCHER2 warns, FLETCHER4 does not", func(t *testing.T) {
+		st := defaultDatasetFakeState()
+		r, _ := st.buildRegistry(t)
+
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "checksum": "FLETCHER2", "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "FLETCHER2") || !strings.Contains(out, "weak") {
+			t.Errorf("expected weak checksum warning for FLETCHER2:\n%s", out)
+		}
+
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "checksum": "FLETCHER4", "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(out, "weak") {
+			t.Errorf("unexpected weak checksum warning for FLETCHER4:\n%s", out)
+		}
+	})
+
+	t.Run("quota below refquota warns across all update combinations", func(t *testing.T) {
+		st := defaultDatasetFakeState()
+		r, _ := st.buildRegistry(t)
+
+		// Both set in the same call with quota < refquota.
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "quota": 2 * gib, "refquota": 4 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "below refquota") {
+			t.Errorf("expected quota-below-refquota warning:\n%s", out)
+		}
+
+		// Quota >= refquota does not warn.
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "quota": 4 * gib, "refquota": 2 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(out, "below refquota") {
+			t.Errorf("unexpected quota-below-refquota warning when quota >= refquota:\n%s", out)
+		}
+
+		// Lowering quota below existing refquota warns.
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": 5 * gib}
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "quota": 2 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "below refquota") {
+			t.Errorf("expected warning when lowering quota below existing refquota:\n%s", out)
+		}
+
+		// Raising refquota above existing quota warns.
+		st.datasets[0]["quota"] = map[string]interface{}{"parsed": 3 * gib}
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": nil}
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refquota": 6 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "below refquota") {
+			t.Errorf("expected warning when raising refquota above existing quota:\n%s", out)
+		}
+	})
+
+	t.Run("oversized reservation and refreservation are refused", func(t *testing.T) {
+		st := defaultDatasetFakeState()
+		st.datasets[0]["available"] = map[string]interface{}{"parsed": 10 * gib}
+		st.datasets[0]["used"] = map[string]interface{}{"parsed": 2 * gib}
+		st.datasets[0]["usedbydataset"] = map[string]interface{}{"parsed": 1 * gib}
+		r, fake := st.buildRegistry(t)
+
+		// Reservation of 20 GiB > 2 GiB used + 10 GiB available (12 GiB max) -> refused.
+		_, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "reservation": 20 * gib, "dry_run": true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "exceeds the available space") {
+			t.Errorf("expected oversized reservation refusal, got: %v", err)
+		}
+
+		// Refreservation of 12 GiB > 1 GiB usedbydataset + 10 GiB available (11 GiB max) -> refused.
+		_, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refreservation": 12 * gib, "dry_run": true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "exceeds the available space") {
+			t.Errorf("expected oversized refreservation refusal, got: %v", err)
+		}
+
+		// Reservation of 11 GiB <= 2 GiB used + 10 GiB available (12 GiB max) -> allowed with warning.
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "reservation": 11 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("reservation within used+available unexpectedly failed: %v", err)
+		}
+		if !strings.Contains(out, "more than half") {
+			t.Errorf("expected more-than-half warning for 11 GiB reservation:\n%s", out)
+		}
+		assertNoWriteCalls(t, fake)
+	})
+
+	t.Run("refquota does not trigger the reservation refusal", func(t *testing.T) {
+		// refquota 10 GiB with 9 GiB referenced and 50 GiB in children:
+		// available is clamped to 1 GiB, but ZFS checks reservation against
+		// the parent's free space, so reservation=100 GiB is allowed.
+		st := defaultDatasetFakeState()
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": 10 * gib}
+		st.datasets[0]["available"] = map[string]interface{}{"parsed": 1 * gib}
+		st.datasets[0]["used"] = map[string]interface{}{"parsed": 59 * gib}
+		st.datasets[0]["usedbydataset"] = map[string]interface{}{"parsed": 9 * gib}
+		r, fake := st.buildRegistry(t)
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "reservation": 100 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("reservation with refquota unexpectedly refused: %v", err)
+		}
+		if !strings.Contains(out, "more than half") {
+			t.Errorf("expected more-than-half warning:\n%s", out)
+		}
+
+		// refquota 10 GiB with 8 GiB referenced (2 GiB usedbydataset, the rest
+		// shared with snapshots): refreservation=6 GiB is allowed.
+		st = defaultDatasetFakeState()
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": 10 * gib}
+		st.datasets[0]["available"] = map[string]interface{}{"parsed": 2 * gib}
+		st.datasets[0]["used"] = map[string]interface{}{"parsed": 8 * gib}
+		st.datasets[0]["usedbydataset"] = map[string]interface{}{"parsed": 2 * gib}
+		r, fake2 := st.buildRegistry(t)
+		if _, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refreservation": 6 * gib, "dry_run": true,
+		}); err != nil {
+			t.Fatalf("refreservation with refquota unexpectedly refused: %v", err)
+		}
+
+		// Removing the refquota in the same call restores the refusal.
+		if _, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refquota": 0.0, "refreservation": 6 * gib, "dry_run": true,
+		}); err == nil || !strings.Contains(err.Error(), "exceeds the available space") {
+			t.Errorf("expected refusal when refquota is removed in the same call, got: %v", err)
+		}
+		assertNoWriteCalls(t, fake)
+		assertNoWriteCalls(t, fake2)
 	})
 }

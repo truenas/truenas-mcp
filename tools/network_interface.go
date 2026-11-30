@@ -651,7 +651,7 @@ func queryInterface(ctx context.Context, client *truenas.Client, name string) (m
 		return nil, err
 	}
 	if len(ifaces) == 0 {
-		return nil, fmt.Errorf("interface %q not found (see query_network_interfaces)", name)
+		return nil, fmt.Errorf("interface %q not found (see query_network_interfaces)", truncateErrValue(name))
 	}
 	return ifaces[0], nil
 }
@@ -947,7 +947,7 @@ func handleQueryNetworkInterfaces(ctx context.Context, client *truenas.Client, a
 		return "", err
 	}
 	if name != "" && len(ifaces) == 0 {
-		return "", fmt.Errorf("interface %q not found", name)
+		return "", fmt.Errorf("interface %q not found", truncateErrValue(name))
 	}
 	localIP, _ := websocketLocalIP(ctx, client)
 	views := make([]map[string]interface{}, 0, len(ifaces))
@@ -1278,6 +1278,7 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	}
 
 	migratingConn := false
+	migratingAllExisting := false
 	var migratedSubnet netip.Prefix
 	newStaticV4 := appliedStaticIPv4(next, newDHCP)
 	localAddr, localParseErr := netip.ParseAddr(localIP)
@@ -1297,16 +1298,34 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 			case migrateConn && len(newStaticV4) > 0:
 				migratingConn = true
 				newCIDRs := cidrList(newStaticV4)
+				var addedV4, existingV4 []string
+				for _, a := range newStaticV4 {
+					if aliasAlreadyApplied(a, applied) {
+						existingV4 = append(existingV4, a.cidr())
+					} else {
+						addedV4 = append(addedV4, a.cidr())
+					}
+				}
+				migratingAllExisting = len(addedV4) == 0
 				facts = append(facts, fmt.Sprintf("migrate_connection: true (session drops %s; reconnect to %s and check in with checkin_token)", ip, strings.Join(newCIDRs, ", ")))
+				var changeDesc string
+				switch {
+				case len(existingV4) == 0:
+					changeDesc = fmt.Sprintf("removes %s (this server's connected address) on %s and replaces it with %s", ip, name, strings.Join(addedV4, ", "))
+				case len(addedV4) == 0:
+					changeDesc = fmt.Sprintf("removes %s (this server's connected address) on %s, leaving existing %s", ip, name, strings.Join(existingV4, ", "))
+				default:
+					changeDesc = fmt.Sprintf("removes %s (this server's connected address) on %s, adds %s, and keeps existing %s", ip, name, strings.Join(addedV4, ", "), strings.Join(existingV4, ", "))
+				}
 				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-					"migrate_connection is enabled: this change removes %s (this server's connected address) on %s and replaces it with %s. "+
+					"migrate_connection is enabled: this change %s. "+
 						"This server's session will drop during interface.commit; reconnect to TrueNAS at %s and call checkin_network_changes with the returned checkin_token within %d seconds, "+
 						"or TrueNAS rolls the change back automatically",
-					ip, name, strings.Join(newCIDRs, ", "), newStaticV4[0].Address, timeout))
+					changeDesc, newStaticV4[0].Address, timeout))
 				plan.Warnings = append(plan.Warnings, migrationNetworkWarnings(ctx, client, name, curDHCP, newDHCP, newStaticV4)...)
-				if oldP, newP, same := sameSubnetMigration(ip, applied, newStaticV4); same {
-					migratedSubnet = oldP.Masked()
-					plan.Warnings = append(plan.Warnings, promoteSecondariesWarning(name, oldP, migratedSubnet, []string{newP.String()}, timeout, true, ""))
+				if primaryP, newP, same := sameSubnetMigration(ip, applied, next, current, newStaticV4, newDHCP); same {
+					migratedSubnet = primaryP.Masked()
+					plan.Warnings = append(plan.Warnings, promoteSecondariesWarning(name, primaryP, migratedSubnet, []string{newP.String()}, timeout, true, ""))
 				}
 			case migrateConn:
 				plan.Blocked = append(plan.Blocked, fmt.Sprintf(
@@ -1368,7 +1387,11 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	}
 	step3Desc := "Verify, then keep it with checkin_network_changes or revert with rollback_network_changes; without a check-in TrueNAS rolls back by itself"
 	if migratingConn {
-		step3Desc = "Reconnect to TrueNAS on the new static IPv4 address, verify, and call checkin_network_changes with the returned checkin_token (or revert with rollback_network_changes); without a check-in TrueNAS rolls back by itself"
+		targetAddrDesc := "the new static IPv4 address"
+		if migratingAllExisting {
+			targetAddrDesc = "the remaining static IPv4 address"
+		}
+		step3Desc = fmt.Sprintf("Reconnect to TrueNAS on %s, verify, and call checkin_network_changes with the returned checkin_token (or revert with rollback_network_changes); without a check-in TrueNAS rolls back by itself", targetAddrDesc)
 	}
 	plan.Actions = []PlannedAction{
 		{Step: 1, Description: fmt.Sprintf("Stage the new configuration of %s (not applied yet)", name), Operation: "update", Target: interfaceUpdateMethod,
@@ -1421,9 +1444,28 @@ func cidrList(as []ifaceAlias) []string {
 	return out
 }
 
-// sameSubnetMigration reports whether the dropped IPv4 address shares a
-// subnet with any of the new applied static IPv4 aliases.
-func sameSubnetMigration(dropped netip.Addr, applied, newStaticV4 []ifaceAlias) (oldPrefix, newPrefix netip.Prefix, ok bool) {
+// aliasAlreadyApplied reports whether a is already applied on the interface
+// with the same address and prefix length.
+func aliasAlreadyApplied(a ifaceAlias, applied []ifaceAlias) bool {
+	addr, ok := a.addr()
+	if !ok {
+		return false
+	}
+	for _, ap := range applied {
+		if sameIfaceAddr(ap, addr) && ap.Netmask == a.Netmask {
+			return true
+		}
+	}
+	return false
+}
+
+// sameSubnetMigration reports whether a migrate_connection change removes
+// the subnet's kernel-primary IPv4 address (the first applied IPv4 address on
+// dropped's subnet) while adding a new static IPv4 address on that subnet.
+// Removing a secondary address while the kernel-primary stays does not trigger
+// promote_secondaries, and removing the primary when only already-applied
+// secondaries remain is handled by primaryIPv4RemovalRisks.
+func sameSubnetMigration(dropped netip.Addr, applied, next, current, newStaticV4 []ifaceAlias, newDHCP bool) (primaryPrefix, newPrefix netip.Prefix, ok bool) {
 	if !dropped.Is4() {
 		return netip.Prefix{}, netip.Prefix{}, false
 	}
@@ -1439,13 +1481,30 @@ func sameSubnetMigration(dropped netip.Addr, applied, newStaticV4 []ifaceAlias) 
 	if !oldP.IsValid() {
 		return netip.Prefix{}, netip.Prefix{}, false
 	}
+	sub := oldP.Masked()
+	var primaryAlias ifaceAlias
+	var primaryP netip.Prefix
+	for _, a := range applied {
+		p, valid := a.prefix()
+		if valid && p.Addr().Is4() && p.Masked() == sub {
+			primaryAlias = a
+			primaryP = p
+			break
+		}
+	}
+	if !primaryP.IsValid() || appliedIPv4Remains(primaryAlias, next, applied, current, newDHCP) {
+		return netip.Prefix{}, netip.Prefix{}, false
+	}
 	for _, a := range newStaticV4 {
+		if aliasAlreadyApplied(a, applied) {
+			continue
+		}
 		p, valid := a.prefix()
 		if !valid || !p.Addr().Is4() {
 			continue
 		}
-		if oldP.Contains(p.Addr()) || p.Contains(oldP.Addr()) {
-			return oldP, p, true
+		if primaryP.Contains(p.Addr()) || p.Contains(primaryP.Addr()) {
+			return primaryP, p, true
 		}
 	}
 	return netip.Prefix{}, netip.Prefix{}, false

@@ -350,7 +350,7 @@ func planCloneSnapshot(ctx context.Context, client *truenas.Client, args map[str
 		return nil, err
 	}
 	if snap == nil {
-		return nil, fmt.Errorf("snapshot '%s' not found", id)
+		return nil, fmt.Errorf("snapshot '%s' not found", truncateErrValue(id))
 	}
 	source, err := lookupCloneDataset(ctx, client, srcDataset)
 	if err != nil {
@@ -510,7 +510,7 @@ func planHoldSnapshot(ctx context.Context, client *truenas.Client, args map[stri
 		return nil, err
 	}
 	if snap == nil {
-		return nil, fmt.Errorf("snapshot '%s' not found", id)
+		return nil, fmt.Errorf("snapshot '%s' not found", truncateErrValue(id))
 	}
 	tags := snapshotHoldTags(snap)
 	held := false
@@ -617,7 +617,7 @@ func planReleaseSnapshot(ctx context.Context, client *truenas.Client, args map[s
 		return nil, err
 	}
 	if snap == nil {
-		return nil, fmt.Errorf("snapshot '%s' not found", id)
+		return nil, fmt.Errorf("snapshot '%s' not found", truncateErrValue(id))
 	}
 	tags := snapshotHoldTags(snap)
 	current := snapshotState(id, snap, tags)

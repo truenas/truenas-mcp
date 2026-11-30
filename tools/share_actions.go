@@ -114,7 +114,7 @@ func (r *Registry) registerShareActionTools() {
 	r.tools["delete_smb_share"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "delete_smb_share",
-			Description: "Delete one SMB share's configuration. SMB clients using the share are disconnected and lose access, and client paths and mapped drives to it stop working. Only the share is removed: the directory and every file in it are kept. The preview shows the share's current settings. Refused for the same shares as update_smb_share: the homes share and other reserved or administrative names, shares on a locked dataset or whose lock state is unknown, and shares whose path is not below /mnt/<pool> or is in a dataset TrueNAS manages itself. Use dry_run to preview.",
+			Description: "Delete one SMB share's configuration. SMB clients using the share are disconnected and lose access, and client paths and mapped drives to it stop working. Only the share is removed; no filesystem data is deleted (when the directory still exists, its files are kept). The preview shows the share's current settings. Refused for the same shares as update_smb_share: the homes share and other reserved or administrative names, shares on a locked dataset or whose lock state is unknown, and shares whose path is not below /mnt/<pool> or is in a dataset TrueNAS manages itself. Use dry_run to preview.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -164,7 +164,7 @@ func (r *Registry) registerShareActionTools() {
 	r.tools["delete_nfs_share"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "delete_nfs_share",
-			Description: "Delete one NFS share's configuration. NFS clients that have the export mounted lose access. Only the export is removed: the directory and every file in it are kept. The preview shows the share's current settings. Refused for shares on a locked dataset or whose lock state is unknown, and for shares whose path is not below /mnt/<pool> or is in a dataset TrueNAS manages itself. Use dry_run to preview.",
+			Description: "Delete one NFS share's configuration. NFS clients that have the export mounted lose access. Only the export is removed; no filesystem data is deleted (when the directory still exists, its files are kept). The preview shows the share's current settings. Refused for shares on a locked dataset or whose lock state is unknown, and for shares whose path is not below /mnt/<pool> or is in a dataset TrueNAS manages itself. Use dry_run to preview.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -248,7 +248,7 @@ func (s smbShareRef) String() string {
 	if s.hasID {
 		return fmt.Sprintf("SMB share id %d", s.id)
 	}
-	return fmt.Sprintf("SMB share %q", s.name)
+	return fmt.Sprintf("SMB share %q", truncateErrValue(s.name))
 }
 
 // queryShareRows runs sharing.smb.query (or, with nfs, sharing.nfs.query)
@@ -381,7 +381,7 @@ func sharePathRefusal(p string) string {
 func checkNewSharePath(ctx context.Context, client *truenas.Client, p string) (map[string]interface{}, string, error) {
 	target, st, err := resolveACLPath(ctx, client, p)
 	if err != nil {
-		return nil, "", fmt.Errorf("path %s cannot be used: %w", p, err)
+		return nil, "", fmt.Errorf("path %s cannot be used: %w", truncateErrValue(p), err)
 	}
 	bind := map[string]interface{}{
 		"path": p, "realpath": st["realpath"], "type": st["type"],
@@ -771,6 +771,28 @@ func shareReadBackDiff(share, payload map[string]interface{}) []string {
 
 // ---- delete_smb_share ----
 
+type sharePathState int
+
+const (
+	sharePathUnknown sharePathState = iota
+	sharePathPresent
+	sharePathMissing
+)
+
+func checkSharePathState(ctx context.Context, client *truenas.Client, p string) sharePathState {
+	if p == "" {
+		return sharePathUnknown
+	}
+	_, exists, err := statPath(ctx, client, p)
+	if err != nil {
+		return sharePathUnknown
+	}
+	if exists {
+		return sharePathPresent
+	}
+	return sharePathMissing
+}
+
 func planDeleteSMBShare(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
 	ref, err := smbShareRefArg(args)
 	if err != nil {
@@ -789,6 +811,38 @@ func planDeleteSMBShare(ctx context.Context, client *truenas.Client, args map[st
 	if hostNote != "" {
 		current["hostname_note"] = hostNote
 	}
+	blocked := smbShareRefusals(share)
+	pathState := sharePathUnknown
+	if len(blocked) == 0 {
+		pathState = checkSharePathState(ctx, client, p)
+	}
+	var actionDesc, headline string
+	warnings := []string{
+		fmt.Sprintf("SMB clients lose access to %s: TrueNAS disconnects clients that are using the share, and mapped drives, bookmarks and backup jobs that use it stop working", networkPath),
+	}
+	switch pathState {
+	case sharePathPresent:
+		current["path_exists"] = true
+		actionDesc = fmt.Sprintf("Delete the configuration of SMB share '%s'; the files in %s are kept", name, p)
+		headline = fmt.Sprintf("Delete SMB share %s: clients lose access, files are kept", name)
+		warnings = append(warnings,
+			fmt.Sprintf("Only the share configuration is removed; the directory %s and every file in it are kept", p),
+			"To share the directory again, create a new share with create_smb_share",
+		)
+	case sharePathMissing:
+		current["path_exists"] = false
+		actionDesc = fmt.Sprintf("Delete the configuration of SMB share '%s' (path %s no longer exists)", name, p)
+		headline = fmt.Sprintf("Delete SMB share %s: path no longer exists, share configuration removed", name)
+		warnings = append(warnings,
+			fmt.Sprintf("Only the share configuration is removed; path %s no longer exists on TrueNAS", p),
+		)
+	default:
+		actionDesc = fmt.Sprintf("Delete the configuration of SMB share '%s' (no filesystem data is deleted)", name)
+		headline = fmt.Sprintf("Delete SMB share %s: clients lose access, share configuration removed", name)
+		warnings = append(warnings,
+			fmt.Sprintf("Only the share configuration is removed; no filesystem data is deleted (could not verify whether %s currently exists)", p),
+		)
+	}
 	return &writePlan{
 		Tool:         "delete_smb_share",
 		Method:       sharingSMBDeleteMethod,
@@ -798,21 +852,17 @@ func planDeleteSMBShare(ctx context.Context, client *truenas.Client, args map[st
 		CurrentState: current,
 		Actions: []PlannedAction{{
 			Step:        1,
-			Description: fmt.Sprintf("Delete the configuration of SMB share '%s'; the files in %s are kept", name, p),
+			Description: actionDesc,
 			Operation:   "delete",
 			Target:      name,
 			Details:     map[string]interface{}{"id": id, "name": name, "path": p, "data_deleted": false},
 		}},
-		Warnings: append([]string{
-			fmt.Sprintf("SMB clients lose access to %s: TrueNAS disconnects clients that are using the share, and mapped drives, bookmarks and backup jobs that use it stop working", networkPath),
-			fmt.Sprintf("Only the share configuration is removed; the directory %s and every file in it are kept", p),
-			"To share the directory again, create a new share with create_smb_share",
-		}, shareVersionWarnings(ctx, client)...),
-		Blocked: smbShareRefusals(share),
-		Bind:    map[string]interface{}{"share": share},
-		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Delete SMB share %s: clients lose access, files are kept", name),
+		Warnings: append(warnings, shareVersionWarnings(ctx, client)...),
+		Blocked:  blocked,
+		Bind:     map[string]interface{}{"share": share},
+		ConfirmSummary: newConfirmSummary(headline,
 			confirmFact("share", name), confirmFact("path", p), confirmFact("enabled", share["enabled"])),
-		Result: map[string]interface{}{"id": id, "path": p},
+		Result: map[string]interface{}{"id": id, "path": p, "path_state": pathState},
 	}, nil
 }
 
@@ -851,9 +901,19 @@ func shareDeleteResult(ctx context.Context, client *truenas.Client, plan *writeP
 		return "", fmt.Errorf("%s returned an unexpected result; check whether %s share %s still exists with query_shares before retrying", plan.Method, kind, plan.TargetName)
 	}
 	p, _ := plan.Result["path"].(string)
+	pathState, _ := plan.Result["path_state"].(sharePathState)
+	var msg string
+	switch pathState {
+	case sharePathPresent:
+		msg = fmt.Sprintf("Deleted %s share %s; the files in %s are kept", kind, plan.TargetName, p)
+	case sharePathMissing:
+		msg = fmt.Sprintf("Deleted %s share %s; path %s no longer exists", kind, plan.TargetName, p)
+	default:
+		msg = fmt.Sprintf("Deleted %s share %s; no filesystem data was deleted", kind, plan.TargetName)
+	}
 	response := map[string]interface{}{
 		"deleted": true, "id": plan.Result["id"], "share": plan.TargetName, "path": p, "data_deleted": false,
-		"message": fmt.Sprintf("Deleted %s share %s; the files in %s are kept", kind, plan.TargetName, p),
+		"message": msg,
 	}
 	rows, err := readBack()
 	switch {
@@ -1126,30 +1186,59 @@ func planDeleteNFSShare(ctx context.Context, client *truenas.Client, args map[st
 	}
 	p, _ := share["path"].(string)
 	target := fmt.Sprintf("%d (%s)", id, p)
+	current := map[string]interface{}{"share": simplifyNFSShare(share)}
+	blocked := nfsShareRefusals(share)
+	pathState := sharePathUnknown
+	if len(blocked) == 0 {
+		pathState = checkSharePathState(ctx, client, p)
+	}
+	var actionDesc, headline string
+	warnings := []string{
+		fmt.Sprintf("NFS clients lose access to %s: mounts of the export fail and fstab entries or automounts that use it stop working", p),
+	}
+	switch pathState {
+	case sharePathPresent:
+		current["path_exists"] = true
+		actionDesc = fmt.Sprintf("Delete the configuration of NFS share %s; the files in %s are kept", target, p)
+		headline = fmt.Sprintf("Delete NFS share %s: clients lose access, files are kept", p)
+		warnings = append(warnings,
+			fmt.Sprintf("Only the export configuration is removed; the directory %s and every file in it are kept", p),
+			"To export the directory again, create a new share with create_nfs_share",
+		)
+	case sharePathMissing:
+		current["path_exists"] = false
+		actionDesc = fmt.Sprintf("Delete the configuration of NFS share %s (path %s no longer exists)", target, p)
+		headline = fmt.Sprintf("Delete NFS share %s: path no longer exists, export configuration removed", p)
+		warnings = append(warnings,
+			fmt.Sprintf("Only the export configuration is removed; path %s no longer exists on TrueNAS", p),
+		)
+	default:
+		actionDesc = fmt.Sprintf("Delete the configuration of NFS share %s (no filesystem data is deleted)", target)
+		headline = fmt.Sprintf("Delete NFS share %s: clients lose access, export configuration removed", p)
+		warnings = append(warnings,
+			fmt.Sprintf("Only the export configuration is removed; no filesystem data is deleted (could not verify whether %s currently exists)", p),
+		)
+	}
 	return &writePlan{
 		Tool:         "delete_nfs_share",
 		Method:       sharingNFSDeleteMethod,
 		CallParams:   []interface{}{id},
 		ParamNames:   []string{"id"},
 		TargetName:   target,
-		CurrentState: map[string]interface{}{"share": simplifyNFSShare(share)},
+		CurrentState: current,
 		Actions: []PlannedAction{{
 			Step:        1,
-			Description: fmt.Sprintf("Delete the configuration of NFS share %s; the files in %s are kept", target, p),
+			Description: actionDesc,
 			Operation:   "delete",
 			Target:      p,
 			Details:     map[string]interface{}{"id": id, "path": p, "data_deleted": false},
 		}},
-		Warnings: append([]string{
-			fmt.Sprintf("NFS clients lose access to %s: mounts of the export fail and fstab entries or automounts that use it stop working", p),
-			fmt.Sprintf("Only the export configuration is removed; the directory %s and every file in it are kept", p),
-			"To export the directory again, create a new share with create_nfs_share",
-		}, shareVersionWarnings(ctx, client)...),
-		Blocked: nfsShareRefusals(share),
-		Bind:    map[string]interface{}{"share": share},
-		ConfirmSummary: newConfirmSummary(fmt.Sprintf("Delete NFS share %s: clients lose access, files are kept", p),
+		Warnings: append(warnings, shareVersionWarnings(ctx, client)...),
+		Blocked:  blocked,
+		Bind:     map[string]interface{}{"share": share},
+		ConfirmSummary: newConfirmSummary(headline,
 			confirmFact("share id", id), confirmFact("path", p), confirmFact("enabled", share["enabled"])),
-		Result: map[string]interface{}{"id": id, "path": p},
+		Result: map[string]interface{}{"id": id, "path": p, "path_state": pathState},
 	}, nil
 }
 

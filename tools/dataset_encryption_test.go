@@ -551,40 +551,23 @@ func createWithEchoingMiddleware(t *testing.T, name, msg string, opts map[string
 	return err.Error()
 }
 
-// paramsBlock returns the request block of an API error text.
-func paramsBlock(t *testing.T, text string) string {
-	t.Helper()
-	i := strings.Index(text, "\n  Params: ")
-	if i < 0 {
-		t.Fatalf("no params block in %q", text)
-	}
-	block := text[i:]
-	if j := strings.Index(block, "\n\nDetails: "); j >= 0 {
-		block = block[:j]
-	}
-	if j := strings.Index(block, "\n\nTrace: "); j >= 0 {
-		block = block[:j]
-	}
-	return block
-}
-
-// TestCreateDatasetErrorScrubLeavesRequestBlockAlone: the literal-secret scrub
-// covers what the server said, not the params block, which is already masked
-// by key name. A passphrase that happens to equal ordinary text must not
-// garble that block.
-func TestCreateDatasetErrorScrubLeavesRequestBlockAlone(t *testing.T) {
-	t.Run("passphrase equal to a field name", func(t *testing.T) {
-		pass := "encryption" // appears in the keys encryption and encryption_options
-		text := createWithEchoingMiddleware(t, "tank/secure", "[EINVAL] bad value '"+pass+"'", map[string]interface{}{"passphrase": pass})
-		block := paramsBlock(t, text)
-		for _, want := range []string{`"encryption": true`, `"encryption_options": {`, `"passphrase": "[REDACTED]"`} {
-			if !strings.Contains(block, want) {
-				t.Errorf("params block lost %q:\n%s", want, text)
+// TestCreateDatasetErrorScrubOmitsRequestBlock verifies that pool.dataset.create
+// errors omit the raw Request/Method/Params block while still scrubbing any
+// echoed passphrase or key from the server message.
+func TestCreateDatasetErrorScrubOmitsRequestBlock(t *testing.T) {
+	assertClean := func(t *testing.T, text string) {
+		t.Helper()
+		for _, bad := range []string{"Request:", "Method:", "Params:", "Trace:"} {
+			if strings.Contains(text, bad) {
+				t.Errorf("error includes raw %q block:\n%s", bad, text)
 			}
 		}
-		if strings.Contains(block, "[REDACTED]_options") {
-			t.Errorf("params key garbled:\n%s", text)
-		}
+	}
+
+	t.Run("passphrase equal to a field name", func(t *testing.T) {
+		pass := "encryption"
+		text := createWithEchoingMiddleware(t, "tank/secure", "[EINVAL] bad value '"+pass+"'", map[string]interface{}{"passphrase": pass})
+		assertClean(t, text)
 		if strings.Contains(text, "bad value '"+pass+"'") || !strings.Contains(text, "bad value '[REDACTED]'") {
 			t.Errorf("server message not scrubbed:\n%s", text)
 		}
@@ -592,9 +575,7 @@ func TestCreateDatasetErrorScrubLeavesRequestBlockAlone(t *testing.T) {
 	t.Run("passphrase equal to the dataset name", func(t *testing.T) {
 		pass := "tank/secure-data"
 		text := createWithEchoingMiddleware(t, pass, "[EINVAL] dataset "+pass+" rejected", map[string]interface{}{"passphrase": pass})
-		if block := paramsBlock(t, text); !strings.Contains(block, `"name": "`+pass+`"`) {
-			t.Errorf("dataset name masked in params block:\n%s", text)
-		}
+		assertClean(t, text)
 		if strings.Contains(text, "dataset "+pass) {
 			t.Errorf("server message not scrubbed:\n%s", text)
 		}
@@ -602,10 +583,7 @@ func TestCreateDatasetErrorScrubLeavesRequestBlockAlone(t *testing.T) {
 	t.Run("whitespace-only passphrase", func(t *testing.T) {
 		pass := strings.Repeat(" ", 8)
 		text := createWithEchoingMiddleware(t, "tank/secure", "[EINVAL] bad value '"+pass+"'", map[string]interface{}{"passphrase": pass})
-		want := "\n  Params: [\n    {\n      \"create_ancestors\": true,\n      \"encryption\": true,\n      \"encryption_options\": {\n        \"passphrase\": \"[REDACTED]\"\n      },\n      \"inherit_encryption\": false,\n      \"name\": \"tank/secure\",\n      \"type\": \"FILESYSTEM\"\n    }\n  ]"
-		if block := paramsBlock(t, text); block != want {
-			t.Errorf("params block changed:\n got %q\nwant %q", block, want)
-		}
+		assertClean(t, text)
 		if strings.Contains(text, "bad value '"+pass+"'") {
 			t.Errorf("server message not scrubbed:\n%q", text)
 		}
@@ -613,6 +591,7 @@ func TestCreateDatasetErrorScrubLeavesRequestBlockAlone(t *testing.T) {
 	t.Run("upper-case passphrase echoed by the server", func(t *testing.T) {
 		pass := testPassphrase
 		text := createWithEchoingMiddleware(t, "tank/secure", "[EINVAL] bad value '"+strings.ToUpper(pass)+"'", map[string]interface{}{"passphrase": pass})
+		assertClean(t, text)
 		if strings.Contains(strings.ToLower(text), pass) {
 			t.Errorf("passphrase survived in some case:\n%s", text)
 		}

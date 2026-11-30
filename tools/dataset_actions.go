@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -80,7 +81,7 @@ func (r *Registry) registerDatasetActionTools() {
 			Name: "update_dataset",
 			Description: "Update editable ZFS properties on an existing dataset or zvol using pool.dataset.update, with a preview of current -> new values and confirmation bound to current state. " +
 				"Supports comments, compression, sync, atime, readonly, exec, deduplication, checksum, snapdir, recordsize, aclmode, acltype, quota, refquota, reservation, refreservation, and volsize (VOLUME grow-only). " +
-				"Refuses pool root datasets, boot pool / system / ix-apps / hidden datasets, locked datasets, shrinking a zvol, and immutable or high-risk settings such as encryption or casesensitivity. Use dry_run=true to preview.",
+				"Refuses pool root datasets, boot pool / system / ix-apps / hidden datasets, locked datasets, shrinking a zvol, reservations that exceed available space, and immutable or high-risk settings such as encryption or casesensitivity. Use dry_run=true to preview.",
 			InputSchema: map[string]interface{}{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -570,9 +571,11 @@ func (r *Registry) handleDeleteDataset(ctx context.Context, client *truenas.Clie
 
 func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
 	name, _ := args["name"].(string)
-	name = strings.TrimSpace(name)
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("dataset name is required")
+	}
+	if strings.TrimSpace(name) != name {
+		return nil, fmt.Errorf("dataset name must not have leading or trailing whitespace")
 	}
 	if !strings.Contains(name, "/") {
 		return nil, fmt.Errorf("cannot delete pool root dataset %q; delete a child dataset or use export_pool to export/destroy a pool", name)
@@ -623,7 +626,7 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		}
 	}
 	if targetRow == nil {
-		return nil, fmt.Errorf("dataset %q not found", name)
+		return nil, fmt.Errorf("dataset %q not found", truncateErrValue(name))
 	}
 	sort.Slice(childRows, func(i, j int) bool {
 		ni, _ := childRows[i]["name"].(string)
@@ -1025,9 +1028,11 @@ func formatPropCurrent(val, source string) string {
 
 func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
 	name, _ := args["name"].(string)
-	name = strings.TrimSpace(name)
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("dataset name is required")
+	}
+	if strings.TrimSpace(name) != name {
+		return nil, fmt.Errorf("dataset name must not have leading or trailing whitespace")
 	}
 	if !strings.Contains(name, "/") {
 		return nil, fmt.Errorf("cannot update pool root dataset %q; specify a child dataset path (<pool>/<dataset>)", name)
@@ -1090,7 +1095,7 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 		}
 	}
 	if row == nil {
-		return nil, fmt.Errorf("dataset %q not found", name)
+		return nil, fmt.Errorf("dataset %q not found", truncateErrValue(name))
 	}
 
 	dsType, _ := row["type"].(string)
@@ -1156,6 +1161,8 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 		case "checksum":
 			if newVal == "OFF" {
 				warnings = append(warnings, "checksum=OFF disables ZFS data integrity verification for new writes.")
+			} else if newVal == "FLETCHER2" {
+				warnings = append(warnings, "checksum=FLETCHER2 is a weak legacy checksum with poor error detection; prefer FLETCHER4, SHA256, or BLAKE3.")
 			}
 		case "acltype":
 			warnings = append(warnings, "Changing acltype can alter how existing permissions are interpreted and may adjust aclmode/aclinherit.")
@@ -1200,10 +1207,38 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 			newDisp = "unlimited (0)"
 		}
 		if (key == "reservation" || key == "refreservation") && newBytes > curBytes {
-			if avail, ok := extractZFSInt64(row["available"]); !ok {
+			avail, ok := extractZFSInt64(row["available"])
+			if !ok || avail < 0 {
 				warnings = append(warnings, fmt.Sprintf("%s=%s: the free space on this pool could not be read; a large reservation can leave other datasets out of space.", key, formatBytes(newBytes)))
-			} else if newBytes-curBytes > avail/2 {
-				warnings = append(warnings, fmt.Sprintf("%s=%s reserves more than half of the %s still free to this dataset; other datasets on the pool can run out of space.", key, formatBytes(newBytes), formatBytes(avail)))
+			} else {
+				usedKey := "used"
+				if key == "refreservation" {
+					usedKey = "usedbydataset"
+				}
+				usedForProp, _ := extractZFSInt64(row[usedKey])
+				if usedForProp < 0 {
+					usedForProp = 0
+				}
+				base := curBytes
+				if usedForProp > base {
+					base = usedForProp
+				}
+				// ZFS clamps available to refquota - referenced, but its own
+				// reservation checks ignore that clamp, so only refuse when no
+				// refquota is in effect.
+				effRefQuota, _ := extractZFSInt64(row["refquota"])
+				if rq, ok := payload["refquota"].(int64); ok {
+					effRefQuota = rq
+				}
+				if effRefQuota <= 0 && base <= math.MaxInt64-avail && newBytes > base+avail {
+					return nil, fmt.Errorf(
+						"%s=%s exceeds the available space for dataset %q (%s available; maximum %s)",
+						key, formatBytes(newBytes), name, formatBytes(avail), formatBytes(base+avail),
+					)
+				}
+				if newBytes-curBytes > avail/2 {
+					warnings = append(warnings, fmt.Sprintf("%s=%s reserves more than half of the %s still free to this dataset; other datasets on the pool can run out of space.", key, formatBytes(newBytes), formatBytes(avail)))
+				}
 			}
 		}
 		currentProps[key] = curBytes
@@ -1217,6 +1252,25 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("no changes requested for dataset %q: supplied values match current configuration", name)
+	}
+
+	_, quotaChanged := payload["quota"]
+	_, refquotaChanged := payload["refquota"]
+	if quotaChanged || refquotaChanged {
+		effQuota, _ := extractZFSInt64(row["quota"])
+		if q, ok := payload["quota"].(int64); ok {
+			effQuota = q
+		}
+		effRefQuota, _ := extractZFSInt64(row["refquota"])
+		if rq, ok := payload["refquota"].(int64); ok {
+			effRefQuota = rq
+		}
+		if effQuota > 0 && effRefQuota > 0 && effQuota < effRefQuota {
+			warnings = append(warnings, fmt.Sprintf(
+				"quota (%s) is below refquota (%s); quota applies to the dataset and its children, so the higher refquota has no effect.",
+				formatBytes(effQuota), formatBytes(effRefQuota),
+			))
+		}
 	}
 
 	var consumers []string

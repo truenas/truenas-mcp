@@ -173,3 +173,118 @@ func TestStatFileRefusesUnsafePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestStatFileNotFoundShortAndTruncated(t *testing.T) {
+	t.Run("not found omits raw API request details", func(t *testing.T) {
+		fake := &fakeMiddleware{
+			handle: func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+				if method != "filesystem.stat" {
+					return nil, nil, false
+				}
+				var args []string
+				_ = json.Unmarshal(params, &args)
+				if len(args) == 1 && args[0] == "/mnt/tank" {
+					return mountStat("/mnt/tank"), nil, true
+				}
+				return nil, map[string]interface{}{
+					"code":    -32001,
+					"message": "[ENOENT] Path " + args[0] + " not found",
+				}, true
+			},
+		}
+		client, _ := newFakeClientFrom(t, fake)
+		r := NewRegistry(client, nil)
+
+		_, err := r.CallTool(t.Context(), "stat_file", map[string]interface{}{"path": "/mnt/tank/missing"})
+		if err == nil {
+			t.Fatal("expected error for missing path")
+		}
+		msg := err.Error()
+		if msg != `path "/mnt/tank/missing" not found` {
+			t.Errorf("err = %q, want concise not-found error", msg)
+		}
+		for _, bad := range []string{"Request:", "Method:", "Params:", "Trace:", "(code "} {
+			if strings.Contains(msg, bad) {
+				t.Errorf("error contains raw API detail %q: %s", bad, msg)
+			}
+		}
+		if !isENOENT(err) {
+			t.Error("pathNotFoundError should preserve isENOENT unwrap")
+		}
+	})
+
+	t.Run("very long missing path is truncated", func(t *testing.T) {
+		fake := &fakeMiddleware{
+			handle: func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+				if method != "filesystem.stat" {
+					return nil, nil, false
+				}
+				var args []string
+				_ = json.Unmarshal(params, &args)
+				if len(args) == 1 && args[0] == "/mnt/tank" {
+					return mountStat("/mnt/tank"), nil, true
+				}
+				return nil, map[string]interface{}{
+					"code":    -32001,
+					"message": "[ENOENT] Path " + args[0] + " not found",
+				}, true
+			},
+		}
+		client, _ := newFakeClientFrom(t, fake)
+		r := NewRegistry(client, nil)
+
+		longPath := "/mnt/tank/" + strings.Repeat("a", 3000)
+		_, err := r.CallTool(t.Context(), "stat_file", map[string]interface{}{"path": longPath})
+		if err == nil {
+			t.Fatal("expected error for long missing path")
+		}
+		msg := err.Error()
+		if len(msg) > maxErrValueBytes+64 {
+			t.Errorf("error too long (%d bytes): %s", len(msg), msg)
+		}
+		if !strings.Contains(msg, "...") || !strings.Contains(msg, "not found") {
+			t.Errorf("expected truncated not-found error, got: %q", msg)
+		}
+		for _, bad := range []string{"Request:", "Method:", "Params:"} {
+			if strings.Contains(msg, bad) {
+				t.Errorf("error contains raw API detail %q: %s", bad, msg)
+			}
+		}
+	})
+
+	t.Run("non-ENOENT stat error omits Request block and truncates long path", func(t *testing.T) {
+		fake := &fakeMiddleware{
+			handle: func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+				if method != "filesystem.stat" {
+					return nil, nil, false
+				}
+				var args []string
+				_ = json.Unmarshal(params, &args)
+				if len(args) == 1 && args[0] == "/mnt/tank" {
+					return mountStat("/mnt/tank"), nil, true
+				}
+				return nil, map[string]interface{}{
+					"code":    -32001,
+					"message": "[EACCES] Permission denied on " + args[0],
+				}, true
+			},
+		}
+		client, _ := newFakeClientFrom(t, fake)
+		r := NewRegistry(client, nil)
+
+		longPath := "/mnt/tank/" + strings.Repeat("b", 2000)
+		_, err := r.CallTool(t.Context(), "stat_file", map[string]interface{}{"path": longPath})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		msg := err.Error()
+		if len(msg) > 2*maxErrValueBytes+64 {
+			t.Errorf("error too long (%d bytes): %s", len(msg), msg)
+		}
+		for _, bad := range []string{"Request:", "Method:", "Params:"} {
+			if strings.Contains(msg, bad) {
+				t.Errorf("error contains raw API detail %q: %s", bad, msg)
+			}
+		}
+	})
+}

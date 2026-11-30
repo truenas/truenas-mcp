@@ -18,7 +18,7 @@ func (r *Registry) registerPoolTools() {
 	r.tools["query_pools"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "query_pools",
-			Description: "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. warning is also set when reservation-aware usable utilization (falling back to raw utilization if usable capacity cannot be read) reaches 70%. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
+			Description: "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. warning is also set when the higher of reservation-aware usable utilization and raw utilization (falling back to raw when usable capacity cannot be read) reaches 70%, with capacity_warning_basis recording which basis was used. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -100,18 +100,39 @@ func (u poolUsableCapacity) utilizationPct() float64 {
 }
 
 // poolCapacityWarningPct returns the pool utilization percentage for capacity
-// warnings: reservation-aware root-dataset usable utilization when available,
-// falling back to raw pool allocation (allocated / (allocated + free)).
-func poolCapacityWarningPct(pool map[string]interface{}, usable poolUsableCapacity, hasUsable bool) (float64, bool) {
-	if hasUsable && usable.size > 0 {
-		return usable.utilizationPct(), true
+// warnings and the basis used: the higher of reservation-aware root-dataset
+// usable utilization and raw pool allocation ("usable" or "raw" when both are
+// available, "usable" when only usable is available), or "raw_fallback" when
+// usable capacity could not be read and raw pool allocation is used instead.
+func poolCapacityWarningPct(pool map[string]interface{}, usable poolUsableCapacity, hasUsable bool) (pct float64, basis string, ok bool) {
+	usableOK := hasUsable && usable.size > 0
+	var usablePct float64
+	if usableOK {
+		usablePct = usable.utilizationPct()
 	}
+
+	var rawPct float64
+	rawOK := false
 	alloc, hasAlloc := poolNonNegInt64(pool, "allocated")
 	free, hasFree := poolNonNegInt64(pool, "free")
 	if hasAlloc && hasFree && alloc <= math.MaxInt64-free && alloc+free > 0 {
-		return (float64(alloc) / float64(alloc+free)) * 100, true
+		rawPct = (float64(alloc) / float64(alloc+free)) * 100
+		rawOK = true
 	}
-	return 0, false
+
+	switch {
+	case usableOK && rawOK:
+		if usablePct >= rawPct {
+			return usablePct, "usable", true
+		}
+		return rawPct, "raw", true
+	case usableOK:
+		return usablePct, "usable", true
+	case rawOK:
+		return rawPct, "raw_fallback", true
+	default:
+		return 0, "", false
+	}
 }
 
 func readPoolsUsable(ctx context.Context, client *truenas.Client, names []string) map[string]poolUsableCapacity {
@@ -204,8 +225,11 @@ func handleQueryPools(ctx context.Context, client *truenas.Client, args map[stri
 			out["usable_free_bytes"] = usable.free
 			out["usable_free"] = formatBytes(usable.free)
 		}
-		if pct, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok && determineCapacityStatus(pct, 70.0, 85.0) != "healthy" {
-			out["warning"] = true
+		if pct, basis, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
+			out["capacity_warning_basis"] = basis
+			if determineCapacityStatus(pct, 70.0, 85.0) != "healthy" {
+				out["warning"] = true
+			}
 		}
 		if note := poolCapacityNote(poolHasRAIDZ(pool), hasRaw, hasUsable); note != "" {
 			out["capacity_note"] = note

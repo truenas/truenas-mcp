@@ -1025,7 +1025,7 @@ func TestInstallAppPoolCheckAndOverlappingHostPaths(t *testing.T) {
 				if err == nil {
 					t.Fatalf("pool=%v dry_run=%v: expected Apps pool error", poolVal, dryRun)
 				}
-				if !strings.Contains(err.Error(), appsNoPoolMessage) {
+				if !strings.Contains(err.Error(), appsNoPoolMessage) || !strings.Contains(err.Error(), "TrueNAS web UI") {
 					t.Errorf("pool=%v dry_run=%v: err = %q, want %q", poolVal, dryRun, err.Error(), appsNoPoolMessage)
 				}
 				if n := len(fake.called("app.create")); n != 0 {

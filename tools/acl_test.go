@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/truenas/truenas-mcp/redact"
+	"github.com/truenas/truenas-mcp/truenas"
 )
 
 const (
@@ -667,5 +668,54 @@ func TestACLToolsAreReadOnly(t *testing.T) {
 		if safetyOf(name).Access != Read || !names[name] {
 			t.Errorf("%s: access %v, listed under --read-only %v", name, safetyOf(name).Access, names[name])
 		}
+	}
+}
+
+func TestNotFoundLongValueTruncated(t *testing.T) {
+	r, _ := newACLFake(t, map[string]interface{}{
+		"sharing.smb.query": []interface{}{},
+	}, nil)
+
+	longName := strings.Repeat("x", 3000)
+	_, err := r.CallTool(t.Context(), "get_share_acl", map[string]interface{}{"share_name": longName})
+	if err == nil {
+		t.Fatal("expected error for unknown long share name")
+	}
+	msg := err.Error()
+	if len(msg) > maxErrValueBytes+64 {
+		t.Errorf("error too long (%d bytes): %s", len(msg), msg)
+	}
+	if !strings.Contains(msg, "...") || !strings.Contains(msg, "not found") {
+		t.Errorf("expected truncated not-found error, got: %q", msg)
+	}
+
+	longBadPath := "/etc/" + strings.Repeat("z", 3000)
+	_, err = r.CallTool(t.Context(), "get_filesystem_acl", map[string]interface{}{"path": longBadPath})
+	if err == nil {
+		t.Fatal("expected validation error for long outside path")
+	}
+	if len(err.Error()) > maxErrValueBytes+128 {
+		t.Errorf("validation error too long (%d bytes): %s", len(err.Error()), err.Error())
+	}
+}
+
+func TestShortAPIErrMsgKeepsEveryValidationField(t *testing.T) {
+	apiErr := &truenas.APICallError{
+		Code:    22,
+		Message: "[EINVAL] q.a: bad a\n[EINVAL] q.b: bad b",
+		Details: `[["q.a", "bad a", 22], ["q.b", "bad b", 22]]`,
+	}
+	got := shortAPIErrMsg(apiErr)
+	if want := "[EINVAL] q.a: bad a (q.b: bad b)"; got != want {
+		t.Errorf("shortAPIErrMsg = %q, want %q", got, want)
+	}
+}
+
+func TestFormatValidationDetailsSkipsFieldInMessage(t *testing.T) {
+	// The reason in Details differs from the message (for example after
+	// redaction), but the field is already named there, so it is not repeated.
+	got := formatValidationDetails(`[["q.a", "bad [REDACTED] value", 22], ["q.b", "x", 22], ["q.b", "y", 22]]`, "[EINVAL] q.a: bad [REDACTED]")
+	if got != "q.b: x" {
+		t.Errorf("formatValidationDetails = %q, want %q", got, "q.b: x")
 	}
 }

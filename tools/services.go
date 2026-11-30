@@ -90,7 +90,7 @@ func handleQueryServices(ctx context.Context, client *truenas.Client, args map[s
 		return "", err
 	}
 	if name != "" && len(rows) == 0 {
-		return "", fmt.Errorf("service %q not found", name)
+		return "", fmt.Errorf("service %q not found", truncateErrValue(name))
 	}
 	list := make([]map[string]interface{}, 0, len(rows))
 	running, unknown := 0, 0

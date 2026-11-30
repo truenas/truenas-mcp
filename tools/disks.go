@@ -308,9 +308,9 @@ func handleQueryDisks(ctx context.Context, client *truenas.Client, args map[stri
 	}
 	if name != "" && len(list) == 0 {
 		if pool != "" {
-			return "", fmt.Errorf("disk %q not found in pool %q", name, pool)
+			return "", fmt.Errorf("disk %q not found in pool %q", truncateErrValue(name), truncateErrValue(pool))
 		}
-		return "", fmt.Errorf("disk %q not found", name)
+		return "", fmt.Errorf("disk %q not found", truncateErrValue(name))
 	}
 
 	total := len(list)
@@ -478,7 +478,7 @@ func handleGetDiskHealth(ctx context.Context, client *truenas.Client, args map[s
 		}
 	}
 	if poolFilter != "" && len(pools) == 0 {
-		return "", fmt.Errorf("pool %q not found", poolFilter)
+		return "", fmt.Errorf("pool %q not found", truncateErrValue(poolFilter))
 	}
 
 	inventory, err := queryDiskRows(ctx, client)
@@ -567,9 +567,9 @@ func handleGetDiskHealth(ctx context.Context, client *truenas.Client, args map[s
 		entries = kept
 		if len(entries) == 0 {
 			if poolFilter != "" {
-				return "", fmt.Errorf("disk %q not found in pool %q", name, poolFilter)
+				return "", fmt.Errorf("disk %q not found in pool %q", truncateErrValue(name), truncateErrValue(poolFilter))
 			}
-			return "", fmt.Errorf("disk %q not found", name)
+			return "", fmt.Errorf("disk %q not found", truncateErrValue(name))
 		}
 	}
 

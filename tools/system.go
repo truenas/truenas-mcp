@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ func (r *Registry) registerSystemTools() {
 	r.tools["system_health"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "system_health",
-			Description: "Get system health status including alerts and diagnostics",
+			Description: "Get system health status including alerts, active jobs, directory service status, and capacity warnings. Pool capacity warnings (70% elevated, 85% critical) use the higher of reservation-aware root-dataset usable utilization and raw pool allocation, and report the basis per pool in capacity_warning_basis ('usable', 'raw', or 'raw_fallback' with a pool_capacity_note when usable capacity could not be read).",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -292,6 +293,8 @@ func handleSystemHealth(ctx context.Context, client *truenas.Client, args map[st
 	}
 
 	// Check pool capacity
+	poolCapacityBasis := map[string]string{}
+	var fallbackPools []string
 	poolResult, err := client.Call(ctx, "pool.query")
 	if err == nil {
 		var pools []map[string]interface{}
@@ -306,14 +309,24 @@ func handleSystemHealth(ctx context.Context, client *truenas.Client, args map[st
 			for _, pool := range pools {
 				poolName, _ := pool["name"].(string)
 				usable, hasUsable := usableByPool[poolName]
-				if utilPct, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
+				if utilPct, basis, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
+					if poolName != "" {
+						poolCapacityBasis[poolName] = basis
+						if basis == "raw_fallback" {
+							fallbackPools = append(fallbackPools, poolName)
+						}
+					}
+					basisLabel := basis
+					if basis == "raw_fallback" {
+						basisLabel = "raw fallback; usable capacity unavailable"
+					}
 					switch determineCapacityStatus(utilPct, 70.0, 85.0) {
 					case "critical":
 						capacityWarnings = append(capacityWarnings,
-							fmt.Sprintf("Pool '%s' capacity critical: %.1f%%", poolName, utilPct))
+							fmt.Sprintf("Pool '%s' capacity critical: %.1f%% (%s basis)", poolName, utilPct, basisLabel))
 					case "warning":
 						capacityWarnings = append(capacityWarnings,
-							fmt.Sprintf("Pool '%s' capacity elevated: %.1f%%", poolName, utilPct))
+							fmt.Sprintf("Pool '%s' capacity elevated: %.1f%% (%s basis)", poolName, utilPct, basisLabel))
 					}
 				}
 			}
@@ -387,6 +400,16 @@ func handleSystemHealth(ctx context.Context, client *truenas.Client, args map[st
 
 	if arcFreshnessNote != "" {
 		response["arc_freshness_note"] = arcFreshnessNote
+	}
+	if len(poolCapacityBasis) > 0 {
+		response["capacity_warning_basis"] = poolCapacityBasis
+	}
+	if len(fallbackPools) > 0 {
+		sort.Strings(fallbackPools)
+		response["pool_capacity_note"] = fmt.Sprintf(
+			"Usable (reservation-aware) capacity could not be read for pool(s) %s; fell back to raw pool allocation, which does not reflect ZFS reservations.",
+			strings.Join(fallbackPools, ", "),
+		)
 	}
 
 	if activeAlerts > 0 {

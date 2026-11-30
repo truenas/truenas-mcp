@@ -21,7 +21,7 @@ func (r *Registry) registerDatasetTools() {
 	r.tools["create_dataset"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "create_dataset",
-			Description: "Create a ZFS dataset (filesystem or volume) for storage. This tool is reusable for SMB shares, NFS exports, iSCSI LUNs, and application storage. Supports native ZFS encryption (encryption=true with encryption_options), compression, quotas, and advanced ZFS features.\n\n**WIZARD GUIDANCE FOR LLM:**\nWhen helping users create datasets, ask these questions in order:\n\n1. **Pool Selection**: Query available pools first, ask which pool to use\n2. **Dataset Name**: Suggest format 'pool/shares/name' or 'pool/apps/name'\n3. **Dataset Type**: FILESYSTEM (default, for files) or VOLUME (for block storage/VMs)\n4. **Share Type Optimization** (if for sharing):\n   - SMB: Windows/Mac file shares (recommend for SMB shares)\n   - NFS: Unix/Linux file shares\n   - MULTIPROTOCOL: Both SMB and NFS access\n   - APPS: Application storage\n   - GENERIC: General purpose (default)\n5. **Encryption** (recommend for sensitive data):\n   - Ask: \"Is this for sensitive data?\"\n   - If yes: set encryption=true and encryption_options with exactly ONE method; ask which the user wants and do not default to one: generate_key=true, passphrase (8-512 bytes) or key (64 hex characters). encryption_options without encryption=true is rejected\n   - generate_key: TrueNAS stores the key in its key database and does not return it; this tool cannot export it, so tell the user to back it up in the TrueNAS web UI (Datasets > select the dataset > Encryption > Export Key) and keep a copy somewhere other than this system\n   - passphrase: TrueNAS does not store it; if it is lost the data is lost\n   - key: the user must keep it; this tool does not return or recover it\n   - Under a passphrase-encrypted parent, the new dataset must use a passphrase (TrueNAS refuses generate_key and key there)\n   - The algorithm is not configurable through this tool; new encrypted datasets use AES-256-GCM\n6. **Compression**: LZ4 (recommended, balanced), ZSTD (modern), GZIP (higher compression), OFF\n7. **Space Quota** (optional): Ask if they want to limit size\n8. **ACL Type** (for SMB): NFSV4 (recommended for SMB/Windows), POSIX (Unix)\n9. **Advanced** (usually skip unless user asks):\n   - Deduplication: Warn about RAM overhead, recommend OFF\n   - Checksum, snapdir, atime, readonly\n\n**IMPORTANT RECOMMENDATIONS:**\n- For SMB shares: share_type=SMB, acltype=NFSV4, compression=LZ4\n- For NFS exports: share_type=NFS, acltype=POSIX, compression=LZ4\n- For multi-protocol: share_type=MULTIPROTOCOL, acltype=NFSV4\n- For apps: share_type=APPS, compression=LZ4 or ZSTD\n- Always recommend compression=LZ4 unless user has specific needs\n- Warn: Deduplication uses ~5GB RAM per TB, not recommended for most users\n- Warn: Encryption cannot be removed later, only option is to copy data elsewhere\n\n**BEFORE EXECUTING:**\n1. Use dry_run=true to preview the configuration\n2. Display summary showing: name, type, optimization, compression, encryption, quota, mountpoint\n3. Get explicit user confirmation with \"Shall I proceed?\"\n4. Warn: This is a WRITE operation creating permanent storage\n5. If encryption enabled, remind the user of the key-backup note for the chosen method after creation\n\n**DRY RUN:**\nSet dry_run=true to preview what will be created without executing. The preview's ancestors_to_create lists any missing parent datasets that would be created (create_ancestors defaults to true), from parent to child. Those ancestors are created with no properties of their own; they inherit compression, ACL type and encryption from their parent and have no quota of their own, and do not receive this dataset's share_type, compression or encryption. Under an unencrypted parent, ancestors of an encrypted dataset are unencrypted. The preview fails if the pool does not exist, the dataset already exists, or the name is invalid. Show user the preview, then ask for confirmation to proceed.",
+			Description: "Create a ZFS dataset (filesystem or volume) for storage. This tool is reusable for SMB shares, NFS exports, iSCSI LUNs, and application storage. Supports native ZFS encryption (encryption=true with encryption_options), compression, quotas, and advanced ZFS features.\n\n**WIZARD GUIDANCE FOR LLM:**\nWhen helping users create datasets, ask these questions in order:\n\n1. **Pool Selection**: Query available pools first, ask which pool to use\n2. **Dataset Name**: Suggest format 'pool/shares/name' or 'pool/apps/name'\n3. **Dataset Type**: FILESYSTEM (default, for files) or VOLUME (for block storage/VMs)\n4. **Share Type Optimization** (if for sharing):\n   - SMB: Windows/Mac file shares (recommend for SMB shares)\n   - NFS: Unix/Linux file shares\n   - MULTIPROTOCOL: Both SMB and NFS access\n   - APPS: Application storage\n   - GENERIC: General purpose (default)\n5. **Encryption** (recommend for sensitive data):\n   - Ask: \"Is this for sensitive data?\"\n   - If yes: set encryption=true and encryption_options with exactly ONE method; ask which the user wants and do not default to one: generate_key=true, passphrase (8-512 bytes) or key (64 hex characters). encryption_options without encryption=true is rejected\n   - generate_key: TrueNAS stores the key in its key database and does not return it; this tool cannot export it, so tell the user to back it up in the TrueNAS web UI (Datasets > select the dataset > Encryption > Export Key) and keep a copy somewhere other than this system\n   - passphrase: TrueNAS does not store it; if it is lost the data is lost\n   - key: the user must keep it; this tool does not return or recover it\n   - Under a passphrase-encrypted parent, the new dataset must use a passphrase (TrueNAS refuses generate_key and key there)\n   - The algorithm is not configurable through this tool; new encrypted datasets use AES-256-GCM\n6. **Compression**: LZ4 (recommended, balanced), ZSTD (modern), GZIP (higher compression), OFF\n7. **Space Quota** (optional): Ask if they want to limit size\n8. **ACL Type** (for SMB): NFSV4 (recommended for SMB/Windows), POSIX (Unix)\n9. **Advanced** (usually skip unless user asks):\n   - Deduplication: Warn about RAM overhead, recommend OFF\n   - Checksum, snapdir, atime, readonly\n\n**IMPORTANT RECOMMENDATIONS:**\n- For SMB shares: share_type=SMB, acltype=NFSV4, compression=LZ4\n- For NFS exports: share_type=NFS, acltype=POSIX, compression=LZ4\n- For multi-protocol: share_type=MULTIPROTOCOL, acltype=NFSV4\n- For apps: share_type=APPS, compression=LZ4 or ZSTD\n- Always recommend compression=LZ4 unless user has specific needs\n- Warn: Deduplication uses ~5GB RAM per TB, not recommended for most users\n- Warn: Encryption cannot be removed later, only option is to copy data elsewhere\n\n**BEFORE EXECUTING:**\n1. Use dry_run=true to preview the configuration\n2. Display summary showing: name, type, optimization, compression, encryption, quota, mountpoint\n3. Get explicit user confirmation with \"Shall I proceed?\"\n4. Warn: This is a WRITE operation creating permanent storage\n5. If encryption enabled, remind the user of the key-backup note for the chosen method after creation\n\n**DRY RUN:**\nSet dry_run=true to preview what will be created without executing. The preview's ancestors_to_create lists any missing parent datasets that would be created (create_ancestors defaults to true), from parent to child. Those ancestors are created with no properties of their own; they inherit compression, ACL type and encryption from their parent and have no quota of their own, and do not receive this dataset's share_type, compression or encryption. Under an unencrypted parent, ancestors of an encrypted dataset are unencrypted. The preview fails if the pool does not exist, the dataset already exists, the name is invalid, or a VOLUME volsize exceeds 80% of the parent dataset's available space. Show user the preview, then ask for confirmation to proceed.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -303,6 +303,24 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 	}
 
 	dsType, _ := payload["type"].(string)
+	var blocked []string
+	if dsType == "VOLUME" {
+		if volsize, ok := payload["volsize"].(int64); ok && volsize > 0 {
+			parent := nearestExistingParent(name, missing)
+			if avail, availOK, err := datasetAvailableBytes(ctx, client, parent); err == nil && availOK {
+				maxZvol := (avail/5)*4 + (avail%5)*4/5
+				if volsize > maxZvol {
+					current["parent_available_bytes"] = avail
+					current["max_volsize_bytes"] = maxZvol
+					blocked = append(blocked, fmt.Sprintf(
+						"volsize %s exceeds 80%% of available space on %s (%s available; maximum %s): TrueNAS refuses zvols larger than 80%% of available space",
+						formatBytes(volsize), parent, formatBytes(avail), formatBytes(maxZvol),
+					))
+				}
+			}
+		}
+	}
+
 	facts := []string{
 		confirmFact("dataset", name),
 		confirmFact("type", dsType),
@@ -335,6 +353,7 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 		ParamNames:   []string{"data"},
 		TargetName:   name,
 		CurrentState: current,
+		Blocked:      blocked,
 		Actions: []PlannedAction{{
 			Step:        1,
 			Description: fmt.Sprintf("Create dataset %s", name),
@@ -506,6 +525,60 @@ func missingAncestorDatasets(ctx context.Context, client *truenas.Client, name s
 		}
 	}
 	return missing, nil
+}
+
+// nearestExistingParent returns the deepest ancestor of name that is not listed
+// in missing, stopping at the pool root.
+func nearestExistingParent(name string, missing []string) string {
+	idx := strings.LastIndex(name, "/")
+	if idx <= 0 {
+		return name
+	}
+	missingSet := make(map[string]bool, len(missing))
+	for _, m := range missing {
+		missingSet[m] = true
+	}
+	parent := name[:idx]
+	for missingSet[parent] {
+		i := strings.LastIndex(parent, "/")
+		if i <= 0 {
+			break
+		}
+		parent = parent[:i]
+	}
+	return parent
+}
+
+func datasetAvailableBytes(ctx context.Context, client *truenas.Client, name string) (int64, bool, error) {
+	result, err := client.Call(ctx, "pool.dataset.query",
+		[]interface{}{[]interface{}{"name", "=", name}},
+		map[string]interface{}{
+			"select": []interface{}{"id", "name", "available"},
+			"extra": map[string]interface{}{
+				"retrieve_children":   false,
+				"properties":          []interface{}{"available"},
+				"retrieve_user_props": false,
+			},
+		},
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	var rows []map[string]interface{}
+	if err := json.Unmarshal(result, &rows); err != nil {
+		return 0, false, err
+	}
+	for _, row := range rows {
+		rn, _ := row["name"].(string)
+		id, _ := row["id"].(string)
+		if rn != name && id != name {
+			continue
+		}
+		if avail, ok := extractZFSInt64(row["available"]); ok && avail >= 0 {
+			return avail, true, nil
+		}
+	}
+	return 0, false, nil
 }
 
 // datasetNameInvalidChars matches characters ZFS (and this tool) reject
@@ -690,22 +763,65 @@ func keyBackupGuidance(mode string) string {
 	return "IMPORTANT: This dataset is encrypted. Make sure its key or passphrase is backed up somewhere other than this system."
 }
 
-// scrubDatasetCreateError returns the text of a pool.dataset.create error with
-// the literal passphrase and key removed from what the server said (its
-// message, details and trace). The request block of the error is not
-// scrubbed: it was masked by key name already, and replacing a short or
-// common passphrase there would only garble it (field names such as
-// encryption_options, the dataset name, or the JSON indentation).
+// scrubDatasetCreateError returns a concise, scrubbed text for a
+// pool.dataset.create error: the literal passphrase and key are removed from
+// what the server said (message and validation details), and the raw
+// Request/Method/Params block and Trace are omitted.
 func scrubDatasetCreateError(err error, encOpts map[string]interface{}) string {
 	var apiErr *truenas.APICallError
 	if errors.As(err, &apiErr) {
-		return apiErr.MapServerText(func(s string) string {
+		scrubbed := apiErr.MapServerText(func(s string) string {
 			return redactLiteralSecrets(s, encOpts)
-		}).Error()
+		})
+		msg := strings.TrimSpace(scrubbed.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("API error (code %d)", scrubbed.Code)
+		}
+		if extra := formatValidationDetails(scrubbed.Details, msg); extra != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, extra)
+		}
+		return msg
 	}
-	// Not an API error (for example a connection failure): it has no request
-	// block, so the whole text is server or transport text.
 	return redactLiteralSecrets(err.Error(), encOpts)
+}
+
+// formatValidationDetails extracts concise "field: message" notes from a
+// TrueNAS validation-error Details payload (JSON array of [field, reason, ...]),
+// omitting entries whose reason already appears in baseMsg.
+func formatValidationDetails(details, baseMsg string) string {
+	details = strings.TrimSpace(details)
+	if details == "" {
+		return ""
+	}
+	var tuples [][]interface{}
+	if err := json.Unmarshal([]byte(details), &tuples); err != nil {
+		return ""
+	}
+	var parts []string
+	seenFields := map[string]bool{}
+	for _, t := range tuples {
+		if len(t) < 2 {
+			continue
+		}
+		field, _ := t[0].(string)
+		reason, _ := t[1].(string)
+		reason = strings.TrimSpace(reason)
+		if reason == "" || strings.Contains(baseMsg, reason) {
+			continue
+		}
+		// Skip a field already named in baseMsg or already listed; its reason
+		// may differ only because redaction rewrote it differently.
+		if field != "" && (seenFields[field] || strings.Contains(baseMsg, "] "+field+":")) {
+			continue
+		}
+		if field != "" {
+			seenFields[field] = true
+			parts = append(parts, field+": "+reason)
+		} else {
+			parts = append(parts, reason)
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // redactLiteralSecrets replaces the passphrase and key in encOpts, including
