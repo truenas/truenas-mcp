@@ -293,17 +293,22 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 		missing = []string{}
 	}
 
+	dsType, _ := payload["type"].(string)
+	estimatedPath := fmt.Sprintf("/mnt/%s", name)
+	if dsType == "VOLUME" {
+		estimatedPath = fmt.Sprintf("/dev/zvol/%s", name)
+	}
 	current := map[string]interface{}{
 		"payload":             maskDatasetPayload(payload),
 		"ancestors_to_create": missing,
-		"estimated_path":      fmt.Sprintf("/mnt/%s", name),
+		"estimated_path":      estimatedPath,
 	}
 	if ancestorsNote != "" {
 		current["ancestors_note"] = ancestorsNote
 	}
 
-	dsType, _ := payload["type"].(string)
 	var blocked []string
+	var warnings []string
 	if dsType == "VOLUME" {
 		if volsize, ok := payload["volsize"].(int64); ok && volsize > 0 {
 			parent := nearestExistingParent(name, missing)
@@ -316,6 +321,23 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 						"volsize %s exceeds 80%% of available space on %s (%s available; maximum %s): TrueNAS refuses zvols larger than 80%% of available space",
 						formatBytes(volsize), parent, formatBytes(avail), formatBytes(maxZvol),
 					))
+				}
+			}
+			if client != nil {
+				poolName := strings.SplitN(name, "/", 2)[0]
+				if usable, ok := readPoolsUsable(ctx, client, []string{poolName})[poolName]; ok && usable.size > 0 {
+					currentPct := (float64(usable.used) / float64(usable.size)) * 100
+					projectedPct := ((float64(usable.used) + float64(volsize)) / float64(usable.size)) * 100
+					level := poolCapacityLevel(projectedPct)
+					if level == "warning" || level == "critical" {
+						current["pool_usable_utilization_pct"] = currentPct
+						current["projected_pool_usable_utilization_pct"] = projectedPct
+						current["projected_pool_capacity_level"] = level
+						warnings = append(warnings, fmt.Sprintf(
+							"Creating this %s zvol will push pool %q usable capacity from %.1f%% to %.1f%% (%s; thresholds: >=70%% warning, >=85%% critical)",
+							formatBytes(volsize), poolName, currentPct, projectedPct, level,
+						))
+					}
 				}
 			}
 		}
@@ -353,6 +375,7 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 		ParamNames:   []string{"data"},
 		TargetName:   name,
 		CurrentState: current,
+		Warnings:     warnings,
 		Blocked:      blocked,
 		Actions: []PlannedAction{{
 			Step:        1,
@@ -362,7 +385,7 @@ func planCreateDataset(ctx context.Context, client *truenas.Client, args map[str
 			Details: map[string]interface{}{
 				"payload":             payload,
 				"ancestors_to_create": missing,
-				"estimated_path":      fmt.Sprintf("/mnt/%s", name),
+				"estimated_path":      estimatedPath,
 			},
 		}},
 		Bind: map[string]interface{}{
