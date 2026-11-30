@@ -49,7 +49,7 @@ func (r *Registry) registerCapacityTools() {
 	r.tools["get_pool_capacity_details"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "get_pool_capacity_details",
-			Description: "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free, usable_utilization_pct), a capacity_note, and breakdown by dataset. utilization_pct and capacity_warning use the raw pool figures, as the system summary does. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
+			Description: "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free, usable_utilization_pct), a capacity_note, and breakdown by dataset. capacity_warning uses the reservation-aware usable_utilization_pct when available (falling back to raw utilization_pct); utilization_pct stays on the raw pool basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -582,8 +582,9 @@ func handleGetPoolCapacityDetails(ctx context.Context, client *truenas.Client, a
 		}
 
 		// Calculate capacity metrics from pool-level raw stats and root dataset
-		// usable stats. utilization_pct and the warning level stay on the raw
-		// basis so they match the system summary.
+		// usable stats. Raw fields and utilization_pct stay on the raw basis
+		// for backward compatibility; capacity_warning uses reservation-aware
+		// usable utilization when available, falling back to raw.
 		capacity := calculatePoolCapacity(pool)
 		_, hasRawSize := capacity["raw_size_bytes"]
 		_, hasRawAlloc := capacity["raw_allocated_bytes"]
@@ -597,8 +598,7 @@ func handleGetPoolCapacityDetails(ctx context.Context, client *truenas.Client, a
 			capacity["usable_used"] = formatBytes(usable.used)
 			capacity["usable_free_bytes"] = usable.free
 			capacity["usable_free"] = formatBytes(usable.free)
-			usablePct := (float64(usable.used) / float64(usable.size)) * 100
-			capacity["usable_utilization_pct"] = usablePct
+			capacity["usable_utilization_pct"] = usable.utilizationPct()
 		}
 		if note := poolCapacityNote(poolHasRAIDZ(pool), hasRaw, hasUsable); note != "" {
 			capacity["capacity_note"] = note
@@ -606,7 +606,7 @@ func handleGetPoolCapacityDetails(ctx context.Context, client *truenas.Client, a
 		poolAnalysis["capacity"] = capacity
 
 		// Determine warning level
-		if utilPct, ok := capacity["utilization_pct"].(float64); ok {
+		if utilPct, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
 			poolAnalysis["capacity_warning"] = determineCapacityStatus(utilPct, 70.0, 85.0)
 		}
 

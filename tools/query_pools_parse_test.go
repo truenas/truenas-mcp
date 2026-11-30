@@ -198,9 +198,9 @@ func TestQueryPoolsRawAndUsableCapacity(t *testing.T) {
 	})
 }
 
-// utilization_pct and capacity_warning stay on the raw pool basis
-// (allocated / (allocated + free)), as in the system summary, while the
-// usable basis is reported separately as usable_utilization_pct.
+// Raw fields and utilization_pct stay on the raw pool basis
+// (allocated / (allocated + free)) for backward compatibility, while
+// capacity_warning uses reservation-aware usable_utilization_pct when available.
 func TestPoolCapacityDetailsUtilizationBasis(t *testing.T) {
 	const (
 		allocated = int64(80 << 30)
@@ -250,7 +250,231 @@ func TestPoolCapacityDetailsUtilizationBasis(t *testing.T) {
 			t.Errorf("%s = %v, want %d", k, capMap[k], want)
 		}
 	}
-	if w := tank["capacity_warning"]; w != "warning" {
-		t.Errorf("capacity_warning = %v, want warning (raw 80%%, not usable 10%%)", w)
+	if w := tank["capacity_warning"]; w != "healthy" {
+		t.Errorf("capacity_warning = %v, want healthy (usable 10%%, not raw 80%%)", w)
 	}
+}
+
+func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
+	// RAIDZ1 pool with near-zero raw allocation, but ~97% of usable space
+	// consumed by thick (reserved) zvols.
+	const (
+		rawSize  = int64(100 << 30)
+		rawAlloc = int64(512 << 20) // ~0.5% raw
+		rawFree  = rawSize - rawAlloc
+		dsUsed   = int64(67900 << 20) // ~66.31 GiB (~97% of 68.36 GiB usable)
+		dsAvail  = int64(2100 << 20)  // ~2.05 GiB free
+	)
+	reservedPool := map[string]interface{}{
+		"id": 1.0, "name": "tank", "status": "ONLINE", "healthy": true, "warning": false,
+		"size": float64(rawSize), "allocated": float64(rawAlloc), "free": float64(rawFree),
+		"topology": map[string]interface{}{
+			"data": []interface{}{
+				map[string]interface{}{"type": "RAIDZ1", "status": "ONLINE"},
+			},
+		},
+	}
+	reservedDatasetRows := []interface{}{
+		map[string]interface{}{
+			"id": "tank", "name": "tank", "type": "FILESYSTEM", "pool": "tank", "encrypted": false,
+			"used":      map[string]interface{}{"parsed": float64(dsUsed), "value": "66.3G"},
+			"available": map[string]interface{}{"parsed": float64(dsAvail), "value": "2.05G"},
+		},
+	}
+
+	// Normal pool with low raw and usable utilization.
+	normalPool := map[string]interface{}{
+		"id": 2.0, "name": "tank", "status": "ONLINE", "healthy": true, "warning": false,
+		"size": float64(100 << 30), "allocated": float64(20 << 30), "free": float64(80 << 30),
+		"topology": map[string]interface{}{
+			"data": []interface{}{
+				map[string]interface{}{"type": "RAIDZ1", "status": "ONLINE"},
+			},
+		},
+	}
+	normalDatasetRows := []interface{}{
+		map[string]interface{}{
+			"id": "tank", "name": "tank", "type": "FILESYSTEM", "pool": "tank", "encrypted": false,
+			"used":      map[string]interface{}{"parsed": float64(15 << 30), "value": "15G"},
+			"available": map[string]interface{}{"parsed": float64(55 << 30), "value": "55G"},
+		},
+	}
+
+	newHealthFake := func(pool map[string]interface{}, dsRows []interface{}, dsErr bool) *fakeMiddleware {
+		return &fakeMiddleware{
+			results: map[string]interface{}{
+				"alert.list":               []interface{}{},
+				"core.get_jobs":            []interface{}{},
+				"pool.query":               []interface{}{pool},
+				"directoryservices.status": map[string]interface{}{"type": nil, "status": "DISABLED"},
+			},
+			handle: func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+				switch method {
+				case "reporting.get_data":
+					return []interface{}{}, nil, true
+				case "pool.dataset.query":
+					if dsErr {
+						return nil, map[string]interface{}{"code": -32001, "message": "dataset query failed"}, true
+					}
+					return datasetQueryLikeMiddleware(t, params, dsRows), nil, true
+				}
+				return nil, nil, false
+			},
+		}
+	}
+
+	t.Run("97pct reserved thick zvol pool warns critically in all three tools", func(t *testing.T) {
+		fake := newHealthFake(reservedPool, reservedDatasetRows, false)
+		r := capacityDetailsRegistry(t, fake)
+
+		// 1. get_pool_capacity_details
+		out, err := r.CallTool(t.Context(), "get_pool_capacity_details", map[string]interface{}{"pool_name": "tank"})
+		if err != nil {
+			t.Fatalf("get_pool_capacity_details: %v", err)
+		}
+		tank, ok := findPool(decode(t, out), "tank")
+		if !ok {
+			t.Fatalf("missing tank in get_pool_capacity_details: %s", out)
+		}
+		if w := tank["capacity_warning"]; w != "critical" {
+			t.Errorf("get_pool_capacity_details capacity_warning = %v, want critical", w)
+		}
+		capMap, _ := tank["capacity"].(map[string]interface{})
+		if rawPct, _ := capMap["utilization_pct"].(float64); rawPct >= 1.0 {
+			t.Errorf("raw utilization_pct = %v, want < 1%% (backward compatible raw basis)", rawPct)
+		}
+		if usablePct, _ := capMap["usable_utilization_pct"].(float64); math.Abs(usablePct-97.0) > 0.1 {
+			t.Errorf("usable_utilization_pct = %v, want ~97%%", usablePct)
+		}
+
+		// 2. query_pools
+		qpOut, err := r.CallTool(t.Context(), "query_pools", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("query_pools: %v", err)
+		}
+		pools := decodeList(t, qpOut)
+		if len(pools) != 1 {
+			t.Fatalf("query_pools count = %d, want 1: %s", len(pools), qpOut)
+		}
+		if pools[0]["warning"] != true {
+			t.Errorf("query_pools warning = %v, want true", pools[0]["warning"])
+		}
+		if pools[0]["raw_allocated_bytes"] != float64(rawAlloc) {
+			t.Errorf("query_pools raw_allocated_bytes = %v, want %d", pools[0]["raw_allocated_bytes"], rawAlloc)
+		}
+
+		// 3. system_health
+		shOut, err := r.CallTool(t.Context(), "system_health", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("system_health: %v", err)
+		}
+		sh := decode(t, shOut)
+		warnings, _ := sh["capacity_warnings"].([]interface{})
+		if len(warnings) != 1 {
+			t.Fatalf("system_health capacity_warnings = %v, want 1 critical entry", warnings)
+		}
+		msg, _ := warnings[0].(string)
+		if !strings.Contains(msg, "Pool 'tank' capacity critical: 97.0%") {
+			t.Errorf("system_health warning = %q, want Pool 'tank' capacity critical: 97.0%%", msg)
+		}
+		if sh["health_check"] != "CAPACITY_WARNINGS" {
+			t.Errorf("system_health health_check = %v, want CAPACITY_WARNINGS", sh["health_check"])
+		}
+	})
+
+	t.Run("normal pool stays healthy in all three tools", func(t *testing.T) {
+		fake := newHealthFake(normalPool, normalDatasetRows, false)
+		r := capacityDetailsRegistry(t, fake)
+
+		out, err := r.CallTool(t.Context(), "get_pool_capacity_details", map[string]interface{}{"pool_name": "tank"})
+		if err != nil {
+			t.Fatalf("get_pool_capacity_details: %v", err)
+		}
+		tank, ok := findPool(decode(t, out), "tank")
+		if !ok {
+			t.Fatalf("missing tank: %s", out)
+		}
+		if w := tank["capacity_warning"]; w != "healthy" {
+			t.Errorf("get_pool_capacity_details capacity_warning = %v, want healthy", w)
+		}
+
+		qpOut, err := r.CallTool(t.Context(), "query_pools", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("query_pools: %v", err)
+		}
+		pools := decodeList(t, qpOut)
+		if pools[0]["warning"] != false {
+			t.Errorf("query_pools warning = %v, want false", pools[0]["warning"])
+		}
+
+		shOut, err := r.CallTool(t.Context(), "system_health", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("system_health: %v", err)
+		}
+		sh := decode(t, shOut)
+		warnings, _ := sh["capacity_warnings"].([]interface{})
+		if len(warnings) != 0 {
+			t.Errorf("system_health capacity_warnings = %v, want empty", warnings)
+		}
+		if sh["health_check"] != "OK" {
+			t.Errorf("system_health health_check = %v, want OK", sh["health_check"])
+		}
+	})
+
+	t.Run("falls back to raw pool basis when usable capacity cannot be read", func(t *testing.T) {
+		highRawPool := map[string]interface{}{
+			"id": 3.0, "name": "tank", "status": "ONLINE", "healthy": true, "warning": false,
+			"size": float64(100 << 30), "allocated": float64(90 << 30), "free": float64(10 << 30),
+			"topology": map[string]interface{}{"data": []interface{}{}},
+		}
+		fake := newHealthFake(highRawPool, nil, true)
+		r := capacityDetailsRegistry(t, fake)
+
+		out, err := r.CallTool(t.Context(), "get_pool_capacity_details", map[string]interface{}{"pool_name": "tank"})
+		if err != nil {
+			t.Fatalf("get_pool_capacity_details: %v", err)
+		}
+		tank, _ := findPool(decode(t, out), "tank")
+		if w := tank["capacity_warning"]; w != "critical" {
+			t.Errorf("fallback get_pool_capacity_details capacity_warning = %v, want critical", w)
+		}
+
+		qpOut, err := r.CallTool(t.Context(), "query_pools", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("query_pools: %v", err)
+		}
+		pools := decodeList(t, qpOut)
+		if pools[0]["warning"] != true {
+			t.Errorf("fallback query_pools warning = %v, want true", pools[0]["warning"])
+		}
+
+		shOut, err := r.CallTool(t.Context(), "system_health", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("system_health: %v", err)
+		}
+		sh := decode(t, shOut)
+		warnings, _ := sh["capacity_warnings"].([]interface{})
+		if len(warnings) != 1 || !strings.Contains(warnings[0].(string), "Pool 'tank' capacity critical: 90.0%") {
+			t.Errorf("fallback system_health capacity_warnings = %v, want critical 90.0%%", warnings)
+		}
+	})
+
+	t.Run("query_pools preserves TrueNAS warning=true on low-utilization pool", func(t *testing.T) {
+		degradedPool := map[string]interface{}{
+			"id": 4.0, "name": "tank", "status": "DEGRADED", "healthy": false, "warning": true,
+			"size": float64(100 << 30), "allocated": float64(10 << 30), "free": float64(90 << 30),
+			"topology": map[string]interface{}{"data": []interface{}{}},
+		}
+		fake := newHealthFake(degradedPool, normalDatasetRows, false)
+		r := capacityDetailsRegistry(t, fake)
+
+		qpOut, err := r.CallTool(t.Context(), "query_pools", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("query_pools: %v", err)
+		}
+		pools := decodeList(t, qpOut)
+		if pools[0]["warning"] != true {
+			t.Errorf("query_pools warning = %v, want true (preserved from TrueNAS)", pools[0]["warning"])
+		}
+	})
 }

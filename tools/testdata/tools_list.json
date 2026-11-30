@@ -2199,7 +2199,7 @@
   },
   {
     "name": "get_pool_capacity_details",
-    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free, usable_utilization_pct), a capacity_note, and breakdown by dataset. utilization_pct and capacity_warning use the raw pool figures, as the system summary does. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
+    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_allocated/raw_free, including RAIDZ parity), root-dataset usable capacity (usable_size/usable_used/usable_free, usable_utilization_pct), a capacity_note, and breakdown by dataset. capacity_warning uses the reservation-aware usable_utilization_pct when available (falling back to raw utilization_pct); utilization_pct stays on the raw pool basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
     "inputSchema": {
       "properties": {
         "pool_name": {
@@ -2945,7 +2945,7 @@
   },
   {
     "name": "query_pools",
-    "description": "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
+    "description": "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. warning is also set when reservation-aware usable utilization (falling back to raw utilization if usable capacity cannot be read) reaches 70%. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
     "inputSchema": {
       "properties": {},
       "type": "object"

@@ -296,15 +296,22 @@ func handleSystemHealth(ctx context.Context, client *truenas.Client, args map[st
 	if err == nil {
 		var pools []map[string]interface{}
 		if err := json.Unmarshal(poolResult, &pools); err == nil {
+			names := make([]string, 0, len(pools))
+			for _, pool := range pools {
+				if n, _ := pool["name"].(string); n != "" {
+					names = append(names, n)
+				}
+			}
+			usableByPool := readPoolsUsable(ctx, client, names)
 			for _, pool := range pools {
 				poolName, _ := pool["name"].(string)
-				capacity := calculatePoolCapacity(pool)
-
-				if utilPct, ok := capacity["utilization_pct"].(float64); ok {
-					if utilPct > 85 {
+				usable, hasUsable := usableByPool[poolName]
+				if utilPct, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
+					switch determineCapacityStatus(utilPct, 70.0, 85.0) {
+					case "critical":
 						capacityWarnings = append(capacityWarnings,
 							fmt.Sprintf("Pool '%s' capacity critical: %.1f%%", poolName, utilPct))
-					} else if utilPct > 70 {
+					case "warning":
 						capacityWarnings = append(capacityWarnings,
 							fmt.Sprintf("Pool '%s' capacity elevated: %.1f%%", poolName, utilPct))
 					}
