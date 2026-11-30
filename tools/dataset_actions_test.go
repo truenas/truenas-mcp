@@ -1167,3 +1167,24 @@ func TestDeleteDatasetRefusesDisabledSharesAndTasks(t *testing.T) {
 		}
 	})
 }
+
+func TestDatasetActionsRejectLeadingTrailingWhitespace(t *testing.T) {
+	st := defaultDatasetFakeState()
+	r, fake := st.buildRegistry(t)
+
+	for _, name := range []string{" tank/data", "tank/data ", "\ttank/data", "tank/data\n"} {
+		if _, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": name, "dry_run": true}); err == nil || !strings.Contains(err.Error(), "leading or trailing whitespace") {
+			t.Errorf("delete_dataset(%q): err = %v, want whitespace refusal", name, err)
+		}
+		if _, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{"name": name, "compression": "ZSTD", "dry_run": true}); err == nil || !strings.Contains(err.Error(), "leading or trailing whitespace") {
+			t.Errorf("update_dataset(%q): err = %v, want whitespace refusal", name, err)
+		}
+	}
+	if _, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": "   ", "dry_run": true}); err == nil || !strings.Contains(err.Error(), "dataset name is required") {
+		t.Errorf("delete_dataset whitespace-only: err = %v, want required error", err)
+	}
+	if len(fake.called("pool.dataset.query")) != 0 {
+		t.Errorf("whitespace-padded dataset names should be rejected before querying TrueNAS")
+	}
+	assertNoWriteCalls(t, fake)
+}

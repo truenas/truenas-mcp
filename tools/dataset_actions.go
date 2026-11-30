@@ -570,9 +570,11 @@ func (r *Registry) handleDeleteDataset(ctx context.Context, client *truenas.Clie
 
 func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
 	name, _ := args["name"].(string)
-	name = strings.TrimSpace(name)
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("dataset name is required")
+	}
+	if strings.TrimSpace(name) != name {
+		return nil, fmt.Errorf("dataset name must not have leading or trailing whitespace")
 	}
 	if !strings.Contains(name, "/") {
 		return nil, fmt.Errorf("cannot delete pool root dataset %q; delete a child dataset or use export_pool to export/destroy a pool", name)
@@ -1025,9 +1027,11 @@ func formatPropCurrent(val, source string) string {
 
 func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[string]interface{}) (*writePlan, error) {
 	name, _ := args["name"].(string)
-	name = strings.TrimSpace(name)
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("dataset name is required")
+	}
+	if strings.TrimSpace(name) != name {
+		return nil, fmt.Errorf("dataset name must not have leading or trailing whitespace")
 	}
 	if !strings.Contains(name, "/") {
 		return nil, fmt.Errorf("cannot update pool root dataset %q; specify a child dataset path (<pool>/<dataset>)", name)
