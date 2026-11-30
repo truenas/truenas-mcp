@@ -16,9 +16,15 @@ import (
 	"github.com/truenas/truenas-mcp/truenas"
 )
 
+// taskPollLock serialises the polls of one task. sem has capacity 1: holding
+// its slot holds the lock, so a waiter can give up when its context ends.
+// refs counts holders and waiters; reads counts completed job reads and is
+// how an on-demand refresh sees that a read finished while it waited.
+// refs and reads are guarded by Poller.locksMu.
 type taskPollLock struct {
-	mu   sync.Mutex
-	refs int
+	sem   chan struct{}
+	refs  int
+	reads uint64
 }
 
 // Poller handles background polling of TrueNAS for task updates
@@ -80,22 +86,24 @@ func (p *Poller) pollAllTasks(ctx context.Context) {
 	}
 }
 
-func (p *Poller) lockTask(taskID string) func() {
+// lockTask takes the per-task poll lock. It returns the lock entry, the
+// number of job reads completed when the caller started waiting, and the
+// unlock function. It gives up with ctx's error if ctx ends first.
+func (p *Poller) lockTask(ctx context.Context, taskID string) (*taskPollLock, uint64, func(), error) {
 	p.locksMu.Lock()
 	if p.taskLocks == nil {
 		p.taskLocks = make(map[string]*taskPollLock)
 	}
 	entry, ok := p.taskLocks[taskID]
 	if !ok {
-		entry = &taskPollLock{}
+		entry = &taskPollLock{sem: make(chan struct{}, 1)}
 		p.taskLocks[taskID] = entry
 	}
 	entry.refs++
+	seen := entry.reads
 	p.locksMu.Unlock()
 
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
+	release := func() {
 		p.locksMu.Lock()
 		entry.refs--
 		if entry.refs == 0 {
@@ -103,6 +111,30 @@ func (p *Poller) lockTask(taskID string) func() {
 		}
 		p.locksMu.Unlock()
 	}
+	select {
+	case entry.sem <- struct{}{}:
+	case <-ctx.Done():
+		release()
+		return nil, 0, nil, ctx.Err()
+	}
+	return entry, seen, func() {
+		<-entry.sem
+		release()
+	}, nil
+}
+
+// readsSince reports whether a job read of this task completed after seen.
+func (p *Poller) readsSince(entry *taskPollLock, seen uint64) bool {
+	p.locksMu.Lock()
+	defer p.locksMu.Unlock()
+	return entry.reads != seen
+}
+
+// noteRead records a completed job read of the task behind entry.
+func (p *Poller) noteRead(entry *taskPollLock) {
+	p.locksMu.Lock()
+	entry.reads++
+	p.locksMu.Unlock()
 }
 
 // pollOne polls a single task on the background schedule. If that panics, the
@@ -120,9 +152,20 @@ func (p *Poller) refreshOne(ctx context.Context, task *Task) {
 	p.pollOneMode(ctx, task, true)
 }
 
+// pollOneMode polls one task under its lock. An on-demand refresh
+// (refreshOne) waits for the lock only as long as ctx allows, and skips
+// its own read when another poll of the task read the job while it waited:
+// concurrent tasks_get calls share one core.get_jobs call instead of each
+// making their own.
 func (p *Poller) pollOneMode(ctx context.Context, task *Task, onDemand bool) {
-	unlock := p.lockTask(task.TaskID)
+	entry, seen, unlock, err := p.lockTask(ctx, task.TaskID)
+	if err != nil {
+		return
+	}
 	defer unlock()
+	if onDemand && p.readsSince(entry, seen) {
+		return
+	}
 	if p.store != nil {
 		if latest, err := p.store.Get(task.TaskID); err == nil {
 			if latest.Status.Terminal() {
@@ -141,10 +184,13 @@ func (p *Poller) pollOneMode(ctx context.Context, task *Task, onDemand bool) {
 	}()
 	if p.pollTask != nil {
 		p.pollTask(task)
+		p.noteRead(entry)
 		return
 	}
 	if task.OperationType == OperationTypeJob {
-		p.pollJobTask(ctx, task, onDemand)
+		if p.pollJobTask(ctx, task, onDemand) {
+			p.noteRead(entry)
+		}
 	}
 }
 
@@ -239,7 +285,8 @@ func (p *Poller) failTask(task *Task, msg string) {
 // same job the task was created for (same method and start time); a job that
 // is gone, or whose id now belongs to another job, ends the task as failed.
 // Read errors keep the task working but are reported once they repeat.
-func (p *Poller) pollJobTask(ctx context.Context, task *Task, onDemand bool) {
+// It reports whether the job row was read.
+func (p *Poller) pollJobTask(ctx context.Context, task *Task, onDemand bool) (read bool) {
 	if task.JobID == nil {
 		return
 	}
@@ -252,6 +299,7 @@ func (p *Poller) pollJobTask(ctx context.Context, task *Task, onDemand bool) {
 		p.pollFailed(task, err)
 		return
 	}
+	read = true
 
 	if job == nil && onDemand {
 		return
@@ -322,6 +370,7 @@ func (p *Poller) pollJobTask(ctx context.Context, task *Task, onDemand bool) {
 		p.store.Save(task)
 	}
 	p.updateTaskFromJob(ctx, task, job)
+	return
 }
 
 // pollFailed records a failed poll. After PollErrorPolls consecutive

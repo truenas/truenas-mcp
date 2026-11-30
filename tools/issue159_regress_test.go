@@ -128,7 +128,12 @@ func TestQuerySnapshotsFilteredQueriesCarryServerLimit(t *testing.T) {
 					t.Errorf("list call %d: missing order_by; options=%v", i, options)
 					continue
 				}
-				got, _ := order[0].(string)
+				// The middleware sorts by each key in turn, so the last key
+				// is the primary order and "name" (first) breaks ties.
+				got, _ := order[len(order)-1].(string)
+				if len(order) != 2 || order[0] != "name" {
+					t.Errorf("list call %d: order_by = %v, want [name <primary>] so ties are stable", i, order)
+				}
 				if err := checkSnapshotServerOrder(tc.want, got); err != nil {
 					t.Errorf("list call %d: %v; options=%v", i, err, options)
 				}
@@ -187,7 +192,7 @@ func TestQuerySnapshotsCreatedOrderDoesNotUseLexicalCreatetxg(t *testing.T) {
 			return 3.0, nil, true
 		}
 		if raw, ok := options["order_by"].([]interface{}); ok && len(raw) > 0 {
-			listOrder, _ = raw[0].(string)
+			listOrder, _ = raw[len(raw)-1].(string)
 		}
 		return applyQueryPage(snaps, options), nil, true
 	}}
@@ -357,8 +362,8 @@ func TestQueryDatasetsPushesServerLimit(t *testing.T) {
 					t.Errorf("heavy call %d: limit = %v, want 2; options=%v", i, options["limit"], options)
 				}
 				order, _ := options["order_by"].([]interface{})
-				if len(order) == 0 || order[0] != tc.wantKey {
-					t.Errorf("heavy call %d: order_by = %v, want [%s]; options=%v", i, options["order_by"], tc.wantKey, options)
+				if len(order) != 2 || order[0] != "name" || order[1] != tc.wantKey {
+					t.Errorf("heavy call %d: order_by = %v, want [name %s]; options=%v", i, options["order_by"], tc.wantKey, options)
 				}
 			}
 			resp := decode(t, out)

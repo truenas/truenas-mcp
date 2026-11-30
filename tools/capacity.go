@@ -49,7 +49,7 @@ func (r *Registry) registerCapacityTools() {
 	r.tools["get_pool_capacity_details"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "get_pool_capacity_details",
-			Description: "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_size_bytes, raw_allocated/raw_allocated_bytes, raw_free/raw_free_bytes, raw_utilization_pct — including RAIDZ parity and excluding ZFS reservations), root-dataset usable capacity (usable_size/usable_size_bytes, usable_used/usable_used_bytes, usable_free/usable_free_bytes, usable_utilization_pct — reservation-aware), a capacity_note, and breakdown by dataset. Per-pool capacity_level ('healthy', 'warning' >= 70%, or 'critical' >= 85%; matching query_pools) uses the higher of usable_utilization_pct and raw_utilization_pct when both are available (falling back to raw when usable cannot be read), and reports the basis in capacity_warning_basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
+			Description: "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_size_bytes, raw_allocated/raw_allocated_bytes, raw_free/raw_free_bytes, raw_utilization_pct — including RAIDZ parity and excluding ZFS reservations), root-dataset usable capacity (usable_size/usable_size_bytes, usable_used/usable_used_bytes, usable_free/usable_free_bytes, usable_utilization_pct — reservation-aware), a capacity_note, and breakdown by dataset. Per-pool capacity_level ('healthy', 'warning' >= 70%, or 'critical' >= 85%; matching query_pools) uses the higher of usable_utilization_pct and raw_utilization_pct when both are available (falling back to raw when usable cannot be read), and reports the basis in capacity_level_basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -611,7 +611,7 @@ func handleGetPoolCapacityDetails(ctx context.Context, client *truenas.Client, a
 		// Determine capacity level (consistent with query_pools)
 		if utilPct, basis, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
 			poolAnalysis["capacity_level"] = poolCapacityLevel(utilPct)
-			poolAnalysis["capacity_warning_basis"] = basis
+			poolAnalysis["capacity_level_basis"] = basis
 		}
 
 		analysis = append(analysis, poolAnalysis)

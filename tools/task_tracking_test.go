@@ -430,3 +430,33 @@ func TestTasksGetWaitingToRunningInSameSession(t *testing.T) {
 		t.Fatalf("tasks_get after WAITING->SUCCESS = %v / %v, want completed", st["status"], st["statusMessage"])
 	}
 }
+
+// A job first seen WAITING (no time_started) that comes back started after a
+// reconnect, in a new session, cannot be confirmed as the same job: the id
+// may belong to a job started after a middleware restart. The task fails
+// instead of adopting the new start time.
+func TestTaskWaitingJobStartedAfterReconnectFails(t *testing.T) {
+	r, mgr, f := newJobFakeRegistry(t, tasks.PollerConfig{})
+	waiting := map[string]interface{}{"id": 78, "method": "vm.stop", "state": "WAITING", "time_started": nil}
+	f.set(func(f *jobFake) { f.jobs = []interface{}{waiting} })
+	task, err := mgr.CreateJobTask(context.Background(), "stop_vm", nil, 78, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This poll still sees WAITING; the connection drops after its reply.
+	f.set(func(f *jobFake) { f.drop = true })
+	mgr.PollNow()
+	if st := taskState(t, r, task.TaskID); st["status"] != "working" {
+		t.Fatalf("before reconnect: %v", st)
+	}
+	f.set(func(f *jobFake) {
+		f.jobs = []interface{}{jobRow(78, "vm.stop", "RUNNING", 1_700_000_900_000)}
+	})
+	st := pollUntil(t, r, mgr, task.TaskID, 5)
+	if st["status"] != "failed" {
+		t.Fatalf("status = %v (%v), want failed: a start time first seen in a new session is not confirmed", st["status"], st["statusMessage"])
+	}
+	if f.logins < 2 {
+		t.Errorf("client did not reconnect (logins = %d); the test does not cover a new session", f.logins)
+	}
+}

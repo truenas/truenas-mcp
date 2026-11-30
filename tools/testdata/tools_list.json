@@ -2199,7 +2199,7 @@
   },
   {
     "name": "get_pool_capacity_details",
-    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_size_bytes, raw_allocated/raw_allocated_bytes, raw_free/raw_free_bytes, raw_utilization_pct — including RAIDZ parity and excluding ZFS reservations), root-dataset usable capacity (usable_size/usable_size_bytes, usable_used/usable_used_bytes, usable_free/usable_free_bytes, usable_utilization_pct — reservation-aware), a capacity_note, and breakdown by dataset. Per-pool capacity_level ('healthy', 'warning' \u003e= 70%, or 'critical' \u003e= 85%; matching query_pools) uses the higher of usable_utilization_pct and raw_utilization_pct when both are available (falling back to raw when usable cannot be read), and reports the basis in capacity_warning_basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
+    "description": "Get detailed pool and dataset capacity information with utilization analysis. Returns current capacity snapshot with pool-level raw capacity (raw_size/raw_size_bytes, raw_allocated/raw_allocated_bytes, raw_free/raw_free_bytes, raw_utilization_pct — including RAIDZ parity and excluding ZFS reservations), root-dataset usable capacity (usable_size/usable_size_bytes, usable_used/usable_used_bytes, usable_free/usable_free_bytes, usable_utilization_pct — reservation-aware), a capacity_note, and breakdown by dataset. Per-pool capacity_level ('healthy', 'warning' \u003e= 70%, or 'critical' \u003e= 85%; matching query_pools) uses the higher of usable_utilization_pct and raw_utilization_pct when both are available (falling back to raw when usable cannot be read), and reports the basis in capacity_level_basis. Note: Historical capacity trends are not available from TrueNAS API; use Netdata graphs if available.",
     "inputSchema": {
       "properties": {
         "pool_name": {
@@ -2791,7 +2791,8 @@
           "type": "integer"
         },
         "offset": {
-          "description": "Optional: Number of matching datasets to skip for pagination (default: 0)",
+          "description": "Optional: Number of matching datasets to skip for pagination (default: 0, maximum: 2147483647)",
+          "maximum": 2147483647,
           "minimum": 0,
           "type": "integer"
         },
@@ -2982,7 +2983,7 @@
   },
   {
     "name": "query_pools",
-    "description": "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. Per-pool capacity_level ('healthy', 'warning' \u003e= 70%, or 'critical' \u003e= 85%; the same levels and thresholds as get_pool_capacity_details capacity_level) uses the higher of reservation-aware usable utilization and raw utilization (falling back to raw when usable capacity cannot be read), with capacity_warning_basis recording which basis was used. capacity_level and capacity_warning_basis are omitted when neither usable nor raw utilization can be determined. truenas_warning carries the TrueNAS-reported warning flag on its own and is omitted when TrueNAS does not report one, while warning combines both: it is passed through as TrueNAS sent it (missing if TrueNAS sent no flag) rather than defaulted to false, and is only overridden to true when capacity_level is warning/critical. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
+    "description": "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. Per-pool capacity_level ('healthy', 'warning' \u003e= 70%, or 'critical' \u003e= 85%; the same levels and thresholds as get_pool_capacity_details capacity_level) uses the higher of reservation-aware usable utilization and raw utilization (falling back to raw when usable capacity cannot be read), with capacity_level_basis recording which basis was used. capacity_level and capacity_level_basis are omitted when neither usable nor raw utilization can be determined. truenas_warning carries the TrueNAS-reported warning flag on its own and is omitted when TrueNAS does not report one, while warning combines both: it is passed through as TrueNAS sent it (missing if TrueNAS sent no flag) rather than defaulted to false, and is only overridden to true when capacity_level is warning/critical. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
     "inputSchema": {
       "properties": {},
       "type": "object"
@@ -3143,7 +3144,8 @@
           "type": "integer"
         },
         "offset": {
-          "description": "Optional: Number of matching snapshots to skip for pagination (default: 0)",
+          "description": "Optional: Number of matching snapshots to skip for pagination (default: 0, maximum: 2147483647)",
+          "maximum": 2147483647,
           "minimum": 0,
           "type": "integer"
         },

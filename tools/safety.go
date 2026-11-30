@@ -519,8 +519,13 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 	}
 	sink := elicitFrom(ctx)
 	supportsForm := sink != nil && sink.e.SupportsForm
+	_, tokenSent := args["confirmation_token"]
 	if explicitDryRun && (r.readOnly || r.requireHumanConfirm || supportsForm) {
-		return tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
+		out, err := tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
+		if err == nil && tokenSent {
+			out = withDryRunTokenNote(out)
+		}
+		return out, err
 	}
 	argsHash, err := confirmationArgsHash(args)
 	if err != nil {
@@ -545,13 +550,19 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 		}
 	}
 	previewArgs := withoutKeys(args, "confirmation_token", "dry_run")
+	// An explicit dry run never executes, however the request is put
+	// together: it is handled before an elicitation response or request
+	// state (from an earlier prompt) could be redeemed.
+	if explicitDryRun {
+		out, err := r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, nil, legacyConfirm, true)
+		if err == nil && tokenSent {
+			out = withDryRunTokenNote(out)
+		}
+		return out, err
+	}
 	if sink != nil && (sink.e.HasResponse || sink.e.RequestState != "") {
 		return r.completeElicit(ctx, name, tool, previewArgs, argsHash, planHash, plan, sink)
 	}
-	if explicitDryRun {
-		return r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, nil, legacyConfirm, true)
-	}
-	_, tokenSent := args["confirmation_token"]
 
 	// --require-human-confirm: never issue a token and never redeem one.
 	// A supplied token is ignored. Form-capable clients get a prompt;
@@ -596,6 +607,26 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 		return r.startElicit(ctx, name, tool, previewArgs, argsHash, planHash, plan, sink, legacyConfirm, "")
 	}
 	return r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, nil, legacyConfirm, false)
+}
+
+// dryRunTokenNote explains that a confirmation_token sent together with
+// dry_run=true was ignored: it was neither checked nor consumed.
+const dryRunTokenNote = "the supplied confirmation_token was not used because dry_run was set: it was neither checked nor consumed, " +
+	"and nothing was executed. A token that is still valid can be redeemed later by repeating the call without dry_run"
+
+// withDryRunTokenNote adds dryRunTokenNote to a dry-run reply. A JSON object
+// gets a confirmation_token_note key; any other reply gets the note appended.
+func withDryRunTokenNote(out string) string {
+	dec := json.NewDecoder(strings.NewReader(out))
+	dec.UseNumber()
+	var obj map[string]interface{}
+	if err := dec.Decode(&obj); err == nil && obj != nil && !dec.More() {
+		obj["confirmation_token_note"] = dryRunTokenNote
+		if body, err := marshalJSON(obj); err == nil {
+			return body
+		}
+	}
+	return out + "\n\nNote: " + dryRunTokenNote + "."
 }
 
 // confirmationRequired runs the tool's dry-run preview and returns it with a

@@ -66,11 +66,9 @@ var (
 		"avail_threshold", "comment", "serial", "naa", "insecure_tpc", "xen", "rpm",
 		"ro", "enabled", "vendor", "locked",
 	}
-	iscsiExtentQuerySelect = []interface{}{
-		"id", "name", "type", "disk", "path", "filesize", "blocksize", "pblocksize",
-		"avail_threshold", "comment", "serial", "naa", "insecure_tpc", "xen", "rpm",
-		"ro", "enabled", "vendor", "locked",
-	}
+	// The select sent to iscsi.extent.query is built from the allow-list,
+	// so the two cannot drift apart.
+	iscsiExtentQuerySelect = stringsToInterfaces(iscsiExtentFields)
 
 	// Alert "key" is omitted: it is a non-secret dedup id, but the
 	// redaction backstop would mask any bare field named key. uuid is
@@ -261,6 +259,16 @@ func simplifyAvailableVersion(item map[string]interface{}) map[string]interface{
 	out := pickAllowed(item, updateVersionFields)
 	if v, ok := out["version"]; ok {
 		out["version"] = pickAllowedMap(v, updateVersionInfoFields)
+	}
+	return out
+}
+
+// stringsToInterfaces converts a field list to the []interface{} form a
+// query "select" option takes.
+func stringsToInterfaces(fields []string) []interface{} {
+	out := make([]interface{}, len(fields))
+	for i, f := range fields {
+		out[i] = f
 	}
 	return out
 }

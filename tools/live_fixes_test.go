@@ -651,6 +651,17 @@ func TestQueryISCSIExtents(t *testing.T) {
 	if len(filters) != 3 {
 		t.Errorf("expected 3 filters, got %v", filters)
 	}
+	// The select sent to TrueNAS is exactly the output allow-list.
+	opts, _ := p[1].(map[string]interface{})
+	sel, _ := opts["select"].([]interface{})
+	if len(sel) != len(iscsiExtentFields) {
+		t.Fatalf("select = %v, want the %d allow-listed fields %v", opts["select"], len(iscsiExtentFields), iscsiExtentFields)
+	}
+	for i, f := range iscsiExtentFields {
+		if sel[i] != f {
+			t.Errorf("select[%d] = %v, want %q", i, sel[i], f)
+		}
+	}
 
 	// Invalid type rejected by schema validation.
 	if _, err := r.CallTool(context.Background(), "query_iscsi_extents", map[string]interface{}{"type": "INVALID"}); err == nil {

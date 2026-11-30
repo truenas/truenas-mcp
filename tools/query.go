@@ -38,8 +38,9 @@ func (r *Registry) registerQueryTools() {
 					},
 					"offset": map[string]interface{}{
 						"type":        "integer",
-						"description": "Optional: Number of matching datasets to skip for pagination (default: 0)",
+						"description": "Optional: Number of matching datasets to skip for pagination (default: 0, maximum: 2147483647)",
 						"minimum":     0,
+						"maximum":     maxQueryOffset,
 					},
 					"order_by": map[string]interface{}{
 						"type":        "string",
@@ -79,8 +80,9 @@ func (r *Registry) registerQueryTools() {
 					},
 					"offset": map[string]interface{}{
 						"type":        "integer",
-						"description": "Optional: Number of matching snapshots to skip for pagination (default: 0)",
+						"description": "Optional: Number of matching snapshots to skip for pagination (default: 0, maximum: 2147483647)",
 						"minimum":     0,
+						"maximum":     maxQueryOffset,
 					},
 					"order_by": map[string]interface{}{
 						"type":        "string",
@@ -166,15 +168,25 @@ func queryLimit(args map[string]interface{}) (limit int, capped bool) {
 	return int(l), false
 }
 
-func queryOffset(args map[string]interface{}) int {
-	o, ok := args["offset"].(float64)
-	if !ok || !(o >= 0) {
-		return 0
+// maxQueryOffset is the largest offset query_datasets and query_snapshots
+// accept. The input schema declares it as the maximum, so a larger offset
+// is rejected by argument validation instead of being clamped and echoed
+// back as a different value.
+const maxQueryOffset = math.MaxInt32
+
+// queryOffset returns the offset argument (0 when omitted). Argument
+// validation rejects negative, fractional and too-large values first; this
+// check repeats that for direct handler calls rather than clamping.
+func queryOffset(args map[string]interface{}) (int, error) {
+	v, present := args["offset"]
+	if !present || v == nil {
+		return 0, nil
 	}
-	if o > float64(math.MaxInt32) {
-		return math.MaxInt32
+	o, ok := v.(float64)
+	if !ok || !(o >= 0) || o > maxQueryOffset || o != float64(int64(o)) {
+		return 0, fmt.Errorf("offset must be an integer between 0 and %d", maxQueryOffset)
 	}
-	return int(o)
+	return int(o), nil
 }
 
 // fitQueryResponse marshals the query response built from items, trimming
@@ -227,6 +239,13 @@ func queryCount(ctx context.Context, client *truenas.Client, method string, filt
 	return int(n), true
 }
 
+// The middleware applies each order_by key as its own stable sort, in list
+// order, so the last key is the primary order and earlier keys break ties.
+// Each order therefore starts with the unique "name" key: rows that tie on
+// the primary key (many datasets share a used value, many snapshots share a
+// name across datasets) keep the same order between pages, so offset
+// paging is stable.
+
 func datasetServerOrder(orderBy string) []string {
 	// On 25.10 and 27.0, used and available are flattened to the top
 	// level of each pool.dataset.query row. There is no properties
@@ -235,25 +254,25 @@ func datasetServerOrder(orderBy string) []string {
 	// properties.creation.parsed; see snapshotServerOrder.
 	switch orderBy {
 	case "available":
-		return []string{"-available.parsed"}
+		return []string{"name", "-available.parsed"}
 	case "name":
 		return []string{"name"}
 	default:
-		return []string{"-used.parsed"}
+		return []string{"name", "-used.parsed"}
 	}
 }
 
 func snapshotServerOrder(orderBy string) []string {
 	switch orderBy {
 	case "dataset":
-		return []string{"dataset"}
+		return []string{"name", "dataset"}
 	case "created":
 		// createtxg is a string and is not zero-padded, so lexical
 		// -createtxg mis-orders values such as "9" and "10". Creation
 		// time lives under properties.creation.parsed as a number.
-		return []string{"-properties.creation.parsed"}
+		return []string{"name", "-properties.creation.parsed"}
 	default:
-		return []string{"-snapshot_name"}
+		return []string{"name", "-snapshot_name"}
 	}
 }
 
@@ -319,7 +338,10 @@ func handleQueryDatasets(ctx context.Context, client *truenas.Client, args map[s
 		orderBy = order
 	}
 	limit, capped := queryLimit(args)
-	offset := queryOffset(args)
+	offset, err := queryOffset(args)
+	if err != nil {
+		return "", err
+	}
 	encryptedOnly, _ := args["encrypted_only"].(bool)
 
 	heavyFilters := filters
@@ -615,7 +637,10 @@ func handleQuerySnapshots(ctx context.Context, client *truenas.Client, args map[
 		orderBy = order
 	}
 	limit, capped := queryLimit(args)
-	offset := queryOffset(args)
+	offset, err := queryOffset(args)
+	if err != nil {
+		return "", err
+	}
 
 	var (
 		simplified     []map[string]interface{}
@@ -939,58 +964,51 @@ func parseSnapshotDate(name string) string {
 	return "" // No date found
 }
 
-// sortSnapshots sorts a slice of simplified snapshots by the specified field
+// sortSnapshots sorts a slice of simplified snapshots by the specified
+// field. Ties are broken by the full snapshot name (dataset@snapshot),
+// ascending, the same tie-breaker snapshotServerOrder sends, so the order is
+// deterministic.
 func sortSnapshots(snapshots []map[string]interface{}, orderBy string) {
-	sort.Slice(snapshots, func(i, j int) bool {
+	fullName := func(snap map[string]interface{}) string {
+		ds, _ := snap["dataset"].(string)
+		name, _ := snap["snapshot_name"].(string)
+		return ds + "@" + name
+	}
+	sort.SliceStable(snapshots, func(i, j int) bool {
+		si, sj := snapshots[i], snapshots[j]
 		switch orderBy {
-		case "name":
-			// Sort by snapshot_name descending (newest automatic snapshots first)
-			iName, iOk := snapshots[i]["snapshot_name"].(string)
-			jName, jOk := snapshots[j]["snapshot_name"].(string)
-			if iOk && jOk {
-				return iName > jName // Descending
-			}
-			return false
 		case "dataset":
-			// Sort by dataset path alphabetically ascending
-			iDataset, iOk := snapshots[i]["dataset"].(string)
-			jDataset, jOk := snapshots[j]["dataset"].(string)
-			if iOk && jOk {
+			// Dataset path ascending.
+			iDataset, _ := si["dataset"].(string)
+			jDataset, _ := sj["dataset"].(string)
+			if iDataset != jDataset {
 				return iDataset < jDataset
 			}
-			return false
 		case "created":
 			// Newest first: creation property timestamp, then the date
-			// parsed from the name, then the name. Snapshots with a
-			// timestamp sort before those without.
-			iTS, iTSOk := snapshots[i]["created_timestamp"].(int64)
-			jTS, jTSOk := snapshots[j]["created_timestamp"].(int64)
+			// parsed from the name. Snapshots with a timestamp sort
+			// before those without.
+			iTS, iTSOk := si["created_timestamp"].(int64)
+			jTS, jTSOk := sj["created_timestamp"].(int64)
 			if iTSOk && jTSOk && iTS != jTS {
 				return iTS > jTS
 			}
 			if iTSOk != jTSOk {
 				return iTSOk
 			}
-			iCreated, iOk := snapshots[i]["created_date"].(string)
-			jCreated, jOk := snapshots[j]["created_date"].(string)
-			if iOk && jOk {
+			iCreated, _ := si["created_date"].(string)
+			jCreated, _ := sj["created_date"].(string)
+			if iCreated != jCreated {
 				return iCreated > jCreated
 			}
-			// Fallback to name comparison
-			iName, iOk := snapshots[i]["snapshot_name"].(string)
-			jName, jOk := snapshots[j]["snapshot_name"].(string)
-			if iOk && jOk {
-				return iName > jName
-			}
-			return false
 		default:
-			// Default to name descending
-			iName, iOk := snapshots[i]["snapshot_name"].(string)
-			jName, jOk := snapshots[j]["snapshot_name"].(string)
-			if iOk && jOk {
+			// Snapshot name descending (newest automatic snapshots first).
+			iName, _ := si["snapshot_name"].(string)
+			jName, _ := sj["snapshot_name"].(string)
+			if iName != jName {
 				return iName > jName
 			}
-			return false
 		}
+		return fullName(si) < fullName(sj)
 	})
 }

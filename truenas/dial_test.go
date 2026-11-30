@@ -141,3 +141,54 @@ func TestConnectUnreachableHostWording(t *testing.T) {
 		})
 	}
 }
+
+// When the caller's own deadline is shorter than dialTimeout, the timeout
+// error names that deadline instead of dialTimeout.
+func TestConnectTimeoutNamesCallerDeadline(t *testing.T) {
+	clearProxyEnv(t)
+	origTimeout := dialTimeout
+	origDial := wsDial
+	dialTimeout = 10 * time.Second
+	t.Cleanup(func() {
+		dialTimeout = origTimeout
+		wsDial = origDial
+	})
+	wsDial = func(ctx context.Context, _ *websocket.Dialer, _ string) (*websocket.Conn, *http.Response, error) {
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+
+	for _, proxy := range []string{"none", "http://proxy.invalid:3128"} {
+		t.Run(proxy, func(t *testing.T) {
+			c, err := NewClientWithOptions("192.0.2.1", testAPIKey, &tls.Config{}, Options{APIUser: testAPIUser, Proxy: proxy})
+			if err != nil {
+				t.Fatalf("NewClientWithOptions: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			c.connMu.Lock()
+			err = c.connect(ctx)
+			c.connMu.Unlock()
+			if err == nil {
+				t.Fatal("connect succeeded against a stalled dial")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "cannot reach host") || !strings.Contains(msg, "the caller's deadline") {
+				t.Errorf("error = %q, want it to name the caller's deadline", msg)
+			}
+			if strings.Contains(msg, "after 10s") {
+				t.Errorf("error = %q names dialTimeout (10s), not the shorter caller deadline", msg)
+			}
+		})
+	}
+
+	// Without a caller deadline the error names dialTimeout itself.
+	if got := effectiveDialTimeoutText(context.Background(), 10*time.Second); got != "10s" {
+		t.Errorf("effectiveDialTimeoutText without deadline = %q, want 10s", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if got := effectiveDialTimeoutText(ctx, 10*time.Second); got != "10s" {
+		t.Errorf("effectiveDialTimeoutText with a longer deadline = %q, want 10s", got)
+	}
+}

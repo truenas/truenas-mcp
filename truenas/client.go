@@ -402,6 +402,21 @@ func isDialTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+// effectiveDialTimeoutText describes the limit that bounds a connection
+// attempt: limit, or the caller's own deadline when that comes first, so a
+// timeout error names the limit that actually applied.
+func effectiveDialTimeoutText(ctx context.Context, limit time.Duration) string {
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem < limit {
+			if rem < 0 {
+				rem = 0
+			}
+			return fmt.Sprintf("%s, the caller's deadline", rem.Round(time.Millisecond))
+		}
+	}
+	return limit.String()
+}
+
 func isUnreachableDialError(err error) bool {
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
@@ -423,6 +438,7 @@ func (c *Client) connect(ctx context.Context) error {
 		return err
 	}
 
+	timeoutText := effectiveDialTimeoutText(ctx, dialTimeout)
 	dialCtx, cancelDial := context.WithTimeout(ctx, dialTimeout)
 	defer cancelDial()
 
@@ -466,10 +482,10 @@ func (c *Client) connect(ctx context.Context) error {
 			if reason, ok := socksReplyFailure(err); ok {
 				err = socksReplyError(proxy, u, reason)
 			} else if isDialTimeout(err) || (dialCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil) {
-				err = fmt.Errorf("cannot reach host %s%s (timed out after %s): %w", u.Host, via, dialTimeout, err)
+				err = fmt.Errorf("cannot reach host %s%s (timed out after %s): %w", u.Host, via, timeoutText, err)
 			}
 		} else if isDialTimeout(err) || (dialCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil) {
-			err = fmt.Errorf("cannot reach host %s (timed out after %s): %w", u.Host, dialTimeout, err)
+			err = fmt.Errorf("cannot reach host %s (timed out after %s): %w", u.Host, timeoutText, err)
 		} else if isUnreachableDialError(err) {
 			err = fmt.Errorf("cannot reach host %s: %w", u.Host, err)
 		}

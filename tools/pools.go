@@ -18,7 +18,7 @@ func (r *Registry) registerPoolTools() {
 	r.tools["query_pools"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "query_pools",
-			Description: "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. Per-pool capacity_level ('healthy', 'warning' >= 70%, or 'critical' >= 85%; the same levels and thresholds as get_pool_capacity_details capacity_level) uses the higher of reservation-aware usable utilization and raw utilization (falling back to raw when usable capacity cannot be read), with capacity_warning_basis recording which basis was used. capacity_level and capacity_warning_basis are omitted when neither usable nor raw utilization can be determined. truenas_warning carries the TrueNAS-reported warning flag on its own and is omitted when TrueNAS does not report one, while warning combines both: it is passed through as TrueNAS sent it (missing if TrueNAS sent no flag) rather than defaulted to false, and is only overridden to true when capacity_level is warning/critical. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
+			Description: "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. Per-pool capacity_level ('healthy', 'warning' >= 70%, or 'critical' >= 85%; the same levels and thresholds as get_pool_capacity_details capacity_level) uses the higher of reservation-aware usable utilization and raw utilization (falling back to raw when usable capacity cannot be read), with capacity_level_basis recording which basis was used. capacity_level and capacity_level_basis are omitted when neither usable nor raw utilization can be determined. truenas_warning carries the TrueNAS-reported warning flag on its own and is omitted when TrueNAS does not report one, while warning combines both: it is passed through as TrueNAS sent it (missing if TrueNAS sent no flag) rather than defaulted to false, and is only overridden to true when capacity_level is warning/critical. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -238,7 +238,7 @@ func handleQueryPools(ctx context.Context, client *truenas.Client, args map[stri
 		if pct, basis, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
 			level := poolCapacityLevel(pct)
 			out["capacity_level"] = level
-			out["capacity_warning_basis"] = basis
+			out["capacity_level_basis"] = basis
 			if level != "healthy" {
 				out["warning"] = true
 			}
