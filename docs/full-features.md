@@ -16,7 +16,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
 - **get_ui_certificate** - Get the active TrueNAS web UI TLS certificate metadata and its SHA-256 fingerprint in canonical `SHA256:AA:BB:...` format (matching `truenas-mcp setup` and `TRUENAS_TLS_PIN`)
   - Read-only; parses the certificate PEM from `system.general.config` (or `certificate.query`, selecting only `id`, `name` and `certificate`) and returns the fingerprint, subject, SANs, issuer and validity, never private keys or raw PEM
   - Compare the fingerprint out-of-band (TrueNAS web UI `Credentials > Certificates` or `openssl s_client`) to verify a trust-on-first-use pin
-- **system_health** - Check system health including alerts, active jobs, and capacity warnings
+- **system_health** - Check system health including alerts, active jobs, and capacity warnings (pool capacity warnings use the higher of reservation-aware usable utilization and raw allocation and report `capacity_warning_basis` per pool, plus `pool_capacity_note` when usable capacity could not be read and it fell back to raw)
   - `alerts` lists only active (not dismissed) alerts. `alert_count` counts them; `critical_alert_count` counts active CRITICAL/ALERT/EMERGENCY alerts and `dismissed_alert_count` dismissed ones, which are not listed (use `list_alerts` with `dismissed: true` or `include_dismissed: true` to see them)
   - The memory warning is based on memory used excluding the ZFS ARC (latest complete available sample minus the latest ARC size) when the ARC size is known; otherwise it says the figure may include the ARC. If the ARC size was used but its age could not be checked (no timestamp in the reporting data), `arc_freshness_note` says so, as in `analyze_capacity`
   - Alert datetimes are ISO-8601 UTC strings, as in `list_alerts`
@@ -26,7 +26,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - `time_started` and `time_finished` are ISO-8601 UTC strings (same rules as `system_info`)
 
 ### Storage Management
-- **query_pools** - Query storage pools with status, health, raw capacity (`raw_size`/`raw_allocated`/`raw_free`, ZFS pool-level figures including RAIDZ parity), usable capacity (`usable_size`/`usable_used`/`usable_free` from the root dataset's `used + available`), and a `capacity_note`. `warning` is also set when reservation-aware usable utilization (or raw fallback) reaches 70%
+- **query_pools** - Query storage pools with status, health, raw capacity (`raw_size`/`raw_allocated`/`raw_free`, ZFS pool-level figures including RAIDZ parity), usable capacity (`usable_size`/`usable_used`/`usable_free` from the root dataset's `used + available`), and a `capacity_note`. `warning` is also set when the higher of reservation-aware usable utilization and raw utilization (or raw fallback) reaches 70%, with `capacity_warning_basis` recording the basis used
   - Returns the same pool records as main, including topology, with `size`, `allocated`, and `free` as integers
 - **create_pool** - Create a new ZFS storage pool from selected disks (**destructive**)
   - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the pool name, topology, `allow_wipe_exported_pool_disks`, and each selected disk's identity, size and pool/exported state
@@ -311,7 +311,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - Overall recommendations based on all metrics
 
 ### Storage Capacity
-- **get_pool_capacity_details** - Detailed pool and dataset capacity information, including labeled raw pool-level capacity (`raw_size`/`raw_allocated`/`raw_free`), root-dataset usable capacity (`usable_size`/`usable_used`/`usable_free`, `usable_utilization_pct`), and a `capacity_note`. `total_bytes`/`used_bytes`/`available_bytes` and `utilization_pct` stay on the raw pool basis, while the 70/85% `capacity_warning` uses reservation-aware `usable_utilization_pct` when available (falling back to raw)
+- **get_pool_capacity_details** - Detailed pool and dataset capacity information, including labeled raw pool-level capacity (`raw_size`/`raw_allocated`/`raw_free`/`raw_utilization_pct`), root-dataset usable capacity (`usable_size`/`usable_used`/`usable_free`/`usable_utilization_pct`), and a `capacity_note`. Legacy fields `total_bytes`/`used_bytes`/`available_bytes` and `utilization_pct` stay on the raw pool basis (labeled with `legacy_fields_basis: "raw"` and called out in `capacity_note`), while the 70/85% `capacity_warning` uses the higher of `usable_utilization_pct` and `raw_utilization_pct` (falling back to raw when usable cannot be read) and reports the basis in `capacity_warning_basis`
   - Current pool capacity (total, used, available bytes)
   - Utilization percentages for each pool
   - Optional `pool_name` is an exact pool match (`tank` does not include `tank2`)

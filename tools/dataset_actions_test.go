@@ -31,12 +31,16 @@ type datasetFakeState struct {
 	attachmentsErr bool
 	smbShares      []map[string]interface{}
 	smbErr         bool
+	smbNull        bool
 	nfsShares      []map[string]interface{}
 	nfsErr         bool
+	nfsNull        bool
 	snapTasks      []map[string]interface{}
 	snapTasksErr   bool
+	snapTasksNull  bool
 	replTasks      []map[string]interface{}
 	replTasksErr   bool
+	replTasksNull  bool
 }
 
 func defaultDatasetFakeState() *datasetFakeState {
@@ -178,20 +182,32 @@ func (st *datasetFakeState) buildRegistry(t *testing.T) (*Registry, *fakeMiddlew
 			if st.smbErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "smb lookup failed"}, true
 			}
+			if st.smbNull {
+				return nil, nil, true
+			}
 			return toIfaceSlice(st.smbShares), nil, true
 		case "sharing.nfs.query":
 			if st.nfsErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "nfs lookup failed"}, true
+			}
+			if st.nfsNull {
+				return nil, nil, true
 			}
 			return toIfaceSlice(st.nfsShares), nil, true
 		case "pool.snapshottask.query":
 			if st.snapTasksErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "snapshottask lookup failed"}, true
 			}
+			if st.snapTasksNull {
+				return nil, nil, true
+			}
 			return toIfaceSlice(st.snapTasks), nil, true
 		case "replication.query":
 			if st.replTasksErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "replication lookup failed"}, true
+			}
+			if st.replTasksNull {
+				return nil, nil, true
 			}
 			return toIfaceSlice(st.replTasks), nil, true
 		case "pool.dataset.delete":
@@ -1087,6 +1103,107 @@ func TestDeleteDatasetRefusesDisabledSharesAndTasks(t *testing.T) {
 				st.replTasksErr = true
 			},
 			wantSubs: []string{"replication lookup failed"},
+		},
+		{
+			name:   "disabled LOCAL push replication task targeting dataset",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.replTasks = []map[string]interface{}{
+					{
+						"id": 43.0, "name": "local-copy", "enabled": false,
+						"direction": "PUSH", "transport": "LOCAL",
+						"source_datasets": []interface{}{"tank/other"},
+						"target_dataset":  "tank/data",
+					},
+				}
+			},
+			wantSubs: []string{"disabled", `replication task "local-copy"`, "id 43", "tank/data"},
+		},
+		{
+			name:   "disabled LOCAL pull replication task sourcing dataset",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.replTasks = []map[string]interface{}{
+					{
+						"id": 44.0, "name": "local-pull", "enabled": false,
+						"direction": "PULL", "transport": "LOCAL",
+						"source_datasets": []interface{}{"tank/data"},
+						"target_dataset":  "tank/backup",
+					},
+				}
+			},
+			wantSubs: []string{"disabled", `replication task "local-pull"`, "id 44", "tank/data"},
+		},
+		{
+			name:      "disabled LOCAL replication task on child dataset refuses recursive delete",
+			target:    "tank/data",
+			recursive: true,
+			setup: func(st *datasetFakeState) {
+				st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 2048.0}
+				st.datasets = append(st.datasets, map[string]interface{}{
+					"id": "tank/data/child", "name": "tank/data/child", "type": "FILESYSTEM",
+					"mountpoint": "/mnt/tank/data/child", "used": map[string]interface{}{"parsed": 2048.0},
+					"usedbychildren": map[string]interface{}{"parsed": 0.0},
+				})
+				st.replTasks = []map[string]interface{}{
+					{
+						"id": 45.0, "name": "local-child", "enabled": false,
+						"direction": "PUSH", "transport": "LOCAL",
+						"source_datasets": []interface{}{"tank/other"},
+						"target_dataset":  "tank/data/child",
+					},
+				}
+			},
+			wantSubs: []string{"disabled", `replication task "local-child"`, "id 45", "tank/data/child"},
+		},
+		{
+			name:      "disabled periodic snapshot task on child dataset refuses recursive delete",
+			target:    "tank/data",
+			recursive: true,
+			setup: func(st *datasetFakeState) {
+				st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 2048.0}
+				st.datasets = append(st.datasets, map[string]interface{}{
+					"id": "tank/data/child", "name": "tank/data/child", "type": "FILESYSTEM",
+					"mountpoint": "/mnt/tank/data/child", "used": map[string]interface{}{"parsed": 2048.0},
+					"usedbychildren": map[string]interface{}{"parsed": 0.0},
+				})
+				st.snapTasks = []map[string]interface{}{
+					{"id": 31.0, "dataset": "tank/data/child", "naming_schema": "auto-%Y-%m-%d", "enabled": false},
+				}
+			},
+			wantSubs: []string{"disabled", "periodic snapshot task id 31", "tank/data/child"},
+		},
+		{
+			name:   "null SMB share query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.smbNull = true
+			},
+			wantSubs: []string{"unexpected sharing.smb.query result"},
+		},
+		{
+			name:   "null NFS share query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.nfsNull = true
+			},
+			wantSubs: []string{"unexpected sharing.nfs.query result"},
+		},
+		{
+			name:   "null snapshot task query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.snapTasksNull = true
+			},
+			wantSubs: []string{"unexpected pool.snapshottask.query result"},
+		},
+		{
+			name:   "null replication query result fails closed",
+			target: "tank/data",
+			setup: func(st *datasetFakeState) {
+				st.replTasksNull = true
+			},
+			wantSubs: []string{"unexpected replication.query result"},
 		},
 	}
 
