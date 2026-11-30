@@ -620,11 +620,49 @@ func TestDeleteSMBShareConfirmFlow(t *testing.T) {
 	if _, ok := f.smb[1]; ok {
 		t.Error("share still exists")
 	}
-	for _, m := range []string{"filesystem.stat", "pool.dataset.delete", "filesystem.setacl"} {
+	for _, m := range []string{"pool.dataset.delete", "filesystem.setacl"} {
 		if n := len(fake.called(m)); n != 0 {
 			t.Errorf("delete sent %s", m)
 		}
 	}
+}
+
+func TestDeleteSMBShareMissingAndUnknownPath(t *testing.T) {
+	t.Run("missing path does not claim files are kept", func(t *testing.T) {
+		f := newShareFake()
+		r, fake := f.registry(t)
+		// Share 12 points to /mnt/tank/shares/media, which is not in f.stat (ENOENT).
+		preview, out := confirmAndRun(t, r, fake, "delete_smb_share", "sharing.smb.delete", map[string]interface{}{"share_id": 12.0})
+		body := previewBody(t, preview)
+		for _, bad := range []string{"are kept", "files are kept", "create_smb_share"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("missing-path preview still contains %q:\n%s", bad, body)
+			}
+		}
+		assertContainsAll(t, "preview", body, "no longer exists", `"path_exists":false`)
+		resp := decodeObj(t, out)
+		msg, _ := resp["message"].(string)
+		if strings.Contains(msg, "are kept") || !strings.Contains(msg, "no longer exists") {
+			t.Errorf("missing-path result message = %q", msg)
+		}
+	})
+
+	t.Run("stat error still allows delete without claiming files are kept", func(t *testing.T) {
+		f := newShareFake()
+		f.fail["filesystem.stat"] = "[EACCES] permission denied"
+		r, fake := f.registry(t)
+		preview, out := confirmAndRun(t, r, fake, "delete_smb_share", "sharing.smb.delete", map[string]interface{}{"share_id": 1.0})
+		body := previewBody(t, preview)
+		if strings.Contains(body, "are kept") {
+			t.Errorf("unknown-path preview still says files are kept:\n%s", body)
+		}
+		assertContainsAll(t, "preview", body, "no filesystem data is deleted", "could not verify")
+		resp := decodeObj(t, out)
+		msg, _ := resp["message"].(string)
+		if strings.Contains(msg, "are kept") || !strings.Contains(msg, "no filesystem data was deleted") {
+			t.Errorf("unknown-path result message = %q", msg)
+		}
+	})
 }
 
 func TestDeleteSMBShareRefusals(t *testing.T) {
@@ -756,6 +794,44 @@ func TestDeleteNFSShareConfirmFlow(t *testing.T) {
 	if resp := decodeObj(t, out); resp["deleted"] != true || resp["data_deleted"] != false || resp["note"] != nil {
 		t.Errorf("response = %v", resp)
 	}
+}
+
+func TestDeleteNFSShareMissingAndUnknownPath(t *testing.T) {
+	t.Run("missing path does not claim files are kept", func(t *testing.T) {
+		f := newShareFake()
+		delete(f.stat, "/mnt/tank/shares/data")
+		r, fake := f.registry(t)
+		preview, out := confirmAndRun(t, r, fake, "delete_nfs_share", "sharing.nfs.delete", map[string]interface{}{"share_id": 1.0})
+		body := previewBody(t, preview)
+		for _, bad := range []string{"are kept", "files are kept", "create_nfs_share"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("missing-path preview still contains %q:\n%s", bad, body)
+			}
+		}
+		assertContainsAll(t, "preview", body, "no longer exists", `"path_exists":false`)
+		resp := decodeObj(t, out)
+		msg, _ := resp["message"].(string)
+		if strings.Contains(msg, "are kept") || !strings.Contains(msg, "no longer exists") {
+			t.Errorf("missing-path result message = %q", msg)
+		}
+	})
+
+	t.Run("stat error still allows delete without claiming files are kept", func(t *testing.T) {
+		f := newShareFake()
+		f.fail["filesystem.stat"] = "[EACCES] permission denied"
+		r, fake := f.registry(t)
+		preview, out := confirmAndRun(t, r, fake, "delete_nfs_share", "sharing.nfs.delete", map[string]interface{}{"share_id": 1.0})
+		body := previewBody(t, preview)
+		if strings.Contains(body, "are kept") {
+			t.Errorf("unknown-path preview still says files are kept:\n%s", body)
+		}
+		assertContainsAll(t, "preview", body, "no filesystem data is deleted", "could not verify")
+		resp := decodeObj(t, out)
+		msg, _ := resp["message"].(string)
+		if strings.Contains(msg, "are kept") || !strings.Contains(msg, "no filesystem data was deleted") {
+			t.Errorf("unknown-path result message = %q", msg)
+		}
+	})
 }
 
 func TestDeleteNFSShareRefusalsAndBinding(t *testing.T) {

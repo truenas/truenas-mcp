@@ -364,7 +364,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
 - **delete_smb_share** - Delete one SMB share (**destructive**)
   - **Requires a `confirmation_token`** to execute; the token is bound to the share's current settings
   - Input: `share_id` or `share_name`
-  - Removes only the share configuration; the directory and its files are kept. The preview shows the share's settings and warns that connected clients are disconnected and lose access. Refused for the same shares as `update_smb_share`
+  - Removes only the share configuration; no filesystem data is deleted (when the directory still exists, the preview and result note that its files are kept; when the path no longer exists, they say so instead). The preview shows the share's settings and warns that connected clients are disconnected and lose access. Refused for the same shares as `update_smb_share`
 - **set_share_acl** - Replace the share-level ACL of one SMB share (**destructive**)
   - **Requires a `confirmation_token`** to execute; the token is bound to the share and its current share ACL, so an ACL changed after the preview is refused
   - Input: `share_id` or `share_name`, `entries` (each `who_type` `everyone`, `user`, `group` or `sid`, `who`, `perm` `FULL`, `CHANGE` or `READ`, `type` `ALLOWED` or `DENIED`), `allow_no_full_control`
@@ -390,7 +390,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
 - **delete_nfs_share** - Delete one NFS share (**destructive**)
   - **Requires a `confirmation_token`** to execute; the token is bound to the share's current settings
   - Input: `share_id`
-  - Removes only the export; the directory and its files are kept. The preview warns that clients with the export mounted lose access. Refused for the same shares as `update_nfs_share`
+  - Removes only the export; no filesystem data is deleted (when the directory still exists, the preview and result note that its files are kept; when the path no longer exists, they say so instead). The preview warns that clients with the export mounted lose access. Refused for the same shares as `update_nfs_share`
 - The global SMB and NFS service settings are not changed by any of these tools
 - A share (SMB or NFS) can be pointed at any ordinary dataset folder below `/mnt/<pool>`, including other users' or teams' data; ownership is not checked
 - On a TrueNAS version other than 25.10.x, or when the version cannot be read, the preview of each share tool warns that the option shapes were only checked against 25.10
