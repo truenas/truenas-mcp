@@ -239,12 +239,27 @@ func queryCount(ctx context.Context, client *truenas.Client, method string, filt
 	return int(n), true
 }
 
-// The middleware applies each order_by key as its own stable sort, in list
-// order, so the last key is the primary order and earlier keys break ties.
-// Each order therefore starts with the unique "name" key: rows that tie on
-// the primary key (many datasets share a used value, many snapshots share a
+// serverOrderWithTieBreak returns the order_by list for primary with
+// "name" (unique for datasets and snapshots) as the tie-breaker. The
+// middleware has had two ordering rules:
+//
+//   - 25.10 and 27.0 (do_order in middlewared/utils/filter_list.py) apply
+//     each key as its own stable sort in list order, so the LAST key is
+//     the primary order;
+//   - newer middleware (truenas_pyfilter apply_order) makes the FIRST key
+//     the primary order and uses later keys only to break ties.
+//
+// [primary, "name", primary] is correct under both: with successive sorts
+// the final primary pass wins and the earlier name pass breaks its ties,
+// and with first-key-primary the first primary wins and name breaks its
+// ties (the repeated primary is then a no-op). Rows that tie on the
+// primary key (many datasets share a used value, many snapshots share a
 // name across datasets) keep the same order between pages, so offset
-// paging is stable.
+// paging is stable. Sending only ["name", primary] or [primary, "name"]
+// would page by name under one of the two rules.
+func serverOrderWithTieBreak(primary string) []string {
+	return []string{primary, "name", primary}
+}
 
 func datasetServerOrder(orderBy string) []string {
 	// On 25.10 and 27.0, used and available are flattened to the top
@@ -254,25 +269,25 @@ func datasetServerOrder(orderBy string) []string {
 	// properties.creation.parsed; see snapshotServerOrder.
 	switch orderBy {
 	case "available":
-		return []string{"name", "-available.parsed"}
+		return serverOrderWithTieBreak("-available.parsed")
 	case "name":
 		return []string{"name"}
 	default:
-		return []string{"name", "-used.parsed"}
+		return serverOrderWithTieBreak("-used.parsed")
 	}
 }
 
 func snapshotServerOrder(orderBy string) []string {
 	switch orderBy {
 	case "dataset":
-		return []string{"name", "dataset"}
+		return serverOrderWithTieBreak("dataset")
 	case "created":
 		// createtxg is a string and is not zero-padded, so lexical
 		// -createtxg mis-orders values such as "9" and "10". Creation
 		// time lives under properties.creation.parsed as a number.
-		return []string{"name", "-properties.creation.parsed"}
+		return serverOrderWithTieBreak("-properties.creation.parsed")
 	default:
-		return []string{"name", "-snapshot_name"}
+		return serverOrderWithTieBreak("-snapshot_name")
 	}
 }
 

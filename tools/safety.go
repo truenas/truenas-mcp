@@ -523,7 +523,7 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 	if explicitDryRun && (r.readOnly || r.requireHumanConfirm || supportsForm) {
 		out, err := tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
 		if err == nil && tokenSent {
-			out = withDryRunTokenNote(out)
+			out = withDryRunTokenNote(out, r.dryRunTokenNoteFor())
 		}
 		return out, err
 	}
@@ -556,7 +556,7 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 	if explicitDryRun {
 		out, err := r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, nil, legacyConfirm, true)
 		if err == nil && tokenSent {
-			out = withDryRunTokenNote(out)
+			out = withDryRunTokenNote(out, r.dryRunTokenNoteFor())
 		}
 		return out, err
 	}
@@ -612,21 +612,45 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 // dryRunTokenNote explains that a confirmation_token sent together with
 // dry_run=true was ignored: it was neither checked nor consumed.
 const dryRunTokenNote = "the supplied confirmation_token was not used because dry_run was set: it was neither checked nor consumed, " +
-	"and nothing was executed. A token that is still valid can be redeemed later by repeating the call without dry_run"
+	"and nothing was executed"
 
-// withDryRunTokenNote adds dryRunTokenNote to a dry-run reply. A JSON object
-// gets a confirmation_token_note key; any other reply gets the note appended.
-func withDryRunTokenNote(out string) string {
+// dryRunTokenRedeemNote is added when tokens can be redeemed.
+const dryRunTokenRedeemNote = ". A token that is still valid can be redeemed later by repeating the call without dry_run"
+
+// dryRunTokenHumanConfirmNote replaces dryRunTokenRedeemNote under
+// --require-human-confirm, where tokens are never redeemed.
+const dryRunTokenHumanConfirmNote = ". Under --require-human-confirm confirmation tokens are never redeemed: " +
+	"the operation runs only after the user approves a prompt in an MCP client that supports form elicitation"
+
+// dryRunTokenReadOnlyNote replaces dryRunTokenRedeemNote under
+// --read-only, where the tool runs only as a dry run.
+const dryRunTokenReadOnlyNote = ". Under --read-only this tool runs only as a dry run, so no confirmation token is redeemed"
+
+// dryRunTokenNoteFor returns the note for this server's mode: only when
+// tokens can actually be redeemed does it say a valid token still works.
+func (r *Registry) dryRunTokenNoteFor() string {
+	if r.readOnly {
+		return dryRunTokenNote + dryRunTokenReadOnlyNote
+	}
+	if r.requireHumanConfirm {
+		return dryRunTokenNote + dryRunTokenHumanConfirmNote
+	}
+	return dryRunTokenNote + dryRunTokenRedeemNote
+}
+
+// withDryRunTokenNote adds note to a dry-run reply. A JSON object gets a
+// confirmation_token_note key; any other reply gets the note appended.
+func withDryRunTokenNote(out, note string) string {
 	dec := json.NewDecoder(strings.NewReader(out))
 	dec.UseNumber()
 	var obj map[string]interface{}
 	if err := dec.Decode(&obj); err == nil && obj != nil && !dec.More() {
-		obj["confirmation_token_note"] = dryRunTokenNote
+		obj["confirmation_token_note"] = note
 		if body, err := marshalJSON(obj); err == nil {
 			return body
 		}
 	}
-	return out + "\n\nNote: " + dryRunTokenNote + "."
+	return out + "\n\nNote: " + note + "."
 }
 
 // confirmationRequired runs the tool's dry-run preview and returns it with a

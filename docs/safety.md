@@ -311,7 +311,10 @@ request is put together: it is handled before any elicitation response or
 request state the call carries, so an accepted reply from an earlier prompt
 is not redeemed by a dry run. A `confirmation_token` sent with
 `"dry_run": true` is neither checked nor consumed, and the reply says so in
-`confirmation_token_note` (appended as text to a non-JSON preview). `dry_run` must
+`confirmation_token_note` (appended as text to a non-JSON preview). The note
+says a still-valid token can be redeemed later only when tokens are
+redeemable; under `--require-human-confirm` it says tokens are never
+redeemed, and under `--read-only` that the tool runs only as a dry run. `dry_run` must
 be a JSON boolean (`true` or `false`); a string such as `"true"` or a number
 is rejected and nothing is executed.
 

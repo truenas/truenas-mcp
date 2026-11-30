@@ -94,6 +94,12 @@ func TestDryRunUnderRequireHumanConfirmIssuesNoToken(t *testing.T) {
 				if hasNote != (tc.token != nil) {
 					t.Errorf("form=%v: confirmation_token_note present=%v, want %v: %s", e.SupportsForm, hasNote, tc.token != nil, out)
 				}
+				if hasNote {
+					note, _ := decode(t, out)["confirmation_token_note"].(string)
+					if strings.Contains(note, "redeemed later") || !strings.Contains(note, "never redeemed") {
+						t.Errorf("form=%v: note under --require-human-confirm = %q; want it to say tokens are never redeemed, not that one can be redeemed later", e.SupportsForm, note)
+					}
+				}
 			}
 			if n := realCalls(seen["stop_app"]); n != 0 {
 				t.Errorf("stop_app ran %d real calls, want 0", n)
@@ -116,7 +122,8 @@ func TestDryRunReportsIgnoredToken(t *testing.T) {
 		}
 		m := decode(t, out)
 		note, _ := m["confirmation_token_note"].(string)
-		if !strings.Contains(note, "not used because dry_run was set") || !strings.Contains(note, "neither checked nor consumed") {
+		if !strings.Contains(note, "not used because dry_run was set") || !strings.Contains(note, "neither checked nor consumed") ||
+			!strings.Contains(note, "redeemed later") {
 			t.Errorf("confirmation_token_note = %q; want it to say the token was not used because of dry_run: %s", note, out)
 		}
 		if m["executed"] != false || replyToken(t, out) == "" {
@@ -139,11 +146,11 @@ func TestDryRunReportsIgnoredToken(t *testing.T) {
 	}
 
 	// A non-JSON preview gets the note appended as text.
-	if got := withDryRunTokenNote("plain preview"); !strings.HasPrefix(got, "plain preview") || !strings.Contains(got, dryRunTokenNote) {
+	if got := withDryRunTokenNote("plain preview", dryRunTokenNote); !strings.HasPrefix(got, "plain preview") || !strings.Contains(got, dryRunTokenNote) {
 		t.Errorf("withDryRunTokenNote(text) = %q", got)
 	}
 	// Numbers in a JSON preview survive unchanged.
-	if got := withDryRunTokenNote(`{"size":12345678901234567}`); !strings.Contains(got, "12345678901234567") {
+	if got := withDryRunTokenNote(`{"size":12345678901234567}`, dryRunTokenNote); !strings.Contains(got, "12345678901234567") {
 		t.Errorf("withDryRunTokenNote changed a large number: %s", got)
 	}
 }
@@ -337,16 +344,24 @@ func TestQueryOffsetAboveMaximumIsRejected(t *testing.T) {
 // order_by starts with the unique name, and the local sort breaks ties by
 // the full snapshot name.
 func TestPagingSortsHaveTieBreaker(t *testing.T) {
-	for _, order := range []string{"used", "available", "name"} {
-		keys := datasetServerOrder(order)
-		if keys[0] != "name" {
-			t.Errorf("datasetServerOrder(%s) = %v, want name first (the tie-breaker)", order, keys)
+	// Exact order_by: [primary, name, primary] keeps the primary key
+	// primary under both middleware ordering rules.
+	for order, want := range map[string]string{
+		"used":      "[-used.parsed name -used.parsed]",
+		"available": "[-available.parsed name -available.parsed]",
+		"name":      "[name]",
+	} {
+		if got := fmt.Sprint(datasetServerOrder(order)); got != want {
+			t.Errorf("datasetServerOrder(%s) = %s, want %s", order, got, want)
 		}
 	}
-	for _, order := range []string{"name", "dataset", "created"} {
-		keys := snapshotServerOrder(order)
-		if len(keys) != 2 || keys[0] != "name" {
-			t.Errorf("snapshotServerOrder(%s) = %v, want [name <primary>]", order, keys)
+	for order, want := range map[string]string{
+		"name":    "[-snapshot_name name -snapshot_name]",
+		"dataset": "[dataset name dataset]",
+		"created": "[-properties.creation.parsed name -properties.creation.parsed]",
+	} {
+		if got := fmt.Sprint(snapshotServerOrder(order)); got != want {
+			t.Errorf("snapshotServerOrder(%s) = %s, want %s", order, got, want)
 		}
 	}
 
@@ -417,5 +432,40 @@ func TestDeleteDatasetPreviewDuplicateDevicePathOnOneVM(t *testing.T) {
 	want := `VM "dup-vm" (id 9, device /dev/zvol/tank/vms/a)`
 	if len(users) != 1 || users[0] != want {
 		t.Errorf("users = %q, want [%q]", users, want)
+	}
+}
+
+// The server-side order_by must keep the primary key primary on middleware
+// that treats the FIRST order_by key as primary (truenas_pyfilter
+// apply_order) as well as on 25.10/27.0, where the last key is primary.
+// The paging and top-N tests run again under the first-key-primary rule.
+func TestServerOrderUnderFirstKeyPrimaryRule(t *testing.T) {
+	fakeOrderFirstKeyPrimary = true
+	t.Cleanup(func() { fakeOrderFirstKeyPrimary = false })
+	for name, fn := range map[string]func(*testing.T){
+		"capacity top-N largest":       TestGetPoolCapacityDetailsTopNIsLargestByUsed,
+		"capacity limited full rows":   TestGetPoolCapacityDetailsLimitsFullRowQuery,
+		"datasets used/available":      TestQueryDatasetsPushesServerLimit,
+		"snapshots created order":      TestQuerySnapshotsCreatedOrderDoesNotUseLexicalCreatetxg,
+		"snapshots paging boundaries":  TestQuerySnapshotsPagingBoundaries,
+		"tie-breaker and stable pages": TestPagingSortsHaveTieBreaker,
+	} {
+		t.Run(name, fn)
+	}
+}
+
+// Under --read-only a dry run with a token says no token is redeemed.
+func TestDryRunTokenNoteUnderReadOnly(t *testing.T) {
+	r, _, _ := clockedRegistry(t)
+	if err := r.SetPolicy(Policy{ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.CallTool(t.Context(), "upgrade_app", map[string]interface{}{"app_name": "plex", "dry_run": true, "confirmation_token": "bogus"})
+	if err != nil {
+		t.Fatalf("read-only dry run: %v", err)
+	}
+	note, _ := decode(t, out)["confirmation_token_note"].(string)
+	if strings.Contains(note, "redeemed later") || !strings.Contains(note, "--read-only") {
+		t.Errorf("note under --read-only = %q", note)
 	}
 }

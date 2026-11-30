@@ -770,11 +770,13 @@ func generateCapacityRecommendations(analysis map[string]interface{}) map[string
 // total and children_count, so the full-row query asks the middleware for
 // only the top defaultQueryLimit rows by used space.
 //
-// order_by is the single key query_datasets uses. The middleware applies
-// order_by keys as separate sorts in list order (do_order in
-// middlewared/utils/filter_list.py), so the last key becomes the primary
-// order: adding "name" would page by name and drop large datasets. The
-// name tie-break is applied client-side by analyzeDatasetCapacity.
+// order_by is datasetServerOrder("used"), the same order query_datasets
+// sends: the primary key, then "name", then the primary key again, which
+// keeps used space primary and name as the tie-breaker under both
+// middleware ordering rules (see datasetServerOrder). Sending only
+// ["name", "-used.parsed"] would page by name, and drop large datasets, on
+// middleware where the first key is primary. analyzeDatasetCapacity
+// applies the same name tie-break client-side.
 func queryPoolDatasetCapacity(ctx context.Context, client *truenas.Client, pool string) ([]map[string]interface{}, int, error) {
 	filters := []interface{}{datasetTypeFilter, []interface{}{"pool", "=", pool}}
 	names, _, err := queryDatasetNames(ctx, client, filters)

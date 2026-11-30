@@ -27,8 +27,9 @@ func TestGetPoolCapacityDetailsLimitsFullRowQuery(t *testing.T) {
 	rows := []interface{}{row("tank", 1e9), row("tank/p", 1e8)}
 	// Insert children in reverse name order. The first `distinct` children
 	// have distinct used values; the rest all tie at 7 and straddle the
-	// limit. order_by is [name -used.parsed]: the middleware sorts by each
-	// key in turn, so used is the primary order and name breaks ties, and
+	// limit. order_by is [-used.parsed name -used.parsed]: used is the
+	// primary order under either middleware ordering rule and name breaks
+	// ties, and
 	// the tied rows that make the page are the lowest names, whatever the
 	// collection order.
 	for i := children - 1; i >= 0; i-- {
@@ -81,8 +82,8 @@ func TestGetPoolCapacityDetailsLimitsFullRowQuery(t *testing.T) {
 			t.Errorf("full-row call %d: limit = %v, want %d; options=%v", i, c.options["limit"], defaultQueryLimit, c.options)
 		}
 		order, _ := c.options["order_by"].([]interface{})
-		if len(order) != 2 || order[0] != "name" || order[1] != "-used.parsed" {
-			t.Errorf("full-row call %d: order_by = %v, want [name -used.parsed]; options=%v", i, c.options["order_by"], c.options)
+		if fmt.Sprint(order) != "[-used.parsed name -used.parsed]" {
+			t.Errorf("full-row call %d: order_by = %v, want [-used.parsed name -used.parsed]; options=%v", i, c.options["order_by"], c.options)
 		}
 	}
 	if heavy != 1 {
