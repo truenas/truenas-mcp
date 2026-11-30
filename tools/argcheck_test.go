@@ -148,14 +148,19 @@ func TestEveryDeclaredArgumentIsAccepted(t *testing.T) {
 			// gate; either way validation must let the key through.
 			args := minimalArgs(tool)
 			args[key] = val
-			if hasParam(tool, "confirmation_token") {
+			if key == "confirmation_token" && !needsConfirmation(name, args) {
+				// confirmation_token on a confirmWhen tool is only accepted
+				// when confirmation is required (covered by 'all' below).
+				continue
+			}
+			if needsConfirmation(name, args) {
 				args = approve(t, r, name, args)
 			}
 			if _, err := r.CallTool(t.Context(), name, args); err != nil {
 				t.Errorf("%s rejected declared key %q: %v", name, key, err)
 			}
 		}
-		if hasParam(tool, "confirmation_token") {
+		if needsConfirmation(name, all) {
 			all = approve(t, r, name, all)
 		}
 		if _, err := r.CallTool(t.Context(), name, all); err != nil {

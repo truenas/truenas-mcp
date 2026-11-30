@@ -7,18 +7,23 @@ import (
 )
 
 type datasetFakeState struct {
-	bootPool  string
-	sysds     map[string]interface{}
-	docker    map[string]interface{}
-	datasets  []map[string]interface{}
-	snapshots []map[string]interface{}
-	vms       []map[string]interface{}
-	vmsErr    bool
-	appCfgErr bool
-	apps      []map[string]interface{}
-	appCfgs   map[string]map[string]interface{}
-	iscsi     []map[string]interface{}
-	nvmet     []map[string]interface{}
+	bootPool   string
+	sysds      map[string]interface{}
+	docker     map[string]interface{}
+	datasets   []map[string]interface{}
+	snapshots  []map[string]interface{}
+	vms        []map[string]interface{}
+	vmsErr     bool
+	appsErr    bool
+	appCfgErr  bool
+	apps       []map[string]interface{}
+	appCfgs    map[string]map[string]interface{}
+	iscsi      []map[string]interface{}
+	iscsiErr   bool
+	nvmet      []map[string]interface{}
+	nvmetErr   bool
+	virtErr    bool
+	versionErr bool
 	// attachmentsNull makes pool.dataset.attachments return null.
 	attachmentsNull bool
 	// attachments is what pool.dataset.attachments returns per dataset.
@@ -107,12 +112,20 @@ func (st *datasetFakeState) buildRegistry(t *testing.T) (*Registry, *fakeMiddlew
 				out[i] = s
 			}
 			return out, nil, true
+		case "system.info":
+			if st.versionErr {
+				return nil, map[string]interface{}{"code": -32001, "message": "version lookup failed"}, true
+			}
+			return nil, nil, false
 		case "vm.query":
 			if st.vmsErr {
 				return nil, map[string]interface{}{"code": -32001, "message": "vm lookup failed"}, true
 			}
 			return toIfaceSlice(st.vms), nil, true
 		case "app.query":
+			if st.appsErr {
+				return nil, map[string]interface{}{"code": -32001, "message": "app query failed"}, true
+			}
 			return toIfaceSlice(st.apps), nil, true
 		case "app.config":
 			if st.appCfgErr {
@@ -125,10 +138,19 @@ func (st *datasetFakeState) buildRegistry(t *testing.T) (*Registry, *fakeMiddlew
 			}
 			return map[string]interface{}{}, nil, true
 		case "iscsi.extent.query":
+			if st.iscsiErr {
+				return nil, map[string]interface{}{"code": -32001, "message": "iscsi lookup failed"}, true
+			}
 			return toIfaceSlice(st.iscsi), nil, true
 		case "nvmet.namespace.query":
+			if st.nvmetErr {
+				return nil, map[string]interface{}{"code": -32001, "message": "nvmet lookup failed"}, true
+			}
 			return toIfaceSlice(st.nvmet), nil, true
 		case "virt.instance.query":
+			if st.virtErr {
+				return nil, map[string]interface{}{"code": -32001, "message": "virt lookup failed"}, true
+			}
 			return []interface{}{}, nil, true
 		case "pool.dataset.attachments":
 			if st.attachmentsErr {
@@ -405,6 +427,14 @@ func TestDeleteDatasetRefusals(t *testing.T) {
 				wantSub: "vm lookup failed",
 			},
 			{
+				name:   "app.query error fails closed",
+				target: "tank/data",
+				setup: func(st *datasetFakeState) {
+					st.appsErr = true
+				},
+				wantSub: "app query failed",
+			},
+			{
 				name:   "app.config error fails closed",
 				target: "tank/data",
 				setup: func(st *datasetFakeState) {
@@ -412,6 +442,38 @@ func TestDeleteDatasetRefusals(t *testing.T) {
 					st.appCfgErr = true
 				},
 				wantSub: "app config lookup failed",
+			},
+			{
+				name:   "zvol version lookup error fails closed",
+				target: "tank/vms/vol0",
+				setup: func(st *datasetFakeState) {
+					st.versionErr = true
+				},
+				wantSub: "version lookup failed",
+			},
+			{
+				name:   "zvol iSCSI lookup error fails closed",
+				target: "tank/vms/vol0",
+				setup: func(st *datasetFakeState) {
+					st.iscsiErr = true
+				},
+				wantSub: "iscsi lookup failed",
+			},
+			{
+				name:   "zvol NVMe-oF lookup error fails closed",
+				target: "tank/vms/vol0",
+				setup: func(st *datasetFakeState) {
+					st.nvmetErr = true
+				},
+				wantSub: "nvmet lookup failed",
+			},
+			{
+				name:   "zvol Incus lookup error fails closed",
+				target: "tank/vms/vol0",
+				setup: func(st *datasetFakeState) {
+					st.virtErr = true
+				},
+				wantSub: "virt lookup failed",
 			},
 			{
 				name:   "null attachments result refused",
@@ -474,6 +536,85 @@ func TestDeleteDatasetRefusals(t *testing.T) {
 			t.Errorf("err = %v, want read-only refusal", err)
 		}
 		assertNoWriteCalls(t, fake)
+	})
+}
+
+func TestDeleteDatasetZvolSkipsAppReads(t *testing.T) {
+	st := defaultDatasetFakeState()
+	st.apps = []map[string]interface{}{{"name": "mediaapp"}}
+	st.appsErr = true
+	st.appCfgErr = true
+	r, fake := st.buildRegistry(t)
+
+	preview, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{"name": "tank/vms/vol0"})
+	if err != nil {
+		t.Fatalf("zvol delete preview blocked by app error: %v", err)
+	}
+	if !strings.Contains(preview, "confirmation_required") {
+		t.Fatalf("expected confirmation_required, got: %s", preview)
+	}
+	if len(fake.called("app.query")) != 0 || len(fake.called("app.config")) != 0 {
+		t.Errorf("zvol delete called app.query (%d) or app.config (%d), want 0", len(fake.called("app.query")), len(fake.called("app.config")))
+	}
+}
+
+func TestDeleteDatasetRecursiveWithZvolChild(t *testing.T) {
+	newState := func() *datasetFakeState {
+		st := defaultDatasetFakeState()
+		st.datasets = append(st.datasets, map[string]interface{}{
+			"id":             "tank/data/vol0",
+			"name":           "tank/data/vol0",
+			"type":           "VOLUME",
+			"mountpoint":     nil,
+			"used":           map[string]interface{}{"parsed": 4096.0},
+			"usedbychildren": map[string]interface{}{"parsed": 0.0},
+		})
+		st.datasets[0]["usedbychildren"] = map[string]interface{}{"parsed": 4096.0}
+		return st
+	}
+
+	t.Run("zvol child with consumer blocks recursive delete", func(t *testing.T) {
+		st := newState()
+		st.iscsi = []map[string]interface{}{{"id": 7.0, "name": "childlun", "disk": "zvol/tank/data/vol0"}}
+		r, fake := st.buildRegistry(t)
+
+		_, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{
+			"name":      "tank/data",
+			"recursive": true,
+		})
+		if err == nil || !strings.Contains(err.Error(), `iSCSI extent "childlun"`) || !strings.Contains(err.Error(), "zvol tank/data/vol0") {
+			t.Errorf("err = %v, want iSCSI consumer refusal for child zvol", err)
+		}
+		assertNoWriteCalls(t, fake)
+	})
+
+	t.Run("unused zvol child is listed in preview and deleted recursively", func(t *testing.T) {
+		st := newState()
+		r, fake := st.buildRegistry(t)
+
+		args := map[string]interface{}{"name": "tank/data", "recursive": true}
+		preview, err := r.CallTool(t.Context(), "delete_dataset", args)
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		if !strings.Contains(preview, "tank/data/vol0") || !strings.Contains(preview, "VOLUME") {
+			t.Errorf("preview missing zvol child:\n%s", preview)
+		}
+		tok := replyToken(t, preview)
+		out, err := r.CallTool(t.Context(), "delete_dataset", map[string]interface{}{
+			"name":               "tank/data",
+			"recursive":          true,
+			"confirmation_token": tok,
+		})
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		if !strings.Contains(out, `"deleted": true`) || !strings.Contains(out, `"deleted_children_count": 1`) {
+			t.Errorf("unexpected output: %s", out)
+		}
+		if len(fake.called("pool.dataset.delete")) != 1 {
+			t.Errorf("pool.dataset.delete calls = %d, want 1", len(fake.called("pool.dataset.delete")))
+		}
 	})
 }
 

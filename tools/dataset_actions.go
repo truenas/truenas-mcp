@@ -41,7 +41,7 @@ func (r *Registry) registerDatasetActionTools() {
 				"recursive and force are separate explicit opt-ins (both false by default): without recursive=true, any dataset with child datasets or snapshots is refused. " +
 				"Always refuses pool root datasets, boot pool datasets, the system dataset, ix-apps / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, " +
 				"a recursive delete whose children's used space does not match the listed children (hidden TrueNAS-internal descendants), " +
-				"and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks) iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol, or any VM disk or app host path (running or stopped), naming every consumer. " +
+				"and datasets with anything pool.dataset.attachments lists (shares, iSCSI/NVMe-oF, snapshot/replication/cloud sync/rsync/cloud backup tasks, running VMs and apps, Incus or container disks), iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol, or any VM disk or app host path (running or stopped), naming every consumer. " +
 				"Use dry_run=true to preview without requesting confirmation.",
 			InputSchema: map[string]interface{}{
 				"type":                 "object",
@@ -368,6 +368,11 @@ func stoppedStorageUsers(ctx context.Context, client *truenas.Client, root strin
 				out = append(out, fmt.Sprintf("VM %q (id %d, device %s)", vmName, vmID, p))
 			}
 		}
+	}
+
+	if len(mountpoints) == 0 {
+		sort.Strings(out)
+		return out, nil
 	}
 
 	raw, err = client.Call(ctx, "app.query", []interface{}{}, map[string]interface{}{"select": []string{"name"}})

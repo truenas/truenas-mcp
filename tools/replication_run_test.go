@@ -552,3 +552,45 @@ func TestCreateSnapshotRecursiveOnlyNeedsConfirmation(t *testing.T) {
 		t.Errorf("pool.snapshot.create calls = %d after the refused recursive call, want 1", n)
 	}
 }
+
+func TestConfirmWhenNonBoolRecursiveRequiresConfirmation(t *testing.T) {
+	if needsConfirmation("create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "s1"}) {
+		t.Error("omitted recursive should not require confirmation")
+	}
+	if needsConfirmation("create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "s1", "recursive": false}) {
+		t.Error("recursive=false should not require confirmation")
+	}
+	for _, v := range []interface{}{true, "true", "false", 1.0, 0.0, nil, []interface{}{}} {
+		if !needsConfirmation("create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "s1", "recursive": v}) {
+			t.Errorf("recursive=%#v: needsConfirmation = false, want true", v)
+		}
+	}
+}
+
+func TestCreateSnapshotNonRecursiveRejectsStrayConfirmationToken(t *testing.T) {
+	datasets := []string{"tank", "tank/data", "tank/data/a"}
+	snaps := []map[string]interface{}{}
+	r, fake, _ := newRunRegistry(t, nil, nil, datasets, &snaps, &runFake{})
+
+	recPreview := callTool(t, r, "create_snapshot", map[string]interface{}{
+		"dataset": "tank/data", "name": "s1", "recursive": true,
+	})
+	tok, _ := recPreview["confirmation_token"].(string)
+	if tok == "" {
+		t.Fatalf("missing confirmation_token in recursive preview: %v", recPreview)
+	}
+
+	for _, args := range []map[string]interface{}{
+		{"dataset": "tank/data", "name": "s1", "confirmation_token": tok},
+		{"dataset": "tank/data", "name": "s1", "recursive": false, "confirmation_token": tok},
+		{"dataset": "tank/data", "name": "s1", "confirmation_token": "not-a-token"},
+	} {
+		_, err := r.CallTool(t.Context(), "create_snapshot", args)
+		if err == nil || !strings.Contains(err.Error(), "confirmation_token") || !strings.Contains(err.Error(), "recursive=true") {
+			t.Errorf("args=%v: err = %v, want clear stray confirmation_token refusal", args, err)
+		}
+	}
+	if n := len(fake.called("pool.snapshot.create")); n != 0 {
+		t.Errorf("stray confirmation_token created %d snapshot(s), want 0", n)
+	}
+}
