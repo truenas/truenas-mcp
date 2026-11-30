@@ -581,9 +581,12 @@ The token is signed with HMAC-SHA256 under a key derived (HKDF-SHA256, label
 with. The key is never logged or returned by any tool. What this protects
 against:
 
-- **Accidental or foreign check-in.** A token is only accepted for a pending
-  change whose live configuration equals the one it was issued for, so it
-  cannot keep a different change, such as one being tested in the web UI.
+- **Accidental or foreign check-in.** A token is only accepted when the live
+  configuration of the token's interface equals the one it was issued for, so
+  it cannot keep a different change on that interface, such as one being
+  tested in the web UI. Note that `interface.checkin` commits every pending
+  interface change on the system, so unrelated staged changes on other
+  interfaces are checked in along with it.
 - **Forgery.** Everything in the token's payload can be read through tools,
   but without the API key a valid signature cannot be made, so a token cannot
   be built from those reads.
@@ -621,8 +624,9 @@ the change removes or replaces addresses. While DHCP is on, TrueNAS does not
 apply the first static alias (it is saved as the interface's own address), so
 turning DHCP on while connected through it is refused. While both `ipv4_dhcp`
 and `ipv6_auto` are on, TrueNAS does not report the first static alias at all,
-so an interface in that state with static aliases is not changed, and a
-change that would leave it in that state with static aliases is refused.
+so a change that would leave the interface in that state with static aliases is
+refused; turning `ipv4_dhcp` or `ipv6_auto` off is allowed and warns that any
+hidden first static address is removed from the saved configuration.
 Only one `update_network_interface` call runs at a time.
 If the commit fails, the staged change is discarded.
 
