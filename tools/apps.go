@@ -1560,7 +1560,7 @@ func listPoolNames(ctx context.Context, client *truenas.Client) (map[string]bool
 	return names, nil
 }
 
-const appsNoPoolMessage = "Apps has no pool selected; choose one in Apps settings"
+const appsNoPoolMessage = "Apps has no pool selected; choose one in the TrueNAS web UI (Apps > Configuration > Choose Pool), as these tools cannot set the Apps pool"
 
 // checkAppsPool checks docker.config for a configured Apps pool. It returns
 // appsNoPoolMessage when pool is unset, "" when a pool is selected, or an
