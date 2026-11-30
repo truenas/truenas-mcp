@@ -74,12 +74,13 @@ type Client struct {
 
 	// Keepalive: a ping every pingInterval; the connection is dropped when
 	// nothing (not even a pong) arrives within pongWait.
-	pingInterval time.Duration
-	pongWait     time.Duration
-	// recvFrames maps each live connection to a count of the frames
-	// (responses, notifications and pongs) received on it, so a timed-out
+	pingInterval   time.Duration
+	pongWait       time.Duration
+	resetProbeWait time.Duration
+	// recvFrames maps each live connection to its inbound frame counter and
+	// wake-up signal (responses, notifications and pongs), so a timed-out
 	// request can tell a silent socket from a healthy one.
-	recvFrames sync.Map // *websocket.Conn -> *atomic.Uint64
+	recvFrames sync.Map // *websocket.Conn -> *connActivity
 
 	legacyWarning sync.Once
 
@@ -124,6 +125,21 @@ type pendingCall struct {
 	ch              chan *responseResult
 	sensitiveResult bool
 }
+
+type connActivity struct {
+	frames atomic.Uint64
+	signal chan struct{} // buffered(1); notified on any inbound frame or pong
+}
+
+func (a *connActivity) bump() {
+	a.frames.Add(1)
+	select {
+	case a.signal <- struct{}{}:
+	default:
+	}
+}
+
+const defaultResetProbeWait = 1 * time.Second
 
 // maxLateSensitive bounds Client.lateSensitive.
 const maxLateSensitive = 64
@@ -434,11 +450,11 @@ func (c *Client) connect(ctx context.Context) error {
 	// Keepalive: any inbound frame or pong extends the read deadline, so a
 	// half-open connection is noticed instead of every call timing out.
 	pongWait := c.pongWait
-	recv := new(atomic.Uint64)
-	c.recvFrames.Store(conn, recv)
+	act := &connActivity{signal: make(chan struct{}, 1)}
+	c.recvFrames.Store(conn, act)
 	conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
-		recv.Add(1)
+		act.bump()
 		return conn.SetReadDeadline(time.Now().Add(pongWait))
 	})
 	done := make(chan struct{})
@@ -495,8 +511,8 @@ func (c *Client) readLoop(conn *websocket.Conn, done chan struct{}) {
 		err := conn.ReadJSON(&resp)
 		if err == nil {
 			conn.SetReadDeadline(time.Now().Add(c.pongWait))
-			if recv, ok := c.recvFrames.Load(conn); ok {
-				recv.(*atomic.Uint64).Add(1)
+			if act, ok := c.recvFrames.Load(conn); ok {
+				act.(*connActivity).bump()
 			}
 		}
 		if err != nil {
@@ -606,8 +622,8 @@ func (c *Client) dropConn(conn *websocket.Conn, err error) {
 // framesReceived returns how many frames have been received on conn, or 0
 // once conn has been dropped.
 func (c *Client) framesReceived(conn *websocket.Conn) uint64 {
-	if recv, ok := c.recvFrames.Load(conn); ok {
-		return recv.(*atomic.Uint64).Load()
+	if act, ok := c.recvFrames.Load(conn); ok {
+		return act.(*connActivity).frames.Load()
 	}
 	return 0
 }
@@ -1199,17 +1215,49 @@ func (e *RequestTimeoutError) Is(target error) bool { return target == ErrReques
 // so the next call dials a fresh session instead of waiting on a socket
 // that may be half-open (for example, after interface.commit moved the
 // interface IP). It does nothing unless err is a local RequestTimeoutError
-// and the connection has received nothing (not even a pong) since the
-// request was sent: a connection that is still receiving is healthy, so it
-// and the other calls in flight on it are left alone. It never closes a
-// newer connection dialed since that request was sent. It reports whether
-// a connection was dropped.
+// and the connection has received nothing since the request was sent: if
+// no frame has arrived yet, it sends one WebSocket ping and waits briefly
+// for a pong or frame before dropping, so a live quiet connection whose
+// timeout was shorter than pingInterval is left alone along with other
+// calls in flight on it. It never closes a newer connection dialed since
+// that request was sent. It reports whether a connection was dropped.
 func (c *Client) ResetAfterTimeout(err error) bool {
 	var te *RequestTimeoutError
 	if c == nil || !errors.As(err, &te) || te.conn == nil {
 		return false
 	}
-	if c.framesReceived(te.conn) != te.framesAtSend {
+	raw, ok := c.recvFrames.Load(te.conn)
+	if !ok {
+		return false
+	}
+	act := raw.(*connActivity)
+	if act.frames.Load() != te.framesAtSend {
+		return false
+	}
+	// Drain any earlier signal before probing so we only wake on traffic
+	// that arrives after the ping is sent.
+	select {
+	case <-act.signal:
+	default:
+	}
+	wait := c.resetProbeWait
+	if wait <= 0 {
+		wait = defaultResetProbeWait
+	}
+	if err := te.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wait)); err == nil {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		for act.frames.Load() == te.framesAtSend {
+			select {
+			case <-act.signal:
+			case <-timer.C:
+				goto drop
+			}
+		}
+		return false
+	}
+drop:
+	if act.frames.Load() != te.framesAtSend {
 		return false
 	}
 	c.dropConn(te.conn, errors.New("connection reset after request timeout"))

@@ -365,14 +365,25 @@ func mintCheckinTokenUntil(key []byte, sysID, iface string, desired, previous if
 		return "", "", fmt.Errorf("could not encode checkin token: %w", err)
 	}
 	enc := base64.RawURLEncoding.EncodeToString(raw)
-	return checkinTokenPrefix + enc + "." + base64.RawURLEncoding.EncodeToString(checkinTokenMAC(key, enc)), nonce, nil
+	tok = checkinTokenPrefix + enc + "." + base64.RawURLEncoding.EncodeToString(checkinTokenMAC(key, enc))
+	if len(tok) > maxCheckinTokenLen {
+		return "", "", fmt.Errorf("could not generate checkin token: token exceeds %d-byte limit (%d bytes)", maxCheckinTokenLen, len(tok))
+	}
+	return tok, nonce, nil
 }
+
+// maxCheckinTokenLen caps a checkin_token at both mint and verification time
+// so an oversized token is neither issued nor processed.
+const maxCheckinTokenLen = 16 * 1024
 
 // parseCheckinToken checks the token's format and signature, then decodes
 // its payload. A signature that does not verify returns
 // errCheckinSignature; the payload is not read before the signature
 // checks out.
 func parseCheckinToken(key []byte, tok string) (*checkinTokenPayload, error) {
+	if len(tok) > maxCheckinTokenLen {
+		return nil, fmt.Errorf("checkin_token is too long")
+	}
 	if !strings.HasPrefix(tok, checkinTokenPrefix) {
 		return nil, fmt.Errorf("unrecognized checkin_token format")
 	}
@@ -848,12 +859,14 @@ func (r *Registry) registerNetworkInterfaceTools() {
 	r.tools["checkin_network_changes"] = Tool{
 		Definition: mcp.Tool{
 			Name: "checkin_network_changes",
-			Description: "Keep the interface change committed by update_network_interface: calls interface.checkin, which cancels TrueNAS's automatic " +
-				"rollback. Call it only after verifying the new configuration, and before `remaining_seconds` (60 by default) runs out. Refused when " +
-				"nothing is waiting for check-in, including changes that are only staged, and when the waiting change was not committed by this server " +
-				"(for example one made in the web UI) unless the matching `checkin_token` returned by update_network_interface is provided from an instance " +
-				"connected to the same TrueNAS system and configured with the same API key (the token is signed with a key derived from it). A change from this server " +
-				"that could not be verified after its commit (the connection dropped) is re-read first; if it does not match the request it is refused and rolled back. " +
+			Description: "Keep the interface change committed by update_network_interface (calling interface.checkin to cancel TrueNAS's automatic rollback), " +
+				"or roll back an unverified change from this server if its live state does not match what was requested. Call it only after verifying the new " +
+				"configuration, and before `remaining_seconds` (60 by default) runs out. Refused when nothing is waiting for check-in, including changes that " +
+				"are only staged, and when the waiting change was not committed by this server (for example one made in the web UI) unless the matching " +
+				"`checkin_token` returned by update_network_interface is provided from an instance connected to the same TrueNAS system and configured with the " +
+				"same API key (the token is signed with a key derived from it). For a token-less call on an unverified change from this server (when the " +
+				"connection dropped during commit), the interface is re-read first: if its configured state does not match the request, check-in is refused " +
+				"and interface.rollback is called automatically (dry_run only reports the refusal). " +
 				"A successful call also shows that this server can still reach TrueNAS over the new configuration.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
@@ -1240,22 +1253,20 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 	// While both DHCP and SLAAC are on, interface.query leaves the first
 	// static alias (saved as the interface's own address) out of
 	// aliases, and interface.update rewrites the saved addresses from that
-	// list, so any update drops it.
+	// list, so any update drops it. Only refuse changes that would leave
+	// static aliases with both still on; turning ipv4_dhcp or ipv6_auto off
+	// is allowed with a warning that any hidden first alias is dropped.
 	switch {
-	case curDHCP && curAuto && len(current) > 0:
-		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
-			"%s has both ipv4_dhcp and ipv6_auto on with static aliases: TrueNAS does not report the first static address in this state, and any update "+
-				"through the API would drop it from the saved configuration. This tool does not change such an interface; review it in the web UI", name))
 	case newDHCP && newAuto && len(next) > 0:
 		plan.Blocked = append(plan.Blocked, fmt.Sprintf(
 			"cannot leave static aliases on %s with both ipv4_dhcp and ipv6_auto on: TrueNAS then neither applies nor reports the first static alias, so the "+
-				"change could not be verified. Remove the static aliases or keep ipv4_dhcp or ipv6_auto off", name))
+				"change could not be verified. Remove the static aliases or turn ipv4_dhcp or ipv6_auto off", name))
 	case curDHCP && curAuto:
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
 			"%s has both ipv4_dhcp and ipv6_auto on, so TrueNAS does not report a static address saved earlier as its first address. If one exists, this update "+
 				"removes it from the saved configuration (it is not in use while DHCP is on)", name))
 	}
-	if newDHCP && len(next) > 0 && !(curDHCP && len(current) > 0 && current[0].cidr() == next[0].cidr()) {
+	if newDHCP && len(next) > 0 && !(curDHCP && !curAuto && len(current) > 0 && current[0].cidr() == next[0].cidr()) {
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
 			"While DHCP is on, TrueNAS keeps %s saved as the interface's first address but does not apply it; the other static aliases are applied", next[0].cidr()))
 	}
@@ -1301,6 +1312,9 @@ func planUpdateNetworkInterface(ctx context.Context, client *truenas.Client, arg
 				plan.Blocked = append(plan.Blocked, fmt.Sprintf(
 					"migrate_connection cannot proceed on %s: removing %s leaves no applied static IPv4 address on %s to reconnect to. "+
 						"Pass add_aliases with a static IPv4 address/prefix and ipv4_dhcp: false", name, ip, name))
+			case curDHCP && !curAuto && newDHCP && len(current) > 0 && sameIfaceAddr(current[0], ip) && len(next) > 0 && sameIfaceAddr(next[0], ip):
+				plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s on %s, which matches both the current DHCP address and the first saved static alias: "+
+					"cannot be sure this change keeps the connection up, so this tool refuses it. Connect through another address first or make this change in the web UI", ip, name))
 			case newDHCP && len(next) > 0 && sameIfaceAddr(next[0], ip):
 				plan.Blocked = append(plan.Blocked, fmt.Sprintf("this server is connected to TrueNAS through %s, the first static alias on %s: TrueNAS saves it as the interface's "+
 					"own address and does not apply it while DHCP is on, so the connection would drop, this server could not check the change in, and TrueNAS would roll it "+
@@ -2587,6 +2601,7 @@ func (r *Registry) refuseMismatchedOwnChange(ctx context.Context, client *truena
 		"status":      "verification_failed",
 		"executed":    false,
 		"checked_in":  false,
+		"rolled_back": rolledBack,
 		"interface":   own.Interface,
 		"requested":   own.Desired,
 		"configured":  actual,

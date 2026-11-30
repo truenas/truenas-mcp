@@ -263,9 +263,15 @@ const destructiveNote = " **DESTRUCTIVE: requires confirmation.** If the client 
 // for which the function returns true through callDestructive.
 var confirmWhen = map[string]func(args map[string]interface{}) bool{
 	// A recursive snapshot covers every child dataset, bound in the token.
+	// Any non-boolean recursive value also requires confirmation (fail closed)
+	// rather than relying on argument validation running first.
 	"create_snapshot": func(args map[string]interface{}) bool {
-		recursive, _ := args["recursive"].(bool)
-		return recursive
+		v, ok := args["recursive"]
+		if !ok {
+			return false
+		}
+		recursive, isBool := v.(bool)
+		return !isBool || recursive
 	},
 }
 

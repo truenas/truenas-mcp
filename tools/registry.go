@@ -268,6 +268,12 @@ func (r *Registry) CallTool(ctx context.Context, name string, args map[string]in
 	if needsConfirmation(name, args) {
 		return r.callDestructive(ctx, name, tool, args, legacyConfirm)
 	}
+	if _, ok := args["confirmation_token"]; ok {
+		if name == "create_snapshot" {
+			return "", fmt.Errorf("create_snapshot was NOT executed: confirmation_token is only used when recursive=true; omit confirmation_token for a single-dataset snapshot, or set recursive=true to match the preview")
+		}
+		return "", fmt.Errorf("%s was NOT executed: confirmation_token is not accepted when confirmation is not required", name)
+	}
 
 	return tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
 }

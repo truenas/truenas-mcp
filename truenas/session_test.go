@@ -513,19 +513,27 @@ func TestResetAfterTimeoutIgnoresOtherErrors(t *testing.T) {
 // After a local timeout, only the connection the timed-out request used is
 // dropped: a newer connection, and calls in flight on it, are left alone.
 func TestResetAfterTimeoutKeepsNewerConnection(t *testing.T) {
-	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) { f.holdMethod = "system.info" })
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) {
+		f.holdMethod = "system.info"
+		f.noPong = true
+	})
 	c := insecureClient(t, f, Options{})
+	c.resetProbeWait = 50 * time.Millisecond
 
 	gen0, err := c.SessionGeneration(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldConn, _ := c.authedSession()
 	_, timeoutErr := c.CallWithTimeout(context.Background(), 50*time.Millisecond, "system.info")
 	if !errors.Is(timeoutErr, ErrRequestTimeout) {
 		t.Fatalf("err = %v, want ErrRequestTimeout", timeoutErr)
 	}
 	if !c.ResetAfterTimeout(timeoutErr) {
 		t.Fatal("ResetAfterTimeout did not drop the timed-out connection")
+	}
+	if _, ok := c.recvFrames.Load(oldConn); ok {
+		t.Error("dropped connection still has a recvFrames entry")
 	}
 	gen1, err := c.SessionGeneration(context.Background())
 	if err != nil {
@@ -614,9 +622,11 @@ func TestResetAfterTimeoutResetsSilentConnection(t *testing.T) {
 	t.Cleanup(func() { close(f.release) })
 	c := insecureClient(t, f, Options{})
 	c.pingInterval, c.pongWait = 20*time.Millisecond, 5*time.Second
+	c.resetProbeWait = 50 * time.Millisecond
 	if err := c.Authenticate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	oldConn, _ := c.authedSession()
 	_, err := c.CallWithTimeout(context.Background(), 200*time.Millisecond, "interface.commit")
 	if !errors.Is(err, ErrRequestTimeout) {
 		t.Fatalf("err = %v, want ErrRequestTimeout", err)
@@ -624,10 +634,86 @@ func TestResetAfterTimeoutResetsSilentConnection(t *testing.T) {
 	if !c.ResetAfterTimeout(err) {
 		t.Fatal("ResetAfterTimeout kept a silent connection")
 	}
+	if _, ok := c.recvFrames.Load(oldConn); ok {
+		t.Error("dropped connection still has a recvFrames entry")
+	}
 	if _, err := c.Call(context.Background(), "system.info"); err != nil {
 		t.Fatalf("call after reset: %v", err)
 	}
 	if _, _, conns := f.snapshot(); conns != 2 {
 		t.Errorf("connections = %d, want 2", conns)
+	}
+}
+
+// When the timeout is shorter than pingInterval and no traffic arrived in
+// between, ResetAfterTimeout sends one active ping and keeps a live quiet
+// connection once the pong arrives.
+func TestResetAfterTimeoutPingsLiveQuietConnection(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) {
+		f.holdMethod = "interface.commit"
+	})
+	t.Cleanup(func() { close(f.release) })
+	c := insecureClient(t, f, Options{})
+	c.pingInterval, c.pongWait = time.Hour, 5*time.Second
+	c.resetProbeWait = 500 * time.Millisecond
+	if err := c.Authenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.CallWithTimeout(context.Background(), 50*time.Millisecond, "interface.commit")
+	if !errors.Is(err, ErrRequestTimeout) {
+		t.Fatalf("err = %v, want ErrRequestTimeout", err)
+	}
+	if c.ResetAfterTimeout(err) {
+		t.Fatal("ResetAfterTimeout dropped a live quiet connection that answered the probe ping")
+	}
+	if _, err := c.Call(context.Background(), "system.info"); err != nil {
+		t.Fatalf("call after active ping check: %v", err)
+	}
+	if _, _, conns := f.snapshot(); conns != 1 {
+		t.Errorf("connections = %d, want 1", conns)
+	}
+}
+
+// Received RPC replies increment the inbound frame counter independently of
+// pongs, so a connection answering RPCs is kept even when pongs are disabled.
+func TestResetAfterTimeoutCountsRPCReplyWithoutPongs(t *testing.T) {
+	f := newFakeTrueNAS(t, func(f *fakeTrueNAS) {
+		f.holdMethod = "interface.commit"
+		f.noPong = true
+	})
+	t.Cleanup(func() { close(f.release) })
+	c := insecureClient(t, f, Options{})
+	c.pingInterval, c.pongWait = time.Hour, 5*time.Second
+	c.resetProbeWait = 50 * time.Millisecond
+	if err := c.Authenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := c.authedSession()
+	before := c.framesReceived(conn)
+
+	commitDone := make(chan error, 1)
+	go func() {
+		_, err := c.CallWithTimeout(context.Background(), 200*time.Millisecond, "interface.commit")
+		commitDone <- err
+	}()
+	f.waitFrames(t, 2) // login + interface.commit
+
+	// Receive an RPC reply on the same connection while interface.commit is held.
+	if _, err := c.Call(context.Background(), "system.info"); err != nil {
+		t.Fatalf("system.info while commit held: %v", err)
+	}
+	if after := c.framesReceived(conn); after <= before {
+		t.Fatalf("framesReceived did not advance on RPC reply: before=%d after=%d", before, after)
+	}
+
+	err := <-commitDone
+	if !errors.Is(err, ErrRequestTimeout) {
+		t.Fatalf("err = %v, want ErrRequestTimeout", err)
+	}
+	if c.ResetAfterTimeout(err) {
+		t.Fatal("ResetAfterTimeout dropped a connection that received an RPC reply")
+	}
+	if _, _, conns := f.snapshot(); conns != 1 {
+		t.Errorf("connections = %d, want 1", conns)
 	}
 }
