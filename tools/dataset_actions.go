@@ -330,10 +330,15 @@ func parseAttachments(raw json.RawMessage, err error) ([]string, error) {
 	if err := json.Unmarshal(raw, &rows); err != nil || rows == nil {
 		return nil, fmt.Errorf("unexpected attachments result")
 	}
+	seen := make(map[string]bool)
 	out := []string{}
 	for _, r := range rows {
 		for _, a := range r.Attachments {
-			out = append(out, fmt.Sprintf("%s: %v", r.Type, a))
+			entry := fmt.Sprintf("%s: %v", r.Type, a)
+			if !seen[entry] {
+				seen[entry] = true
+				out = append(out, entry)
+			}
 		}
 	}
 	sort.Strings(out)
@@ -360,14 +365,25 @@ func stoppedStorageUsers(ctx context.Context, client *truenas.Client, root strin
 		vmName, _ := vm["name"].(string)
 		vmID, _ := extractZFSInt64(vm["id"])
 		devs, _ := vm["devices"].([]interface{})
+		seenPaths := make(map[string]bool)
+		var paths []string
 		for _, d := range devs {
 			dm, _ := d.(map[string]interface{})
 			attrs, _ := dm["attributes"].(map[string]interface{})
 			p, _ := attrs["path"].(string)
 			zn, isZvol := zvolPathToName(p)
 			if (isZvol && (zn == root || strings.HasPrefix(zn, root+"/"))) || pathMatchesAnyMountpoint(p, mountpoints) {
-				out = append(out, fmt.Sprintf("VM %q (id %d, device %s)", vmName, vmID, p))
+				if !seenPaths[p] {
+					seenPaths[p] = true
+					paths = append(paths, p)
+				}
 			}
+		}
+		if len(paths) == 1 {
+			out = append(out, fmt.Sprintf("VM %q (id %d, device %s)", vmName, vmID, paths[0]))
+		} else if len(paths) > 1 {
+			sort.Strings(paths)
+			out = append(out, fmt.Sprintf("VM %q (id %d, devices %s)", vmName, vmID, strings.Join(paths, ", ")))
 		}
 	}
 
@@ -397,14 +413,64 @@ func stoppedStorageUsers(ctx context.Context, client *truenas.Client, root strin
 		if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
 			return nil, fmt.Errorf("unexpected app.config result for %q", appName)
 		}
+		seenPaths := make(map[string]bool)
+		var paths []string
 		for _, hp := range deleteAppHostPathStoragePaths(cfg) {
-			if pathMatchesAnyMountpoint(hp, mountpoints) {
-				out = append(out, fmt.Sprintf("app %q (host path %s)", appName, hp))
+			if pathMatchesAnyMountpoint(hp, mountpoints) && !seenPaths[hp] {
+				seenPaths[hp] = true
+				paths = append(paths, hp)
 			}
+		}
+		if len(paths) == 1 {
+			out = append(out, fmt.Sprintf("app %q (host path %s)", appName, paths[0]))
+		} else if len(paths) > 1 {
+			sort.Strings(paths)
+			out = append(out, fmt.Sprintf("app %q (host paths %s)", appName, strings.Join(paths, ", ")))
 		}
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// dedupeStorageUsers removes duplicate consumer descriptions and drops bare
+// attachment entries (such as "VM: foo" or "Apps: bar") when a detailed
+// vm.query or app.config entry for the same consumer is already present.
+func dedupeStorageUsers(entries []string) []string {
+	detailedVMs := make(map[string]bool)
+	detailedApps := make(map[string]bool)
+	for _, e := range entries {
+		if rest, ok := strings.CutPrefix(e, `VM "`); ok {
+			if end := strings.Index(rest, `" (`); end >= 0 {
+				detailedVMs[rest[:end]] = true
+			}
+		} else if rest, ok := strings.CutPrefix(e, `app "`); ok {
+			if end := strings.Index(rest, `" (`); end >= 0 {
+				detailedApps[rest[:end]] = true
+			}
+		}
+	}
+	seen := make(map[string]bool, len(entries))
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if seen[e] {
+			continue
+		}
+		if name, ok := strings.CutPrefix(e, "VM: "); ok && detailedVMs[name] {
+			continue
+		}
+		if name, ok := strings.CutPrefix(e, "Virtual Machine: "); ok && detailedVMs[name] {
+			continue
+		}
+		if name, ok := strings.CutPrefix(e, "Apps: "); ok && detailedApps[name] {
+			continue
+		}
+		if name, ok := strings.CutPrefix(e, "App: "); ok && detailedApps[name] {
+			continue
+		}
+		seen[e] = true
+		out = append(out, e)
+	}
+	return out
 }
 
 func datasetOnOrUnder(ds, root string) bool {
@@ -801,6 +867,7 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 			}
 		}
 	}
+	inUse = dedupeStorageUsers(inUse)
 	if len(inUse) > 0 {
 		blocked = append(blocked, fmt.Sprintf("dataset %q is in use by %s; remove or detach those before deleting",
 			name, strings.Join(inUse, "; ")))
