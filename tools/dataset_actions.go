@@ -1223,7 +1223,14 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 				if usedForProp > base {
 					base = usedForProp
 				}
-				if base <= math.MaxInt64-avail && newBytes > base+avail {
+				// ZFS clamps available to refquota - referenced, but its own
+				// reservation checks ignore that clamp, so only refuse when no
+				// refquota is in effect.
+				effRefQuota, _ := extractZFSInt64(row["refquota"])
+				if rq, ok := payload["refquota"].(int64); ok {
+					effRefQuota = rq
+				}
+				if effRefQuota <= 0 && base <= math.MaxInt64-avail && newBytes > base+avail {
 					return nil, fmt.Errorf(
 						"%s=%s exceeds the available space for dataset %q (%s available; maximum %s)",
 						key, formatBytes(newBytes), name, formatBytes(avail), formatBytes(base+avail),

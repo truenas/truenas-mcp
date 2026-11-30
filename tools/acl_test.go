@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/truenas/truenas-mcp/redact"
+	"github.com/truenas/truenas-mcp/truenas"
 )
 
 const (
@@ -695,5 +696,26 @@ func TestNotFoundLongValueTruncated(t *testing.T) {
 	}
 	if len(err.Error()) > maxErrValueBytes+128 {
 		t.Errorf("validation error too long (%d bytes): %s", len(err.Error()), err.Error())
+	}
+}
+
+func TestShortAPIErrMsgKeepsEveryValidationField(t *testing.T) {
+	apiErr := &truenas.APICallError{
+		Code:    22,
+		Message: "[EINVAL] q.a: bad a\n[EINVAL] q.b: bad b",
+		Details: `[["q.a", "bad a", 22], ["q.b", "bad b", 22]]`,
+	}
+	got := shortAPIErrMsg(apiErr)
+	if want := "[EINVAL] q.a: bad a (q.b: bad b)"; got != want {
+		t.Errorf("shortAPIErrMsg = %q, want %q", got, want)
+	}
+}
+
+func TestFormatValidationDetailsSkipsFieldInMessage(t *testing.T) {
+	// The reason in Details differs from the message (for example after
+	// redaction), but the field is already named there, so it is not repeated.
+	got := formatValidationDetails(`[["q.a", "bad [REDACTED] value", 22], ["q.b", "x", 22], ["q.b", "y", 22]]`, "[EINVAL] q.a: bad [REDACTED]")
+	if got != "q.b: x" {
+		t.Errorf("formatValidationDetails = %q, want %q", got, "q.b: x")
 	}
 }

@@ -216,6 +216,10 @@ func shortAPIErrMsg(apiErr *truenas.APICallError) string {
 	if msg == "" {
 		return fmt.Sprintf("API error (code %d)", apiErr.Code)
 	}
+	// Keep every validation field, not just the one in the first line.
+	if extra := formatValidationDetails(apiErr.Details, msg); extra != "" {
+		msg = fmt.Sprintf("%s (%s)", msg, extra)
+	}
 	return truncateErrValue(msg)
 }
 

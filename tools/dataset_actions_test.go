@@ -1421,4 +1421,48 @@ func TestUpdateDatasetWarningsAndOversizedReservation(t *testing.T) {
 		}
 		assertNoWriteCalls(t, fake)
 	})
+
+	t.Run("refquota does not trigger the reservation refusal", func(t *testing.T) {
+		// refquota 10 GiB with 9 GiB referenced and 50 GiB in children:
+		// available is clamped to 1 GiB, but ZFS checks reservation against
+		// the parent's free space, so reservation=100 GiB is allowed.
+		st := defaultDatasetFakeState()
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": 10 * gib}
+		st.datasets[0]["available"] = map[string]interface{}{"parsed": 1 * gib}
+		st.datasets[0]["used"] = map[string]interface{}{"parsed": 59 * gib}
+		st.datasets[0]["usedbydataset"] = map[string]interface{}{"parsed": 9 * gib}
+		r, fake := st.buildRegistry(t)
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "reservation": 100 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("reservation with refquota unexpectedly refused: %v", err)
+		}
+		if !strings.Contains(out, "more than half") {
+			t.Errorf("expected more-than-half warning:\n%s", out)
+		}
+
+		// refquota 10 GiB with 8 GiB referenced (2 GiB usedbydataset, the rest
+		// shared with snapshots): refreservation=6 GiB is allowed.
+		st = defaultDatasetFakeState()
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": 10 * gib}
+		st.datasets[0]["available"] = map[string]interface{}{"parsed": 2 * gib}
+		st.datasets[0]["used"] = map[string]interface{}{"parsed": 8 * gib}
+		st.datasets[0]["usedbydataset"] = map[string]interface{}{"parsed": 2 * gib}
+		r, fake2 := st.buildRegistry(t)
+		if _, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refreservation": 6 * gib, "dry_run": true,
+		}); err != nil {
+			t.Fatalf("refreservation with refquota unexpectedly refused: %v", err)
+		}
+
+		// Removing the refquota in the same call restores the refusal.
+		if _, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refquota": 0.0, "refreservation": 6 * gib, "dry_run": true,
+		}); err == nil || !strings.Contains(err.Error(), "exceeds the available space") {
+			t.Errorf("expected refusal when refquota is removed in the same call, got: %v", err)
+		}
+		assertNoWriteCalls(t, fake)
+		assertNoWriteCalls(t, fake2)
+	})
 }

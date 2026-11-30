@@ -798,6 +798,7 @@ func formatValidationDetails(details, baseMsg string) string {
 		return ""
 	}
 	var parts []string
+	seenFields := map[string]bool{}
 	for _, t := range tuples {
 		if len(t) < 2 {
 			continue
@@ -808,7 +809,13 @@ func formatValidationDetails(details, baseMsg string) string {
 		if reason == "" || strings.Contains(baseMsg, reason) {
 			continue
 		}
+		// Skip a field already named in baseMsg or already listed; its reason
+		// may differ only because redaction rewrote it differently.
+		if field != "" && (seenFields[field] || strings.Contains(baseMsg, "] "+field+":")) {
+			continue
+		}
 		if field != "" {
+			seenFields[field] = true
 			parts = append(parts, field+": "+reason)
 		} else {
 			parts = append(parts, reason)

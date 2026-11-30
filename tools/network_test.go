@@ -2760,6 +2760,15 @@ func TestNetworkInterfacePrimaryIPv4RemovalWarnings(t *testing.T) {
 		if strings.Contains(out, "replaces it with") {
 			t.Errorf("existing address misdescribed as replacement:\n%s", out)
 		}
+		// The remaining address is already applied, so this is not a
+		// same-subnet migration to a new address: the warning comes from the
+		// primary-removal check, not the migration variant.
+		if strings.Contains(out, "are on the same subnet") {
+			t.Errorf("already-applied address treated as a new same-subnet address:\n%s", out)
+		}
+		if !strings.Contains(out, "kernel-primary) IPv4 address on ens2") {
+			t.Errorf("expected primary-removal warning:\n%s", out)
+		}
 		if !strings.Contains(out, "leaving existing 192.0.2.32/24") {
 			t.Errorf("expected leaving existing wording:\n%s", out)
 		}

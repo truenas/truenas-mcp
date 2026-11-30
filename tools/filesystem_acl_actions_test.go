@@ -545,6 +545,7 @@ func TestSetFilesystemACLPathRefusals(t *testing.T) {
 		{"lock state unknown", "/mnt/tank/shares/docs", func(f *fsACLFake) { f.datasets[1]["locked"] = nil }, "tank/shares, which is locked or whose lock state could not be read"},
 		{"other pool", "/mnt/tank/shares/docs", func(f *fsACLFake) { f.datasets[1]["name"] = "scratch/shares" }, `not on a dataset of pool 'tank'`},
 		{"statfs fails", "/mnt/tank/shares/docs", func(f *fsACLFake) { f.fail["filesystem.statfs"] = rpcErr("boom") }, "failed to read the filesystem"},
+		{"statfs not found", "/mnt/tank/shares/docs", func(f *fsACLFake) { f.fail["filesystem.statfs"] = rpcErr("[ENOENT] Path not found") }, `path "/mnt/tank/shares/docs" not found`},
 		{"getacl fails", "/mnt/tank/shares/docs", func(f *fsACLFake) { f.fail["filesystem.getacl"] = rpcErr("boom") }, "failed to get the ACL"},
 		{"unknown acl type", "/mnt/tank/shares/docs", func(f *fsACLFake) {
 			f.acls["/mnt/tank/shares/docs"] = map[string]interface{}{"acltype": "NEWTYPE", "acl": []interface{}{}}
@@ -911,4 +912,19 @@ func TestSetFilesystemACLWarnsOnUnknownVersion(t *testing.T) {
 	assertContainsAll(t, "warnings", previewText(t, dry["warnings"]),
 		"only checked against TrueNAS 25.10", "runs a version that could not be read", "get_filesystem_acl")
 	assertNoSetACL(t, fake)
+}
+
+// get_filesystem_acl reports a path that vanishes before filesystem.getacl
+// as a short not-found error that still unwraps to the API error.
+func TestGetFilesystemACLNotFound(t *testing.T) {
+	f := newFSACLFake()
+	f.fail["filesystem.getacl"] = rpcErr("[ENOENT] Path /mnt/tank/shares/docs not found")
+	r, _ := f.registry(t)
+	_, err := r.CallTool(t.Context(), "get_filesystem_acl", map[string]interface{}{"path": "/mnt/tank/shares/docs"})
+	if err == nil || err.Error() != `path "/mnt/tank/shares/docs" not found` {
+		t.Fatalf("err = %v, want concise not-found error", err)
+	}
+	if !isENOENT(err) {
+		t.Error("not-found error should still unwrap to ENOENT")
+	}
 }
