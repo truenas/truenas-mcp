@@ -2757,6 +2757,81 @@ func TestNetworkInterfacePrimaryIPv4RemovalWarnings(t *testing.T) {
 		if n := strings.Count(out, "promote_secondaries"); n != 1 {
 			t.Errorf("promote_secondaries warning count = %d, want 1:\n%s", n, out)
 		}
+		if strings.Contains(out, "replaces it with") {
+			t.Errorf("existing address misdescribed as replacement:\n%s", out)
+		}
+		if !strings.Contains(out, "leaving existing 192.0.2.32/24") {
+			t.Errorf("expected leaving existing wording:\n%s", out)
+		}
+	})
+
+	t.Run("migrate_connection removing secondary does not mislabel it as kernel-primary or say replaced", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "192.0.2.20/24"}})
+		sim.setLocalIP("192.0.2.20")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":          "ens2",
+			"remove_aliases":     []interface{}{"192.0.2.20/24"},
+			"migrate_connection": true,
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		for _, bad := range []string{"kernel-primary", "promote_secondaries", "replaces it with"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("unexpected %q in secondary-removal migrate preview:\n%s", bad, out)
+			}
+		}
+		if !strings.Contains(out, "leaving existing 192.0.2.10/24") {
+			t.Errorf("expected leaving existing wording:\n%s", out)
+		}
+	})
+
+	t.Run("migrate_connection removing secondary while adding new address keeps primary without promote_secondaries warning", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "192.0.2.20/24"}})
+		sim.setLocalIP("192.0.2.20")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":          "ens2",
+			"remove_aliases":     []interface{}{"192.0.2.20/24"},
+			"add_aliases":        []interface{}{"192.0.2.30/24"},
+			"migrate_connection": true,
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		for _, bad := range []string{"kernel-primary", "promote_secondaries", "replaces it with"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("unexpected %q in secondary-removal preview:\n%s", bad, out)
+			}
+		}
+		if !strings.Contains(out, "adds 192.0.2.30/24, and keeps existing 192.0.2.10/24") {
+			t.Errorf("expected adds+keeps existing wording:\n%s", out)
+		}
+	})
+
+	t.Run("migrate_connection removing both primary and connected secondary names the actual kernel-primary", func(t *testing.T) {
+		r, sim, _ := netRegistry(t)
+		sim.setIface("ens2", simIface{static: []string{"192.0.2.10/24", "192.0.2.20/24"}})
+		sim.setLocalIP("192.0.2.20")
+
+		out, err := dryNet(t, r, map[string]interface{}{
+			"interface":          "ens2",
+			"remove_aliases":     []interface{}{"192.0.2.10/24", "192.0.2.20/24"},
+			"add_aliases":        []interface{}{"192.0.2.30/24"},
+			"migrate_connection": true,
+		})
+		if err != nil {
+			t.Fatalf("dry_run failed: %v", err)
+		}
+		if !strings.Contains(out, "removing the subnet's kernel-primary address (192.0.2.10/24)") {
+			t.Errorf("expected actual kernel-primary 192.0.2.10/24 in warning:\n%s", out)
+		}
+		if strings.Contains(out, "kernel-primary address (192.0.2.20/24)") {
+			t.Errorf("mislabeled secondary 192.0.2.20/24 as kernel-primary:\n%s", out)
+		}
 	})
 }
 
