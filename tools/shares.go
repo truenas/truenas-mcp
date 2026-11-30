@@ -1,7 +1,7 @@
 package tools
 
-// Share query tool and its handler (query_shares). create_smb_share and
-// create_nfs_share are registered from smb.go and nfs.go.
+// Share and block-export query tools (query_shares, query_iscsi_extents).
+// create_smb_share and create_nfs_share are registered from smb.go and nfs.go.
 
 import (
 	"context"
@@ -31,6 +31,34 @@ func (r *Registry) registerShareTools() {
 			},
 		},
 		Handler: handleQueryShares,
+	}
+
+	// iSCSI extents query
+	r.tools["query_iscsi_extents"] = Tool{
+		Definition: mcp.Tool{
+			Name:        "query_iscsi_extents",
+			Description: "Query iSCSI extents (zvols, physical disks, or files exposed via iSCSI). Returns allow-listed extent fields including id, name, type, disk, path, filesize, blocksize, serial, naa, ro, enabled, and locked.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"type": map[string]interface{}{
+						"type":        "string",
+						"enum":        []string{"DISK", "FILE"},
+						"description": "Optional filter by extent type: DISK (zvol or physical disk) or FILE",
+					},
+					"enabled_only": map[string]interface{}{
+						"type":        "boolean",
+						"description": "If true, return only enabled extents (default: false)",
+						"default":     false,
+					},
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional exact extent name filter",
+					},
+				},
+			},
+		},
+		Handler: handleQueryISCSIExtents,
 	}
 }
 
@@ -79,6 +107,46 @@ func handleQueryShares(ctx context.Context, client *truenas.Client, args map[str
 	formatted, err := json.MarshalIndent(response, "", "  ")
 	if err != nil {
 		return "", err
+	}
+
+	return string(formatted), nil
+}
+
+func handleQueryISCSIExtents(ctx context.Context, client *truenas.Client, args map[string]interface{}) (string, error) {
+	filters := []interface{}{}
+	if extentType, ok := args["type"].(string); ok && extentType != "" {
+		filters = append(filters, []interface{}{"type", "=", extentType})
+	}
+	if enabledOnly, ok := args["enabled_only"].(bool); ok && enabledOnly {
+		filters = append(filters, []interface{}{"enabled", "=", true})
+	}
+	if name, ok := args["name"].(string); ok && name != "" {
+		filters = append(filters, []interface{}{"name", "=", name})
+	}
+
+	result, err := client.Call(ctx, "iscsi.extent.query", filters, map[string]interface{}{"select": iscsiExtentQuerySelect})
+	if err != nil {
+		return "", fmt.Errorf("failed to query iSCSI extents: %w", err)
+	}
+
+	var extents []map[string]interface{}
+	if err := json.Unmarshal(result, &extents); err != nil {
+		return "", fmt.Errorf("failed to parse iSCSI extents: %w", err)
+	}
+
+	simplified := make([]map[string]interface{}, 0, len(extents))
+	for _, extent := range extents {
+		simplified = append(simplified, simplifyISCSIExtent(extent))
+	}
+
+	response := map[string]interface{}{
+		"extents":      simplified,
+		"extent_count": len(simplified),
+	}
+
+	formatted, err := json.MarshalIndent(response, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("failed to format response: %w", err)
 	}
 
 	return string(formatted), nil

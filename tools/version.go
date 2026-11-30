@@ -67,6 +67,7 @@ var toolVersion = map[string]VersionRange{
 	"query_datasets":            {Min: truenas.MinSupported},
 	"query_snapshots":           {Min: truenas.MinSupported},
 	"query_shares":              {Min: truenas.MinSupported},
+	"query_iscsi_extents":       {Min: truenas.MinSupported},
 	"query_vms":                 {Min: truenas.MinSupported},
 	"get_vm_guest_ips":          {Min: truenas.MustParseVersion("28.0")},
 	"create_vm":                 {Min: truenas.MinSupported},

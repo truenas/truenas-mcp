@@ -509,7 +509,11 @@ func TestUpdateNetworkConfigDryRunTokenAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preview := decode(t, out)
+	env := decode(t, out)
+	if env["status"] != "confirmation_required" || env["dry_run"] != true || env["executed"] != false || env["confirmation_token"] == nil {
+		t.Errorf("preview envelope: %s", out)
+	}
+	preview := env["preview"].(map[string]interface{})
 	if preview["dry_run"] != true || preview["executed"] != false {
 		t.Errorf("preview flags: %s", out)
 	}
@@ -605,7 +609,11 @@ func TestNetworkInterfaceCommitCheckinThenGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preview := decode(t, out)
+	env := decode(t, out)
+	if env["status"] != "confirmation_required" || env["confirmation_token"] == nil {
+		t.Fatalf("dry_run envelope = %s", out)
+	}
+	preview := env["preview"].(map[string]interface{})
 	actions := preview["planned_actions"].([]interface{})
 	if len(actions) != 3 || actions[1].(map[string]interface{})["target"] != "interface.commit" {
 		t.Fatalf("actions = %v", actions)
@@ -1470,7 +1478,8 @@ func TestNetworkInterfaceDHCPTransitions(t *testing.T) {
 			if dryErr != nil {
 				t.Fatalf("dry_run failed: %v", dryErr)
 			}
-			preview := decode(t, dryOut)
+			env := decode(t, dryOut)
+			preview := env["preview"].(map[string]interface{})
 			curState := preview["current_state"].(map[string]interface{})
 			if curState["ipv4_dhcp"] != tc.iface.ipv4DHCP {
 				t.Errorf("current_state.ipv4_dhcp = %v, want %v", curState["ipv4_dhcp"], tc.iface.ipv4DHCP)
@@ -2398,7 +2407,7 @@ func TestNetworkInterfaceAliasOrderAndPrimaryAlias(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dry_run failed: %v", err)
 		}
-		preview := decode(t, dryOut)
+		preview := decode(t, dryOut)["preview"].(map[string]interface{})
 		actions := preview["planned_actions"].([]interface{})
 		details := actions[0].(map[string]interface{})["details"].(map[string]interface{})
 		gotPlanned := toStrings(details["aliases"])
@@ -2478,7 +2487,7 @@ func TestNetworkInterfaceAliasOrderAndPrimaryAlias(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dry_run failed: %v", err)
 		}
-		dryFacts := strings.Join(toStrings(decode(t, dryOut)["confirm_summary"].(map[string]interface{})["facts"]), "\n")
+		dryFacts := strings.Join(toStrings(decode(t, dryOut)["preview"].(map[string]interface{})["confirm_summary"].(map[string]interface{})["facts"]), "\n")
 		if !strings.Contains(dryFacts, "primary alias: 192.0.2.10/24 -> 192.0.2.32/24") {
 			t.Errorf("preview missing primary alias transition:\n%s", dryOut)
 		}
@@ -2612,10 +2621,11 @@ func TestNetworkInterfacePrimaryIPv4RemovalWarnings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected warning only, got error: %v", err)
 		}
-		preview := decode(t, out)
-		if preview["status"] == "blocked" {
+		env := decode(t, out)
+		if env["status"] == "blocked" {
 			t.Fatalf("expected warning only, got blocked: %s", out)
 		}
+		preview := env["preview"].(map[string]interface{})
 		warnings := strings.Join(toStrings(preview["warnings"]), "\n")
 		for _, want := range []string{
 			"HIGH RISK",
@@ -2654,7 +2664,7 @@ func TestNetworkInterfacePrimaryIPv4RemovalWarnings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dry_run failed: %v", err)
 		}
-		warnings := strings.Join(toStrings(decode(t, out)["warnings"]), "\n")
+		warnings := strings.Join(toStrings(decode(t, out)["preview"].(map[string]interface{})["warnings"]), "\n")
 		for _, want := range []string{
 			"net.ipv4.conf.ens2.promote_secondaries is 0",
 			"192.0.2.10/24",
@@ -2684,7 +2694,7 @@ func TestNetworkInterfacePrimaryIPv4RemovalWarnings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dry_run failed: %v", err)
 		}
-		warnings := strings.Join(toStrings(decode(t, out)["warnings"]), "\n")
+		warnings := strings.Join(toStrings(decode(t, out)["preview"].(map[string]interface{})["warnings"]), "\n")
 		if !strings.Contains(warnings, "HIGH RISK") || !strings.Contains(warnings, "promote_secondaries is 0") {
 			t.Errorf("expected strong promote_secondaries warning when DHCP drops primary:\n%s", warnings)
 		}

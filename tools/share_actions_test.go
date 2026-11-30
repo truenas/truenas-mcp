@@ -317,7 +317,18 @@ func assertNoShareWrites(t *testing.T, fake *fakeMiddleware) {
 
 func dryRunOf(t *testing.T, r *Registry, tool string, args map[string]interface{}) map[string]interface{} {
 	t.Helper()
-	return callTool(t, r, tool, mergeArgs(args, map[string]interface{}{"dry_run": true}))
+	resp := callTool(t, r, tool, mergeArgs(args, map[string]interface{}{"dry_run": true}))
+	if resp["status"] != "confirmation_required" || resp["executed"] != false || resp["dry_run"] != true {
+		t.Fatalf("%s dry_run envelope = %v", tool, resp)
+	}
+	if tok, _ := resp["confirmation_token"].(string); tok == "" {
+		t.Fatalf("%s dry_run missing confirmation_token: %v", tool, resp)
+	}
+	preview, ok := resp["preview"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("%s dry_run missing preview: %v", tool, resp)
+	}
+	return preview
 }
 
 func plannedDetails(t *testing.T, dry map[string]interface{}) map[string]interface{} {

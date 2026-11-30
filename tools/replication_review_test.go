@@ -256,7 +256,7 @@ func TestRunReplicationDisabledByVersion(t *testing.T) {
 
 	r, fake, _ = newRunRegistry(t, []interface{}{disabled()}, nil, nil, &snaps, &runFake{})
 	setNASVersion(t, r, fake, "27.0.0")
-	resp := callTool(t, r, "run_replication", map[string]interface{}{"task_id": 1.0, "dry_run": true})
+	resp := dryRunOf(t, r, "run_replication", map[string]interface{}{"task_id": 1.0})
 	if w := strings.Join(toStrings(resp["warnings"]), "|"); !strings.Contains(w, "disabled") || !strings.Contains(w, "still runs it") {
 		t.Errorf("27: warnings = %v", w)
 	}

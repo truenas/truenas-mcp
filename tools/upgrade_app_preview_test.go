@@ -24,11 +24,11 @@ func upgradePreview(t *testing.T, r *Registry, explicit bool, extra map[string]i
 		t.Fatal(err)
 	}
 	reply := decode(t, out)
-	if explicit {
-		return reply, nil
-	}
 	if reply["status"] != "confirmation_required" {
-		t.Fatalf("no confirm: want confirmation_required, got %v", reply)
+		t.Fatalf("explicit=%v: want confirmation_required, got %v", explicit, reply)
+	}
+	if tok, _ := reply["confirmation_token"].(string); tok == "" {
+		t.Fatalf("explicit=%v: missing confirmation_token: %v", explicit, reply)
 	}
 	return reply["preview"].(map[string]interface{}), reply
 }

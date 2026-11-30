@@ -492,12 +492,9 @@ func TestReleaseSnapshotConfirmFlow(t *testing.T) {
 func TestReleaseSnapshotDryRun(t *testing.T) {
 	f := newSnapActionFake()
 	r, fake := f.registry(t)
-	resp := callTool(t, r, "release_snapshot", map[string]interface{}{"snapshot": "tank/data@held-1", "dry_run": true})
+	resp := dryRunOf(t, r, "release_snapshot", map[string]interface{}{"snapshot": "tank/data@held-1"})
 	if n := len(fake.called("pool.snapshot.release")); n != 0 {
 		t.Fatalf("dry run sent pool.snapshot.release %d time(s)", n)
-	}
-	if _, ok := resp["confirmation_token"]; ok {
-		t.Error("dry run issued a token")
 	}
 	if w := previewText(t, resp["warnings"]); !strings.Contains(w, "is deletable again") {
 		t.Errorf("warnings = %s", w)
@@ -558,7 +555,7 @@ func TestReleaseSnapshotErrors(t *testing.T) {
 	f := newSnapActionFake()
 	f.failRet = true
 	r, fake := f.registry(t)
-	resp := callTool(t, r, "release_snapshot", map[string]interface{}{"snapshot": "tank/data@held-1", "dry_run": true})
+	resp := dryRunOf(t, r, "release_snapshot", map[string]interface{}{"snapshot": "tank/data@held-1"})
 	if w := previewText(t, resp["warnings"]); !strings.Contains(w, "Could not check whether retention") {
 		t.Errorf("warnings = %s", w)
 	}

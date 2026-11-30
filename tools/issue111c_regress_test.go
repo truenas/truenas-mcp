@@ -118,13 +118,20 @@ func TestDeleteBootEnvironmentDryRunListsBlocked(t *testing.T) {
 		t.Fatalf("want a ReplyError, got %T %v", err, err)
 	}
 	out = reply.Reply
-	var preview struct {
-		Blocked  []string `json:"blocked"`
-		Warnings []string `json:"warnings"`
+	var env struct {
+		Status  string `json:"status"`
+		Preview struct {
+			Blocked  []string `json:"blocked"`
+			Warnings []string `json:"warnings"`
+		} `json:"preview"`
 	}
-	if err := json.Unmarshal([]byte(out), &preview); err != nil {
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
 		t.Fatalf("preview is not JSON: %v\n%s", err, out)
 	}
+	if env.Status != "blocked" {
+		t.Fatalf("status = %q, want blocked:\n%s", env.Status, out)
+	}
+	preview := env.Preview
 	if len(preview.Blocked) == 0 {
 		t.Fatalf("dry-run preview lists no blocked reasons:\n%s", out)
 	}

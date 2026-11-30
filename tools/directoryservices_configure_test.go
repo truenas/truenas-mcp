@@ -586,7 +586,7 @@ func TestConfigureDirectoryServiceDryRunShowsExactPayload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		check(t, out, false)
+		check(t, out, true)
 		if len(fake.called("directoryservices.update")) != 0 {
 			t.Error("dry run called directoryservices.update")
 		}
@@ -608,7 +608,7 @@ func TestConfigureDirectoryServiceDryRunShowsExactPayload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		check(t, out, false)
+		check(t, out, true)
 		if len(fake.called("directoryservices.update")) != 0 {
 			t.Error("dry run called directoryservices.update")
 		}
@@ -874,10 +874,17 @@ func TestLeaveDirectoryServiceDryRunPastPreChecks(t *testing.T) {
 				t.Errorf("dry run leaked the password:\n%s", out)
 			}
 
-			var got DryRunResult
-			if err := json.Unmarshal([]byte(out), &got); err != nil {
+			var env struct {
+				Status  string       `json:"status"`
+				Preview DryRunResult `json:"preview"`
+			}
+			if err := json.Unmarshal([]byte(out), &env); err != nil {
 				t.Fatalf("not JSON: %v\n%s", err, out)
 			}
+			if env.Status != "confirmation_required" {
+				t.Fatalf("status = %q\n%s", env.Status, out)
+			}
+			got := env.Preview
 			dry, executed := true, false
 			want := DryRunResult{
 				Tool:         "leave_directory_service",

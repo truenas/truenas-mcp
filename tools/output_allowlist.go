@@ -61,6 +61,17 @@ var (
 		"security", "expose_snapshots", "locked", "aliases",
 	}
 
+	iscsiExtentFields = []string{
+		"id", "name", "type", "disk", "path", "filesize", "blocksize", "pblocksize",
+		"avail_threshold", "comment", "serial", "naa", "insecure_tpc", "xen", "rpm",
+		"ro", "enabled", "vendor", "locked",
+	}
+	iscsiExtentQuerySelect = []interface{}{
+		"id", "name", "type", "disk", "path", "filesize", "blocksize", "pblocksize",
+		"avail_threshold", "comment", "serial", "naa", "insecure_tpc", "xen", "rpm",
+		"ro", "enabled", "vendor", "locked",
+	}
+
 	// Alert "key" is omitted: it is a non-secret dedup id, but the
 	// redaction backstop would mask any bare field named key. uuid is
 	// the identifier dismiss_alert and restore_alert use. mail is omitted
@@ -236,6 +247,10 @@ func simplifySMBShare(share map[string]interface{}) map[string]interface{} {
 
 func simplifyNFSShare(share map[string]interface{}) map[string]interface{} {
 	return pickAllowed(share, nfsShareFields)
+}
+
+func simplifyISCSIExtent(extent map[string]interface{}) map[string]interface{} {
+	return pickAllowed(extent, iscsiExtentFields)
 }
 
 func simplifyAlert(alert map[string]interface{}) map[string]interface{} {

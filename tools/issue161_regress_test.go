@@ -136,17 +136,23 @@ func deleteAppDryRun(t *testing.T, r *Registry) string {
 
 func deleteAppPreviewState(t *testing.T, out string) (state map[string]interface{}, warnings []string) {
 	t.Helper()
-	var preview struct {
+	var env struct {
+		Preview      json.RawMessage        `json:"preview"`
 		CurrentState map[string]interface{} `json:"current_state"`
 		Warnings     []string               `json:"warnings"`
 	}
-	if err := json.Unmarshal([]byte(out), &preview); err != nil {
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
 		t.Fatalf("preview is not JSON: %v\n%s", err, out)
 	}
-	if preview.CurrentState == nil {
+	if env.CurrentState == nil && len(env.Preview) > 0 {
+		if err := json.Unmarshal(env.Preview, &env); err != nil {
+			t.Fatalf("nested preview is not JSON: %v\n%s", err, out)
+		}
+	}
+	if env.CurrentState == nil {
 		t.Fatalf("preview has no current_state: %s", out)
 	}
-	return preview.CurrentState, preview.Warnings
+	return env.CurrentState, env.Warnings
 }
 
 func storagePathsOf(t *testing.T, state map[string]interface{}) []string {

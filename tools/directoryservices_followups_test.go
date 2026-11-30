@@ -192,10 +192,13 @@ func TestConfigureDirectoryServiceBareDisable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got DryRunResult
-		if err := json.Unmarshal([]byte(out), &got); err != nil {
+		var env struct {
+			Preview DryRunResult `json:"preview"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
 			t.Fatalf("not JSON: %v\n%s", err, out)
 		}
+		got := env.Preview
 		a := got.PlannedActions[0]
 		if a.Operation != "disable" || a.Target != "ACTIVEDIRECTORY" || a.Description != "Call directoryservices.update to disable ACTIVEDIRECTORY" {
 			t.Errorf("first action = %+v", a)
@@ -224,10 +227,13 @@ func TestConfigureDirectoryServiceBareDisable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got DryRunResult
-		if err := json.Unmarshal([]byte(out), &got); err != nil {
+		var env struct {
+			Preview DryRunResult `json:"preview"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
 			t.Fatalf("not JSON: %v\n%s", err, out)
 		}
+		got := env.Preview
 		if len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "nothing to disable") {
 			t.Errorf("warnings = %v, want only the nothing-to-disable notice", got.Warnings)
 		}
