@@ -2,9 +2,12 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/truenas/truenas-mcp/truenas"
 )
 
 func TestCreateDatasetSendsReadonlyAsString(t *testing.T) {
@@ -289,4 +292,135 @@ func TestValidateEncryptionOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateDatasetZvol80PercentLimit(t *testing.T) {
+	const availBytes = int64(100) * (1 << 30) // 100 GiB
+	const maxBytes = int64(80) * (1 << 30)    // 80 GiB
+
+	makeClient := func(t *testing.T, datasets map[string]int64, createErr map[string]interface{}) (*truenas.Client, *fakeMiddleware) {
+		t.Helper()
+		fake := &fakeMiddleware{
+			results: map[string]interface{}{
+				"pool.query": []interface{}{map[string]interface{}{"name": "tank", "status": "ONLINE"}},
+			},
+			handle: func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+				switch method {
+				case "pool.dataset.query":
+					var p []interface{}
+					_ = json.Unmarshal(params, &p)
+					var want string
+					if len(p) > 0 {
+						if filters, ok := p[0].([]interface{}); ok && len(filters) > 0 {
+							if cond, ok := filters[0].([]interface{}); ok && len(cond) == 3 {
+								want, _ = cond[2].(string)
+							}
+						}
+					}
+					if avail, ok := datasets[want]; ok {
+						return []interface{}{map[string]interface{}{
+							"id":        want,
+							"name":      want,
+							"available": map[string]interface{}{"parsed": float64(avail)},
+						}}, nil, true
+					}
+					return []interface{}{}, nil, true
+				case "pool.dataset.create":
+					if createErr != nil {
+						return nil, createErr, true
+					}
+					return map[string]interface{}{"id": "tank/vol", "name": "tank/vol", "type": "VOLUME", "pool": "tank"}, nil, true
+				}
+				return nil, nil, false
+			},
+		}
+		return newFakeClientFrom(t, fake)
+	}
+
+	t.Run("dry run refuses zvol larger than 80 percent of parent available space", func(t *testing.T) {
+		client, fake := makeClient(t, map[string]int64{"tank": availBytes}, nil)
+		_, err := handleCreateDataset(context.Background(), client, map[string]interface{}{
+			"name":    "tank/bigvol",
+			"type":    "VOLUME",
+			"volsize": float64(maxBytes + 1),
+			"dry_run": true,
+		})
+		if err == nil {
+			t.Fatal("expected dry_run error for oversized zvol")
+		}
+		for _, want := range []string{"80%", "exceeds", "tank"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error missing %q: %v", want, err)
+			}
+		}
+		for _, c := range fake.calls {
+			if c.Method == "pool.dataset.create" {
+				t.Fatal("pool.dataset.create should not have been called")
+			}
+		}
+	})
+
+	t.Run("dry run allows zvol at exactly 80 percent of available space", func(t *testing.T) {
+		client, _ := makeClient(t, map[string]int64{"tank": availBytes}, nil)
+		out, err := handleCreateDataset(context.Background(), client, map[string]interface{}{
+			"name":    "tank/okvol",
+			"type":    "VOLUME",
+			"volsize": float64(maxBytes),
+			"dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error at 80%% boundary: %v", err)
+		}
+		if !strings.Contains(out, `"dry_run": true`) {
+			t.Errorf("expected dry_run preview, got: %s", out)
+		}
+	})
+
+	t.Run("missing intermediate ancestor checks nearest existing ancestor", func(t *testing.T) {
+		client, _ := makeClient(t, map[string]int64{"tank": availBytes}, nil)
+		_, err := handleCreateDataset(context.Background(), client, map[string]interface{}{
+			"name":    "tank/newparent/bigvol",
+			"type":    "VOLUME",
+			"volsize": float64(90 * (1 << 30)),
+			"dry_run": true,
+		})
+		if err == nil {
+			t.Fatal("expected dry_run refusal when nearest existing ancestor lacks space")
+		}
+		if !strings.Contains(err.Error(), "80%") || !strings.Contains(err.Error(), "tank") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("real call API error omits Request and Params block", func(t *testing.T) {
+		client, _ := makeClient(t, map[string]int64{}, map[string]interface{}{
+			"code":    -32001,
+			"message": "Validation error",
+			"data": map[string]interface{}{
+				"error":   22,
+				"errname": "EINVAL",
+				"reason":  "[EINVAL] pool_dataset_create.volsize: Volume size cannot be larger than 80% of available space.",
+				"extra": []interface{}{
+					[]interface{}{"pool_dataset_create.volsize", "Volume size cannot be larger than 80% of available space.", 22},
+				},
+			},
+		})
+		_, err := handleCreateDataset(context.Background(), client, map[string]interface{}{
+			"name":    "tank/bigvol",
+			"type":    "VOLUME",
+			"volsize": float64(90 * (1 << 30)),
+		})
+		if err == nil {
+			t.Fatal("expected API error")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Volume size cannot be larger than 80% of available space.") {
+			t.Errorf("missing server reason in error: %s", msg)
+		}
+		for _, bad := range []string{"Request:", "Method:", "Params:", "Details:", "Trace:"} {
+			if strings.Contains(msg, bad) {
+				t.Errorf("error still contains raw %q block:\n%s", bad, msg)
+			}
+		}
+	})
 }
