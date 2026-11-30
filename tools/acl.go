@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -110,7 +111,7 @@ func handleGetShareACL(ctx context.Context, client *truenas.Client, args map[str
 		if hasID {
 			return "", fmt.Errorf("SMB share id %d not found", int(id))
 		}
-		return "", fmt.Errorf("SMB share %q not found", name)
+		return "", fmt.Errorf("SMB share %q not found", truncateErrValue(name))
 	}
 	share := shares[0]
 
@@ -120,7 +121,7 @@ func handleGetShareACL(ctx context.Context, client *truenas.Client, args map[str
 	}
 	raw, err = client.Call(ctx, "sharing.smb.getacl", map[string]interface{}{"share_name": aclName})
 	if err != nil {
-		return "", fmt.Errorf("failed to get ACL of SMB share %q: %w", aclName, err)
+		return "", wrapShortAPIError(fmt.Sprintf("failed to get ACL of SMB share %q", truncateErrValue(aclName)), err)
 	}
 	var acl struct {
 		ShareACL []map[string]interface{} `json:"share_acl"`
@@ -195,6 +196,62 @@ func shareACLContext(share map[string]interface{}) map[string]interface{} {
 	return out
 }
 
+// maxErrValueBytes bounds user-supplied paths and names echoed in error
+// messages so a multi-kilobyte argument is truncated instead of echoed whole.
+const maxErrValueBytes = 200
+
+func truncateErrValue(s string) string {
+	cut, truncated := truncateUTF8Bytes(s, maxErrValueBytes)
+	if !truncated {
+		return s
+	}
+	return cut + "..."
+}
+
+func shortAPIErrMsg(apiErr *truenas.APICallError) string {
+	msg := strings.TrimSpace(apiErr.Message)
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = strings.TrimSpace(msg[:i])
+	}
+	if msg == "" {
+		return fmt.Sprintf("API error (code %d)", apiErr.Code)
+	}
+	return truncateErrValue(msg)
+}
+
+type pathNotFoundError struct {
+	path string
+	err  error
+}
+
+func (e *pathNotFoundError) Error() string {
+	return fmt.Sprintf("path %q not found", truncateErrValue(e.path))
+}
+
+func (e *pathNotFoundError) Unwrap() error { return e.err }
+
+type shortAPIError struct {
+	prefix string
+	apiErr *truenas.APICallError
+}
+
+func (e *shortAPIError) Error() string {
+	return fmt.Sprintf("%s: %s", e.prefix, shortAPIErrMsg(e.apiErr))
+}
+
+func (e *shortAPIError) Unwrap() error { return e.apiErr }
+
+// wrapShortAPIError wraps err with prefix while omitting the raw
+// Request/Method/Params block of a truenas.APICallError and truncating long
+// server messages. Unwrap preserves errors.As matching against the API error.
+func wrapShortAPIError(prefix string, err error) error {
+	var apiErr *truenas.APICallError
+	if errors.As(err, &apiErr) {
+		return &shortAPIError{prefix: prefix, apiErr: apiErr}
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
 // validateACLPath accepts only absolute, canonical paths under
 // /mnt/<pool> and returns the path without a trailing slash. Hidden
 // top-level mounts such as /mnt/.ix-apps are system paths and refused.
@@ -206,25 +263,25 @@ func validateACLPath(p string) (string, error) {
 		return "", fmt.Errorf("path contains control characters")
 	}
 	if !strings.HasPrefix(p, "/") {
-		return "", fmt.Errorf("path must be absolute, under /mnt/<pool> (got %q)", p)
+		return "", fmt.Errorf("path must be absolute, under /mnt/<pool> (got %q)", truncateErrValue(p))
 	}
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("path must not contain '..' (got %q)", p)
+			return "", fmt.Errorf("path must not contain '..' (got %q)", truncateErrValue(p))
 		}
 	}
 	if len(p) > 1 {
 		p = strings.TrimSuffix(p, "/")
 	}
 	if !strings.HasPrefix(p, "/mnt/") {
-		return "", fmt.Errorf("only paths under /mnt/<pool> are allowed; %q is outside the storage pools", p)
+		return "", fmt.Errorf("only paths under /mnt/<pool> are allowed; %q is outside the storage pools", truncateErrValue(p))
 	}
 	if path.Clean(p) != p {
-		return "", fmt.Errorf("path must not contain empty or '.' segments (got %q)", p)
+		return "", fmt.Errorf("path must not contain empty or '.' segments (got %q)", truncateErrValue(p))
 	}
 	pool, _, _ := strings.Cut(strings.TrimPrefix(p, "/mnt/"), "/")
 	if strings.HasPrefix(pool, ".") {
-		return "", fmt.Errorf("%q is a system path, not a pool", "/mnt/"+pool)
+		return "", fmt.Errorf("%q is a system path, not a pool", truncateErrValue("/mnt/"+pool))
 	}
 	return p, nil
 }
@@ -241,7 +298,10 @@ const (
 func statACLPath(ctx context.Context, client *truenas.Client, p string) (map[string]interface{}, error) {
 	raw, err := client.Call(ctx, "filesystem.stat", p)
 	if err != nil {
-		return nil, fmt.Errorf("failed to stat %s: %w", p, err)
+		if isENOENT(err) {
+			return nil, &pathNotFoundError{path: p, err: err}
+		}
+		return nil, wrapShortAPIError(fmt.Sprintf("failed to stat %s", truncateErrValue(p)), err)
 	}
 	var st map[string]interface{}
 	if err := json.Unmarshal(raw, &st); err != nil {
@@ -268,7 +328,7 @@ func resolveACLPath(ctx context.Context, client *truenas.Client, p string) (stri
 		comps = strings.Split(rest, "/")
 	}
 	if len(comps) > maxACLPathDepth {
-		return "", nil, fmt.Errorf("path has more than %d components below /mnt/%s", maxACLPathDepth, pool)
+		return "", nil, fmt.Errorf("path has more than %d components below /mnt/%s", maxACLPathDepth, truncateErrValue(pool))
 	}
 
 	pools := map[string]map[string]interface{}{}
@@ -282,10 +342,10 @@ func resolveACLPath(ctx context.Context, client *truenas.Client, p string) (stri
 			return nil, err
 		}
 		if typ, _ := st["type"].(string); typ != "DIRECTORY" {
-			return nil, fmt.Errorf("%s is not a pool mountpoint (type %v)", root, st["type"])
+			return nil, fmt.Errorf("%s is not a pool mountpoint (type %v)", truncateErrValue(root), st["type"])
 		}
 		if mnt, _ := st["is_mountpoint"].(bool); !mnt {
-			return nil, fmt.Errorf("%s is not a pool mountpoint", root)
+			return nil, fmt.Errorf("%s is not a pool mountpoint", truncateErrValue(root))
 		}
 		pools[name] = st
 		return st, nil
@@ -307,16 +367,16 @@ func resolveACLPath(ctx context.Context, client *truenas.Client, p string) (stri
 				break
 			}
 			if hops++; hops > maxACLSymlinkHops {
-				return "", nil, fmt.Errorf("too many symlinks in %s", p)
+				return "", nil, fmt.Errorf("too many symlinks in %s", truncateErrValue(p))
 			}
 			real, _ := st["realpath"].(string)
 			resolved, err := validateACLPath(real)
 			if err != nil {
-				return "", nil, fmt.Errorf("%s resolves to %s, which is outside /mnt/<pool>; refusing the path", next, real)
+				return "", nil, fmt.Errorf("%s resolves to %s, which is outside /mnt/<pool>; refusing the path", truncateErrValue(next), truncateErrValue(real))
 			}
 			name, _, _ := strings.Cut(strings.TrimPrefix(resolved, "/mnt/"), "/")
 			if _, err := poolRoot(name); err != nil {
-				return "", nil, fmt.Errorf("%s resolves to %s: %w; refusing the path", next, resolved, err)
+				return "", nil, fmt.Errorf("%s resolves to %s: %w; refusing the path", truncateErrValue(next), truncateErrValue(resolved), err)
 			}
 			next = resolved
 			if st, err = statACLPath(ctx, client, next); err != nil {
@@ -349,7 +409,10 @@ func handleGetFilesystemACL(ctx context.Context, client *truenas.Client, args ma
 	// and a link changed in between is the same race as above.
 	raw, err := client.Call(ctx, "filesystem.getacl", target, simplified, true)
 	if err != nil {
-		return "", fmt.Errorf("failed to get ACL of %s: %w", target, err)
+		if isENOENT(err) {
+			return "", &pathNotFoundError{path: target, err: err}
+		}
+		return "", wrapShortAPIError(fmt.Sprintf("failed to get ACL of %s", truncateErrValue(target)), err)
 	}
 	var acl map[string]interface{}
 	if err := json.Unmarshal(raw, &acl); err != nil {

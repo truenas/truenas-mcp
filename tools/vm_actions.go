@@ -2198,7 +2198,7 @@ func matchVMRow(rows []map[string]interface{}, vmID int, hasID bool, name string
 	if hasID {
 		return nil, fmt.Errorf("VM with id %d not found", vmID)
 	}
-	return nil, fmt.Errorf("VM %q not found", name)
+	return nil, fmt.Errorf("VM %q not found", truncateErrValue(name))
 }
 
 func resolveVMRowWithStatus(ctx context.Context, client *truenas.Client, matched map[string]interface{}) (*resolvedVM, error) {

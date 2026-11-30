@@ -971,7 +971,7 @@ func planCreateSnapshot(ctx context.Context, client *truenas.Client, args map[st
 		return nil, fmt.Errorf("failed to look up dataset: %w", err)
 	}
 	if len(covered) == 0 {
-		return nil, fmt.Errorf("dataset '%s' not found", dataset)
+		return nil, fmt.Errorf("dataset '%s' not found", truncateErrValue(dataset))
 	}
 
 	var blocked []string

@@ -669,3 +669,31 @@ func TestACLToolsAreReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestNotFoundLongValueTruncated(t *testing.T) {
+	r, _ := newACLFake(t, map[string]interface{}{
+		"sharing.smb.query": []interface{}{},
+	}, nil)
+
+	longName := strings.Repeat("x", 3000)
+	_, err := r.CallTool(t.Context(), "get_share_acl", map[string]interface{}{"share_name": longName})
+	if err == nil {
+		t.Fatal("expected error for unknown long share name")
+	}
+	msg := err.Error()
+	if len(msg) > maxErrValueBytes+64 {
+		t.Errorf("error too long (%d bytes): %s", len(msg), msg)
+	}
+	if !strings.Contains(msg, "...") || !strings.Contains(msg, "not found") {
+		t.Errorf("expected truncated not-found error, got: %q", msg)
+	}
+
+	longBadPath := "/etc/" + strings.Repeat("z", 3000)
+	_, err = r.CallTool(t.Context(), "get_filesystem_acl", map[string]interface{}{"path": longBadPath})
+	if err == nil {
+		t.Fatal("expected validation error for long outside path")
+	}
+	if len(err.Error()) > maxErrValueBytes+128 {
+		t.Errorf("validation error too long (%d bytes): %s", len(err.Error()), err.Error())
+	}
+}

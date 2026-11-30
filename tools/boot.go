@@ -239,7 +239,7 @@ func planDeleteBootEnvironment(ctx context.Context, client *truenas.Client, args
 		}
 	}
 	if env == nil {
-		return nil, fmt.Errorf("boot environment '%s' not found", id)
+		return nil, fmt.Errorf("boot environment '%s' not found", truncateErrValue(id))
 	}
 
 	active, _ := env["active"].(bool)

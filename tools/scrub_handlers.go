@@ -1394,7 +1394,7 @@ func getPoolByName(ctx context.Context, client *truenas.Client, poolName string)
 	}
 
 	if len(pools) == 0 {
-		return nil, fmt.Errorf("pool '%s' not found", poolName)
+		return nil, fmt.Errorf("pool '%s' not found", truncateErrValue(poolName))
 	}
 
 	return pools[0], nil

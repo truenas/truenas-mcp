@@ -606,7 +606,7 @@ func planRollbackSnapshot(ctx context.Context, client *truenas.Client, args map[
 		return nil, err
 	}
 	if t == nil {
-		return nil, fmt.Errorf("snapshot '%s' not found", id)
+		return nil, fmt.Errorf("snapshot '%s' not found", truncateErrValue(id))
 	}
 	target := *t
 
@@ -883,7 +883,7 @@ func planDeleteSnapshot(ctx context.Context, client *truenas.Client, args map[st
 		return nil, err
 	}
 	if target == nil {
-		return nil, fmt.Errorf("snapshot '%s' not found", id)
+		return nil, fmt.Errorf("snapshot '%s' not found", truncateErrValue(id))
 	}
 	affected := []snapDetail{*target}
 	if recursive {

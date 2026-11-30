@@ -623,7 +623,7 @@ func planDeleteDataset(ctx context.Context, client *truenas.Client, args map[str
 		}
 	}
 	if targetRow == nil {
-		return nil, fmt.Errorf("dataset %q not found", name)
+		return nil, fmt.Errorf("dataset %q not found", truncateErrValue(name))
 	}
 	sort.Slice(childRows, func(i, j int) bool {
 		ni, _ := childRows[i]["name"].(string)
@@ -1090,7 +1090,7 @@ func planUpdateDataset(ctx context.Context, client *truenas.Client, args map[str
 		}
 	}
 	if row == nil {
-		return nil, fmt.Errorf("dataset %q not found", name)
+		return nil, fmt.Errorf("dataset %q not found", truncateErrValue(name))
 	}
 
 	dsType, _ := row["type"].(string)

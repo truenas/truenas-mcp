@@ -651,7 +651,7 @@ func queryInterface(ctx context.Context, client *truenas.Client, name string) (m
 		return nil, err
 	}
 	if len(ifaces) == 0 {
-		return nil, fmt.Errorf("interface %q not found (see query_network_interfaces)", name)
+		return nil, fmt.Errorf("interface %q not found (see query_network_interfaces)", truncateErrValue(name))
 	}
 	return ifaces[0], nil
 }
@@ -947,7 +947,7 @@ func handleQueryNetworkInterfaces(ctx context.Context, client *truenas.Client, a
 		return "", err
 	}
 	if name != "" && len(ifaces) == 0 {
-		return "", fmt.Errorf("interface %q not found", name)
+		return "", fmt.Errorf("interface %q not found", truncateErrValue(name))
 	}
 	localIP, _ := websocketLocalIP(ctx, client)
 	views := make([]map[string]interface{}, 0, len(ifaces))

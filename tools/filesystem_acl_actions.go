@@ -141,11 +141,14 @@ func readACLPathFS(ctx context.Context, client *truenas.Client, p string) (aclPa
 	fs := aclPathFS{Objects: -1, Avail: -1}
 	raw, err := client.Call(ctx, "filesystem.statfs", p)
 	if err != nil {
-		return fs, fmt.Errorf("failed to read the filesystem of %s (filesystem.statfs): %w", p, err)
+		if isENOENT(err) {
+			return fs, &pathNotFoundError{path: p, err: err}
+		}
+		return fs, wrapShortAPIError(fmt.Sprintf("failed to read the filesystem of %s (filesystem.statfs)", truncateErrValue(p)), err)
 	}
 	var st map[string]interface{}
 	if err := json.Unmarshal(raw, &st); err != nil || st == nil {
-		return fs, fmt.Errorf("unexpected filesystem.statfs result for %s", p)
+		return fs, fmt.Errorf("unexpected filesystem.statfs result for %s", truncateErrValue(p))
 	}
 	fs.Source, _ = st["source"].(string)
 	fs.FSType, _ = st["fstype"].(string)
@@ -507,7 +510,7 @@ func planSetFilesystemACL(ctx context.Context, client *truenas.Client, args map[
 
 	target, st, err := resolveACLPath(ctx, client, p)
 	if err != nil {
-		return nil, fmt.Errorf("path %s cannot be used: %w", p, err)
+		return nil, fmt.Errorf("path %s cannot be used: %w", truncateErrValue(p), err)
 	}
 	if target != p {
 		return nil, fmt.Errorf("path %s goes through a symlink (it resolves to %s); give the real path", p, target)

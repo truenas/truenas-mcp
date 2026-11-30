@@ -177,9 +177,9 @@ func handleGetAppCatalogDetails(ctx context.Context, client *truenas.Client, arg
 	if err != nil {
 		var apiErr *truenas.APICallError
 		if errors.As(err, &apiErr) && strings.Contains(apiErr.Message, "[ENOENT]") {
-			return "", fmt.Errorf("app %q was not found in the %s catalog train; use search_app_catalog to find the app and its train, then pass that train", appName, train)
+			return "", fmt.Errorf("app %q was not found in the %s catalog train; use search_app_catalog to find the app and its train, then pass that train", truncateErrValue(appName), truncateErrValue(train))
 		}
-		return "", fmt.Errorf("failed to get app details: %w", err)
+		return "", wrapShortAPIError("failed to get app details", err)
 	}
 
 	// Parse result
@@ -232,7 +232,7 @@ func resolveCatalogTrain(ctx context.Context, client *truenas.Client, appName st
 		}
 	}
 	if len(trains) == 0 {
-		return "", nil, fmt.Errorf("app %q was not found in any catalog train; use search_app_catalog to find available apps", appName)
+		return "", nil, fmt.Errorf("app %q was not found in any catalog train; use search_app_catalog to find available apps", truncateErrValue(appName))
 	}
 	rank := func(t string) int {
 		for i, p := range catalogTrainPreference {
@@ -359,7 +359,7 @@ func extractAppSchemaVersion(appDetails map[string]interface{}, version string) 
 	}
 	versionData, ok := versions[version].(map[string]interface{})
 	if !ok {
-		return nil, fmt.Errorf("app schema for version %q not found", version)
+		return nil, fmt.Errorf("app schema for version %q not found", truncateErrValue(version))
 	}
 	schema, ok := versionData["schema"].(map[string]interface{})
 	if !ok {

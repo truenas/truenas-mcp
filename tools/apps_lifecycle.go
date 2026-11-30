@@ -912,7 +912,7 @@ const upgradeAppMethod = "app.upgrade"
 const updateAppMethod = "app.update"
 
 func appNotFoundError(appName string) error {
-	return fmt.Errorf("app %q not found (use query_apps to see installed apps)", appName)
+	return fmt.Errorf("app %q not found (use query_apps to see installed apps)", truncateErrValue(appName))
 }
 
 // isAppNotFoundErr reports whether err is the middleware's "app is not

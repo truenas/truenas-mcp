@@ -248,7 +248,7 @@ func (s smbShareRef) String() string {
 	if s.hasID {
 		return fmt.Sprintf("SMB share id %d", s.id)
 	}
-	return fmt.Sprintf("SMB share %q", s.name)
+	return fmt.Sprintf("SMB share %q", truncateErrValue(s.name))
 }
 
 // queryShareRows runs sharing.smb.query (or, with nfs, sharing.nfs.query)
@@ -381,7 +381,7 @@ func sharePathRefusal(p string) string {
 func checkNewSharePath(ctx context.Context, client *truenas.Client, p string) (map[string]interface{}, string, error) {
 	target, st, err := resolveACLPath(ctx, client, p)
 	if err != nil {
-		return nil, "", fmt.Errorf("path %s cannot be used: %w", p, err)
+		return nil, "", fmt.Errorf("path %s cannot be used: %w", truncateErrValue(p), err)
 	}
 	bind := map[string]interface{}{
 		"path": p, "realpath": st["realpath"], "type": st["type"],

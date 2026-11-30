@@ -482,7 +482,7 @@ func loadPoolDiskTarget(ctx context.Context, client *truenas.Client, tool string
 		}
 	}
 	if row == nil {
-		return nil, fmt.Errorf("pool '%s' not found (query_pools lists the pools)", poolName)
+		return nil, fmt.Errorf("pool '%s' not found (query_pools lists the pools)", truncateErrValue(poolName))
 	}
 	disks, err := queryDiskRows(ctx, client)
 	if err != nil {
