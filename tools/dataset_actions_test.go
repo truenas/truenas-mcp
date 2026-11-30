@@ -1188,3 +1188,120 @@ func TestDatasetActionsRejectLeadingTrailingWhitespace(t *testing.T) {
 	}
 	assertNoWriteCalls(t, fake)
 }
+
+func TestUpdateDatasetWarningsAndOversizedReservation(t *testing.T) {
+	const gib = 1073741824.0
+
+	t.Run("checksum FLETCHER2 warns, FLETCHER4 does not", func(t *testing.T) {
+		st := defaultDatasetFakeState()
+		r, _ := st.buildRegistry(t)
+
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "checksum": "FLETCHER2", "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "FLETCHER2") || !strings.Contains(out, "weak") {
+			t.Errorf("expected weak checksum warning for FLETCHER2:\n%s", out)
+		}
+
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "checksum": "FLETCHER4", "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(out, "weak") {
+			t.Errorf("unexpected weak checksum warning for FLETCHER4:\n%s", out)
+		}
+	})
+
+	t.Run("quota below refquota warns across all update combinations", func(t *testing.T) {
+		st := defaultDatasetFakeState()
+		r, _ := st.buildRegistry(t)
+
+		// Both set in the same call with quota < refquota.
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "quota": 2 * gib, "refquota": 4 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "below refquota") {
+			t.Errorf("expected quota-below-refquota warning:\n%s", out)
+		}
+
+		// Quota >= refquota does not warn.
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "quota": 4 * gib, "refquota": 2 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(out, "below refquota") {
+			t.Errorf("unexpected quota-below-refquota warning when quota >= refquota:\n%s", out)
+		}
+
+		// Lowering quota below existing refquota warns.
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": 5 * gib}
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "quota": 2 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "below refquota") {
+			t.Errorf("expected warning when lowering quota below existing refquota:\n%s", out)
+		}
+
+		// Raising refquota above existing quota warns.
+		st.datasets[0]["quota"] = map[string]interface{}{"parsed": 3 * gib}
+		st.datasets[0]["refquota"] = map[string]interface{}{"parsed": nil}
+		out, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refquota": 6 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "below refquota") {
+			t.Errorf("expected warning when raising refquota above existing quota:\n%s", out)
+		}
+	})
+
+	t.Run("oversized reservation and refreservation are refused", func(t *testing.T) {
+		st := defaultDatasetFakeState()
+		st.datasets[0]["available"] = map[string]interface{}{"parsed": 10 * gib}
+		st.datasets[0]["used"] = map[string]interface{}{"parsed": 2 * gib}
+		st.datasets[0]["usedbydataset"] = map[string]interface{}{"parsed": 1 * gib}
+		r, fake := st.buildRegistry(t)
+
+		// Reservation of 20 GiB > 2 GiB used + 10 GiB available (12 GiB max) -> refused.
+		_, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "reservation": 20 * gib, "dry_run": true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "exceeds the available space") {
+			t.Errorf("expected oversized reservation refusal, got: %v", err)
+		}
+
+		// Refreservation of 12 GiB > 1 GiB usedbydataset + 10 GiB available (11 GiB max) -> refused.
+		_, err = r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "refreservation": 12 * gib, "dry_run": true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "exceeds the available space") {
+			t.Errorf("expected oversized refreservation refusal, got: %v", err)
+		}
+
+		// Reservation of 11 GiB <= 2 GiB used + 10 GiB available (12 GiB max) -> allowed with warning.
+		out, err := r.CallTool(t.Context(), "update_dataset", map[string]interface{}{
+			"name": "tank/data", "reservation": 11 * gib, "dry_run": true,
+		})
+		if err != nil {
+			t.Fatalf("reservation within used+available unexpectedly failed: %v", err)
+		}
+		if !strings.Contains(out, "more than half") {
+			t.Errorf("expected more-than-half warning for 11 GiB reservation:\n%s", out)
+		}
+		assertNoWriteCalls(t, fake)
+	})
+}
