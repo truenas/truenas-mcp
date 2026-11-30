@@ -239,25 +239,30 @@ func TestPoolCapacityDetailsUtilizationBasis(t *testing.T) {
 		t.Fatalf("missing tank: %s", out)
 	}
 	capMap, _ := tank["capacity"].(map[string]interface{})
-	if got, _ := capMap["utilization_pct"].(float64); math.Abs(got-80) > 1e-9 {
-		t.Errorf("utilization_pct = %v, want 80 (raw basis)", capMap["utilization_pct"])
+	if got, _ := capMap["raw_utilization_pct"].(float64); math.Abs(got-80) > 1e-9 {
+		t.Errorf("raw_utilization_pct = %v, want 80", capMap["raw_utilization_pct"])
 	}
 	if got, _ := capMap["usable_utilization_pct"].(float64); math.Abs(got-10) > 1e-9 {
 		t.Errorf("usable_utilization_pct = %v, want 10", capMap["usable_utilization_pct"])
 	}
-	for k, want := range map[string]int64{"total_bytes": allocated + free, "used_bytes": allocated, "available_bytes": free} {
+	for k, want := range map[string]int64{"raw_size_bytes": allocated + free, "raw_allocated_bytes": allocated, "raw_free_bytes": free} {
 		if capMap[k] != float64(want) {
 			t.Errorf("%s = %v, want %d", k, capMap[k], want)
 		}
 	}
-	if got := capMap["legacy_fields_basis"]; got != "raw" {
-		t.Errorf("legacy_fields_basis = %v, want raw", got)
+	for _, ambiguous := range []string{"total_bytes", "used_bytes", "available_bytes", "utilization_pct", "legacy_fields_basis"} {
+		if _, present := capMap[ambiguous]; present {
+			t.Errorf("ambiguous unprefixed raw field %q should not be present: %v", ambiguous, capMap)
+		}
 	}
-	if note, _ := capMap["capacity_note"].(string); !strings.Contains(note, "total_bytes") || !strings.Contains(note, "usable_utilization_pct") {
-		t.Errorf("capacity_note should clarify legacy raw fields vs usable fields: %q", note)
+	if note, _ := capMap["capacity_note"].(string); !strings.Contains(note, "raw_utilization_pct") || !strings.Contains(note, "usable_utilization_pct") {
+		t.Errorf("capacity_note should clarify raw vs usable fields: %q", note)
 	}
-	if w := tank["capacity_warning"]; w != "warning" {
-		t.Errorf("capacity_warning = %v, want warning (max of raw 80%% and usable 10%%)", w)
+	if _, oldPresent := tank["capacity_warning"]; oldPresent {
+		t.Errorf("deprecated capacity_warning field still present: %v", tank)
+	}
+	if w := tank["capacity_level"]; w != "warning" {
+		t.Errorf("capacity_level = %v, want warning (max of raw 80%% and usable 10%%)", w)
 	}
 	if basis := tank["capacity_warning_basis"]; basis != "raw" {
 		t.Errorf("capacity_warning_basis = %v, want raw", basis)
@@ -345,15 +350,15 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing tank in get_pool_capacity_details: %s", out)
 		}
-		if w := tank["capacity_warning"]; w != "critical" {
-			t.Errorf("get_pool_capacity_details capacity_warning = %v, want critical", w)
+		if w := tank["capacity_level"]; w != "critical" {
+			t.Errorf("get_pool_capacity_details capacity_level = %v, want critical", w)
 		}
 		if basis := tank["capacity_warning_basis"]; basis != "usable" {
 			t.Errorf("get_pool_capacity_details capacity_warning_basis = %v, want usable", basis)
 		}
 		capMap, _ := tank["capacity"].(map[string]interface{})
-		if rawPct, _ := capMap["utilization_pct"].(float64); rawPct >= 1.0 {
-			t.Errorf("raw utilization_pct = %v, want < 1%% (backward compatible raw basis)", rawPct)
+		if rawPct, _ := capMap["raw_utilization_pct"].(float64); rawPct >= 1.0 {
+			t.Errorf("raw_utilization_pct = %v, want < 1%%", rawPct)
 		}
 		if usablePct, _ := capMap["usable_utilization_pct"].(float64); math.Abs(usablePct-97.0) > 0.1 {
 			t.Errorf("usable_utilization_pct = %v, want ~97%%", usablePct)
@@ -424,8 +429,8 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 			t.Fatalf("get_pool_capacity_details: %v", err)
 		}
 		tank, _ := findPool(decode(t, out), "tank")
-		if w := tank["capacity_warning"]; w != "warning" {
-			t.Errorf("get_pool_capacity_details capacity_warning = %v, want warning", w)
+		if w := tank["capacity_level"]; w != "warning" {
+			t.Errorf("get_pool_capacity_details capacity_level = %v, want warning", w)
 		}
 		if b := tank["capacity_warning_basis"]; b != "usable" {
 			t.Errorf("get_pool_capacity_details capacity_warning_basis = %v, want usable", b)
@@ -439,8 +444,8 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 		if pools[0]["warning"] != true {
 			t.Errorf("query_pools 75%% pool warning = %v, want true", pools[0]["warning"])
 		}
-		if pools[0]["capacity_level"] != "warning" || pools[0]["capacity_level"] != tank["capacity_warning"] {
-			t.Errorf("query_pools capacity_level = %v, want warning (matching get_pool_capacity_details capacity_warning %v)", pools[0]["capacity_level"], tank["capacity_warning"])
+		if pools[0]["capacity_level"] != "warning" || pools[0]["capacity_level"] != tank["capacity_level"] {
+			t.Errorf("query_pools capacity_level = %v, want warning (matching get_pool_capacity_details capacity_level %v)", pools[0]["capacity_level"], tank["capacity_level"])
 		}
 
 		shOut, err := r.CallTool(t.Context(), "system_health", map[string]interface{}{})
@@ -469,8 +474,8 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing tank: %s", out)
 		}
-		if w := tank["capacity_warning"]; w != "healthy" {
-			t.Errorf("get_pool_capacity_details capacity_warning = %v, want healthy", w)
+		if w := tank["capacity_level"]; w != "healthy" {
+			t.Errorf("get_pool_capacity_details capacity_level = %v, want healthy", w)
 		}
 
 		qpOut, err := r.CallTool(t.Context(), "query_pools", map[string]interface{}{})
@@ -510,8 +515,8 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 			t.Fatalf("get_pool_capacity_details: %v", err)
 		}
 		tank, _ := findPool(decode(t, out), "tank")
-		if w := tank["capacity_warning"]; w != "critical" {
-			t.Errorf("fallback get_pool_capacity_details capacity_warning = %v, want critical", w)
+		if w := tank["capacity_level"]; w != "critical" {
+			t.Errorf("fallback get_pool_capacity_details capacity_level = %v, want critical", w)
 		}
 		if b := tank["capacity_warning_basis"]; b != "raw_fallback" {
 			t.Errorf("fallback get_pool_capacity_details capacity_warning_basis = %v, want raw_fallback", b)
@@ -705,8 +710,8 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 					t.Errorf("capacity_level = %v, want %q", got["capacity_level"], tc.wantLevel)
 				}
 				details := runCapacityDetails(t, pool, tc.usedPerMill*unit, (1000-tc.usedPerMill)*unit, false)
-				if details["capacity_warning"] != tc.wantLevel || details["capacity_warning_basis"] != "usable" {
-					t.Errorf("get_pool_capacity_details capacity_warning = %v (basis %v), want %q (usable)", details["capacity_warning"], details["capacity_warning_basis"], tc.wantLevel)
+				if details["capacity_level"] != tc.wantLevel || details["capacity_warning_basis"] != "usable" {
+					t.Errorf("get_pool_capacity_details capacity_level = %v (basis %v), want %q (usable)", details["capacity_level"], details["capacity_warning_basis"], tc.wantLevel)
 				}
 				if got["capacity_warning_basis"] != "usable" {
 					t.Errorf("capacity_warning_basis = %v, want usable", got["capacity_warning_basis"])
@@ -741,8 +746,8 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 					t.Errorf("capacity_level = %v, want %q", got["capacity_level"], tc.wantLevel)
 				}
 				details := runCapacityDetails(t, pool, 0, 0, true)
-				if details["capacity_warning"] != tc.wantLevel || details["capacity_warning_basis"] != "raw_fallback" {
-					t.Errorf("get_pool_capacity_details capacity_warning = %v (basis %v), want %q (raw_fallback)", details["capacity_warning"], details["capacity_warning_basis"], tc.wantLevel)
+				if details["capacity_level"] != tc.wantLevel || details["capacity_warning_basis"] != "raw_fallback" {
+					t.Errorf("get_pool_capacity_details capacity_level = %v (basis %v), want %q (raw_fallback)", details["capacity_level"], details["capacity_warning_basis"], tc.wantLevel)
 				}
 				if got["capacity_warning_basis"] != "raw_fallback" {
 					t.Errorf("capacity_warning_basis = %v, want raw_fallback", got["capacity_warning_basis"])
