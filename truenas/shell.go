@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -157,6 +158,7 @@ func (c *Client) OpenVMShell(ctx context.Context, vmID int) (*ShellConn, error) 
 	target := &url.URL{Scheme: "wss", Host: ws.Host, Path: shellPath}
 
 	wsDialer := websocket.Dialer{
+		NetDialContext:   (&net.Dialer{Timeout: shellDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
 		HandshakeTimeout: shellDialTimeout,
 		TLSClientConfig:  c.tlsConfig.Clone(),
 		ReadBufferSize:   65536,
