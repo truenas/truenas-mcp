@@ -607,5 +607,173 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 		if pools[0]["warning"] != true {
 			t.Errorf("query_pools warning = %v, want true (preserved from TrueNAS)", pools[0]["warning"])
 		}
+		if pools[0]["truenas_warning"] != true {
+			t.Errorf("query_pools truenas_warning = %v, want true", pools[0]["truenas_warning"])
+		}
+		if pools[0]["capacity_level"] != "ok" {
+			t.Errorf("query_pools capacity_level = %v, want ok", pools[0]["capacity_level"])
+		}
+	})
+}
+
+func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
+	const unit = int64(1 << 20) // 1 MiB; 1000 * unit gives exact tenth-of-a-percent steps.
+
+	runQueryPools := func(t *testing.T, pool map[string]interface{}, dsUsed, dsAvail int64, dsErr bool) map[string]interface{} {
+		t.Helper()
+		fake := &fakeMiddleware{
+			results: map[string]interface{}{"pool.query": []interface{}{pool}},
+			handle: func(method string, params json.RawMessage) (interface{}, map[string]interface{}, bool) {
+				if method != "pool.dataset.query" {
+					return nil, nil, false
+				}
+				if dsErr {
+					return nil, map[string]interface{}{"code": -32001, "message": "dataset query failed"}, true
+				}
+				rows := []interface{}{
+					map[string]interface{}{
+						"id": "tank", "name": "tank", "type": "FILESYSTEM", "pool": "tank",
+						"used":      map[string]interface{}{"parsed": float64(dsUsed)},
+						"available": map[string]interface{}{"parsed": float64(dsAvail)},
+					},
+				}
+				return datasetQueryLikeMiddleware(t, params, rows), nil, true
+			},
+		}
+		r := queryFilterRegistry(t, fake)
+		out, err := r.CallTool(t.Context(), "query_pools", map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("query_pools: %v", err)
+		}
+		pools := decodeList(t, out)
+		if len(pools) != 1 {
+			t.Fatalf("query_pools count = %d, want 1: %s", len(pools), out)
+		}
+		return pools[0]
+	}
+
+	makePool := func(rawAlloc, rawFree int64, truenasWarning bool) map[string]interface{} {
+		return map[string]interface{}{
+			"id": 1.0, "name": "tank", "status": "ONLINE", "healthy": !truenasWarning, "warning": truenasWarning,
+			"size": float64(rawAlloc + rawFree), "allocated": float64(rawAlloc), "free": float64(rawFree),
+			"topology": map[string]interface{}{"data": []interface{}{}},
+		}
+	}
+
+	t.Run("capacity_level boundaries on usable basis", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			usedPerMill int64
+			wantLevel   string
+			wantWarning bool
+		}{
+			{name: "69.9pct is ok", usedPerMill: 699, wantLevel: "ok", wantWarning: false},
+			{name: "70.0pct is elevated", usedPerMill: 700, wantLevel: "elevated", wantWarning: true},
+			{name: "84.9pct is elevated", usedPerMill: 849, wantLevel: "elevated", wantWarning: true},
+			{name: "85.0pct is critical", usedPerMill: 850, wantLevel: "critical", wantWarning: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Keep raw utilization low (10%) so usable utilization governs.
+				pool := makePool(100*unit, 900*unit, false)
+				got := runQueryPools(t, pool, tc.usedPerMill*unit, (1000-tc.usedPerMill)*unit, false)
+				if got["capacity_level"] != tc.wantLevel {
+					t.Errorf("capacity_level = %v, want %q", got["capacity_level"], tc.wantLevel)
+				}
+				if got["capacity_warning_basis"] != "usable" {
+					t.Errorf("capacity_warning_basis = %v, want usable", got["capacity_warning_basis"])
+				}
+				if got["truenas_warning"] != false {
+					t.Errorf("truenas_warning = %v, want false", got["truenas_warning"])
+				}
+				if got["warning"] != tc.wantWarning {
+					t.Errorf("warning = %v, want %v", got["warning"], tc.wantWarning)
+				}
+			})
+		}
+	})
+
+	t.Run("raw_fallback basis when usable capacity cannot be read", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			usedPerMill int64
+			wantLevel   string
+			wantWarning bool
+		}{
+			{name: "69.9pct raw fallback is ok", usedPerMill: 699, wantLevel: "ok", wantWarning: false},
+			{name: "70.0pct raw fallback is elevated", usedPerMill: 700, wantLevel: "elevated", wantWarning: true},
+			{name: "84.9pct raw fallback is elevated", usedPerMill: 849, wantLevel: "elevated", wantWarning: true},
+			{name: "85.0pct raw fallback is critical", usedPerMill: 850, wantLevel: "critical", wantWarning: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				pool := makePool(tc.usedPerMill*unit, (1000-tc.usedPerMill)*unit, false)
+				got := runQueryPools(t, pool, 0, 0, true)
+				if got["capacity_level"] != tc.wantLevel {
+					t.Errorf("capacity_level = %v, want %q", got["capacity_level"], tc.wantLevel)
+				}
+				if got["capacity_warning_basis"] != "raw_fallback" {
+					t.Errorf("capacity_warning_basis = %v, want raw_fallback", got["capacity_warning_basis"])
+				}
+				if got["truenas_warning"] != false {
+					t.Errorf("truenas_warning = %v, want false", got["truenas_warning"])
+				}
+				if got["warning"] != tc.wantWarning {
+					t.Errorf("warning = %v, want %v", got["warning"], tc.wantWarning)
+				}
+			})
+		}
+	})
+
+	t.Run("TrueNAS warning with low capacity", func(t *testing.T) {
+		pool := makePool(100*unit, 900*unit, true)
+		pool["status"] = "DEGRADED"
+		got := runQueryPools(t, pool, 150*unit, 850*unit, false)
+		if got["truenas_warning"] != true {
+			t.Errorf("truenas_warning = %v, want true", got["truenas_warning"])
+		}
+		if got["capacity_level"] != "ok" {
+			t.Errorf("capacity_level = %v, want ok", got["capacity_level"])
+		}
+		if got["capacity_warning_basis"] != "usable" {
+			t.Errorf("capacity_warning_basis = %v, want usable", got["capacity_warning_basis"])
+		}
+		if got["warning"] != true {
+			t.Errorf("warning = %v, want true", got["warning"])
+		}
+	})
+
+	t.Run("high capacity with no TrueNAS warning", func(t *testing.T) {
+		pool := makePool(100*unit, 900*unit, false)
+		got := runQueryPools(t, pool, 900*unit, 100*unit, false)
+		if got["truenas_warning"] != false {
+			t.Errorf("truenas_warning = %v, want false", got["truenas_warning"])
+		}
+		if got["capacity_level"] != "critical" {
+			t.Errorf("capacity_level = %v, want critical", got["capacity_level"])
+		}
+		if got["capacity_warning_basis"] != "usable" {
+			t.Errorf("capacity_warning_basis = %v, want usable", got["capacity_warning_basis"])
+		}
+		if got["warning"] != true {
+			t.Errorf("warning = %v, want true", got["warning"])
+		}
+	})
+
+	t.Run("raw basis higher than usable sets elevated level", func(t *testing.T) {
+		pool := makePool(800*unit, 200*unit, false)
+		got := runQueryPools(t, pool, 100*unit, 900*unit, false)
+		if got["truenas_warning"] != false {
+			t.Errorf("truenas_warning = %v, want false", got["truenas_warning"])
+		}
+		if got["capacity_level"] != "elevated" {
+			t.Errorf("capacity_level = %v, want elevated", got["capacity_level"])
+		}
+		if got["capacity_warning_basis"] != "raw" {
+			t.Errorf("capacity_warning_basis = %v, want raw", got["capacity_warning_basis"])
+		}
+		if got["warning"] != true {
+			t.Errorf("warning = %v, want true", got["warning"])
+		}
 	})
 }

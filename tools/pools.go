@@ -18,7 +18,7 @@ func (r *Registry) registerPoolTools() {
 	r.tools["query_pools"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "query_pools",
-			Description: "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. warning is also set when the higher of reservation-aware usable utilization and raw utilization (falling back to raw when usable capacity cannot be read) reaches 70%, with capacity_warning_basis recording which basis was used. Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
+			Description: "Query storage pools with their status, raw and usable capacity, and health information. Pool-level figures from pool.query are labelled raw_size/raw_allocated/raw_free (including RAIDZ parity) alongside root-dataset usable_size/usable_used/usable_free (used + available) and a capacity_note. Per-pool capacity_level ('ok', 'elevated' >= 70%, or 'critical' >= 85%) uses the higher of reservation-aware usable utilization and raw utilization (falling back to raw when usable capacity cannot be read), with capacity_warning_basis recording which basis was used. truenas_warning carries the TrueNAS-reported warning flag on its own, while warning combines both (true when truenas_warning is true or capacity_level is elevated/critical). Returns allow-listed pool fields, RAIDZ expansion progress, a compact topology (type, path, name, guid, status, disk, device, and trimmed read/write/checksum error stats), and a trimmed scrub/resilver scan; it does not pass through the raw middleware record.",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -135,6 +135,17 @@ func poolCapacityWarningPct(pool map[string]interface{}, usable poolUsableCapaci
 	}
 }
 
+func poolCapacityLevel(pct float64) string {
+	switch determineCapacityStatus(pct, 70.0, 85.0) {
+	case "critical":
+		return "critical"
+	case "warning":
+		return "elevated"
+	default:
+		return "ok"
+	}
+}
+
 func readPoolsUsable(ctx context.Context, client *truenas.Client, names []string) map[string]poolUsableCapacity {
 	out := make(map[string]poolUsableCapacity, len(names))
 	if len(names) == 0 {
@@ -210,6 +221,9 @@ func handleQueryPools(ctx context.Context, client *truenas.Client, args map[stri
 	simplified := make([]map[string]interface{}, 0, len(pools))
 	for _, pool := range pools {
 		out := simplifyPool(pool)
+		if w, ok := out["warning"].(bool); ok {
+			out["truenas_warning"] = w
+		}
 		_, hasRawSize := out["raw_size_bytes"]
 		_, hasRawAlloc := out["raw_allocated_bytes"]
 		_, hasRawFree := out["raw_free_bytes"]
@@ -226,8 +240,10 @@ func handleQueryPools(ctx context.Context, client *truenas.Client, args map[stri
 			out["usable_free"] = formatBytes(usable.free)
 		}
 		if pct, basis, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
+			level := poolCapacityLevel(pct)
+			out["capacity_level"] = level
 			out["capacity_warning_basis"] = basis
-			if determineCapacityStatus(pct, 70.0, 85.0) != "healthy" {
+			if level != "ok" {
 				out["warning"] = true
 			}
 		}
