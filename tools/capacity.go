@@ -613,7 +613,7 @@ func handleGetPoolCapacityDetails(ctx context.Context, client *truenas.Client, a
 
 		// Determine warning level
 		if utilPct, basis, ok := poolCapacityWarningPct(pool, usable, hasUsable); ok {
-			poolAnalysis["capacity_warning"] = determineCapacityStatus(utilPct, 70.0, 85.0)
+			poolAnalysis["capacity_warning"] = poolCapacityLevel(utilPct)
 			poolAnalysis["capacity_warning_basis"] = basis
 		}
 

@@ -439,6 +439,9 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 		if pools[0]["warning"] != true {
 			t.Errorf("query_pools 75%% pool warning = %v, want true", pools[0]["warning"])
 		}
+		if pools[0]["capacity_level"] != "warning" || pools[0]["capacity_level"] != tank["capacity_warning"] {
+			t.Errorf("query_pools capacity_level = %v, want warning (matching get_pool_capacity_details capacity_warning %v)", pools[0]["capacity_level"], tank["capacity_warning"])
+		}
 
 		shOut, err := r.CallTool(t.Context(), "system_health", map[string]interface{}{})
 		if err != nil {
@@ -610,8 +613,8 @@ func TestPoolCapacityWarningsUseReservationAwareUsable(t *testing.T) {
 		if pools[0]["truenas_warning"] != true {
 			t.Errorf("query_pools truenas_warning = %v, want true", pools[0]["truenas_warning"])
 		}
-		if pools[0]["capacity_level"] != "ok" {
-			t.Errorf("query_pools capacity_level = %v, want ok", pools[0]["capacity_level"])
+		if pools[0]["capacity_level"] != "healthy" {
+			t.Errorf("query_pools capacity_level = %v, want healthy", pools[0]["capacity_level"])
 		}
 	})
 }
@@ -667,9 +670,9 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 			wantLevel   string
 			wantWarning bool
 		}{
-			{name: "69.9pct is ok", usedPerMill: 699, wantLevel: "ok", wantWarning: false},
-			{name: "70.0pct is elevated", usedPerMill: 700, wantLevel: "elevated", wantWarning: true},
-			{name: "84.9pct is elevated", usedPerMill: 849, wantLevel: "elevated", wantWarning: true},
+			{name: "69.9pct is healthy", usedPerMill: 699, wantLevel: "healthy", wantWarning: false},
+			{name: "70.0pct is warning", usedPerMill: 700, wantLevel: "warning", wantWarning: true},
+			{name: "84.9pct is warning", usedPerMill: 849, wantLevel: "warning", wantWarning: true},
 			{name: "85.0pct is critical", usedPerMill: 850, wantLevel: "critical", wantWarning: true},
 		}
 		for _, tc := range cases {
@@ -700,9 +703,9 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 			wantLevel   string
 			wantWarning bool
 		}{
-			{name: "69.9pct raw fallback is ok", usedPerMill: 699, wantLevel: "ok", wantWarning: false},
-			{name: "70.0pct raw fallback is elevated", usedPerMill: 700, wantLevel: "elevated", wantWarning: true},
-			{name: "84.9pct raw fallback is elevated", usedPerMill: 849, wantLevel: "elevated", wantWarning: true},
+			{name: "69.9pct raw fallback is healthy", usedPerMill: 699, wantLevel: "healthy", wantWarning: false},
+			{name: "70.0pct raw fallback is warning", usedPerMill: 700, wantLevel: "warning", wantWarning: true},
+			{name: "84.9pct raw fallback is warning", usedPerMill: 849, wantLevel: "warning", wantWarning: true},
 			{name: "85.0pct raw fallback is critical", usedPerMill: 850, wantLevel: "critical", wantWarning: true},
 		}
 		for _, tc := range cases {
@@ -732,8 +735,8 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 		if got["truenas_warning"] != true {
 			t.Errorf("truenas_warning = %v, want true", got["truenas_warning"])
 		}
-		if got["capacity_level"] != "ok" {
-			t.Errorf("capacity_level = %v, want ok", got["capacity_level"])
+		if got["capacity_level"] != "healthy" {
+			t.Errorf("capacity_level = %v, want healthy", got["capacity_level"])
 		}
 		if got["capacity_warning_basis"] != "usable" {
 			t.Errorf("capacity_warning_basis = %v, want usable", got["capacity_warning_basis"])
@@ -760,14 +763,27 @@ func TestQueryPoolsCapacityLevelAndTrueNASWarning(t *testing.T) {
 		}
 	})
 
-	t.Run("raw basis higher than usable sets elevated level", func(t *testing.T) {
+	t.Run("capacity_level and truenas_warning omitted when not determinable", func(t *testing.T) {
+		pool := map[string]interface{}{
+			"id": 1.0, "name": "tank", "status": "ONLINE", "healthy": true,
+			"topology": map[string]interface{}{"data": []interface{}{}},
+		}
+		got := runQueryPools(t, pool, 0, 0, true)
+		for _, k := range []string{"capacity_level", "capacity_warning_basis", "truenas_warning"} {
+			if v, present := got[k]; present {
+				t.Errorf("%s = %v, want absent", k, v)
+			}
+		}
+	})
+
+	t.Run("raw basis higher than usable sets warning level", func(t *testing.T) {
 		pool := makePool(800*unit, 200*unit, false)
 		got := runQueryPools(t, pool, 100*unit, 900*unit, false)
 		if got["truenas_warning"] != false {
 			t.Errorf("truenas_warning = %v, want false", got["truenas_warning"])
 		}
-		if got["capacity_level"] != "elevated" {
-			t.Errorf("capacity_level = %v, want elevated", got["capacity_level"])
+		if got["capacity_level"] != "warning" {
+			t.Errorf("capacity_level = %v, want warning", got["capacity_level"])
 		}
 		if got["capacity_warning_basis"] != "raw" {
 			t.Errorf("capacity_warning_basis = %v, want raw", got["capacity_warning_basis"])
