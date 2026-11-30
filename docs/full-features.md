@@ -21,11 +21,12 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - The memory warning is based on memory used excluding the ZFS ARC (latest complete available sample minus the latest ARC size) when the ARC size is known; otherwise it says the figure may include the ARC. If the ARC size was used but its age could not be checked (no timestamp in the reporting data), `arc_freshness_note` says so, as in `analyze_capacity`
   - Alert datetimes are ISO-8601 UTC strings, as in `list_alerts`
   - The CPU check uses the legend series `cpu` (column 1 if absent) and skips samples without data (all-zero rows, see `get_system_metrics`)
+  - Pool capacity warnings use reservation-aware usable utilization from the root dataset (`used / (used + available)`), falling back to raw pool allocation if usable capacity cannot be read
 - **query_jobs** - Query system jobs (running, pending, or completed tasks like replication, snapshots, scrubs). Returns every state by default; `state` (case-insensitive) and `method` (exact job method, e.g. `app.upgrade`) narrow the list. Reports `has_more` and `total` when the list was cut by `limit` (default 50); each entry is at most 4 KiB
   - `time_started` and `time_finished` are ISO-8601 UTC strings (same rules as `system_info`)
 
 ### Storage Management
-- **query_pools** - Query storage pools with status, health, raw capacity (`raw_size`/`raw_allocated`/`raw_free`, ZFS pool-level figures including RAIDZ parity), usable capacity (`usable_size`/`usable_used`/`usable_free` from the root dataset's `used + available`), and a `capacity_note`
+- **query_pools** - Query storage pools with status, health, raw capacity (`raw_size`/`raw_allocated`/`raw_free`, ZFS pool-level figures including RAIDZ parity), usable capacity (`usable_size`/`usable_used`/`usable_free` from the root dataset's `used + available`), and a `capacity_note`. `warning` is also set when reservation-aware usable utilization (or raw fallback) reaches 70%
   - Returns the same pool records as main, including topology, with `size`, `allocated`, and `free` as integers
 - **create_pool** - Create a new ZFS storage pool from selected disks (**destructive**)
   - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the pool name, topology, `allow_wipe_exported_pool_disks`, and each selected disk's identity, size and pool/exported state
@@ -310,7 +311,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - Overall recommendations based on all metrics
 
 ### Storage Capacity
-- **get_pool_capacity_details** - Detailed pool and dataset capacity information, including labeled raw pool-level capacity (`raw_size`/`raw_allocated`/`raw_free`), root-dataset usable capacity (`usable_size`/`usable_used`/`usable_free`, `usable_utilization_pct`), and a `capacity_note`. `total_bytes`/`used_bytes`/`available_bytes`, `utilization_pct` and the 70/85% `capacity_warning` stay on the raw pool basis, matching the system summary
+- **get_pool_capacity_details** - Detailed pool and dataset capacity information, including labeled raw pool-level capacity (`raw_size`/`raw_allocated`/`raw_free`), root-dataset usable capacity (`usable_size`/`usable_used`/`usable_free`, `usable_utilization_pct`), and a `capacity_note`. `total_bytes`/`used_bytes`/`available_bytes` and `utilization_pct` stay on the raw pool basis, while the 70/85% `capacity_warning` uses reservation-aware `usable_utilization_pct` when available (falling back to raw)
   - Current pool capacity (total, used, available bytes)
   - Utilization percentages for each pool
   - Optional `pool_name` is an exact pool match (`tank` does not include `tank2`)
@@ -341,7 +342,7 @@ The minimum supported TrueNAS release is 25.10, checked at startup. Tools that a
   - **Requires a `confirmation_token`** (or MCP form elicitation approval) to execute; confirmation is bound to the dataset's identity (including its creation time, so a dataset recreated under the same name invalidates the token), children (with their identity), snapshots (`createtxg`/holds/clones), and consumers
   - Input: `name` (`<pool>/<dataset>`), optional `recursive` (default `false`), optional `force` (default `false`), and optional `dry_run`
   - Without `recursive: true`, refuses datasets that have child datasets/zvols or snapshots; with `recursive: true`, lists every child dataset, zvol, and snapshot in the preview
-  - Always refuses pool roots, boot pool datasets, the system dataset, `ix-apps` / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, and datasets with anything `pool.dataset.attachments` lists (shares, iSCSI/NVMe-oF, snapshot, replication, cloud sync, rsync and cloud backup tasks, running VMs and apps, Incus or container disks), iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol being deleted, or a disk of any VM or a host path of any app, running or stopped, naming every consumer; a failed lookup refuses
+  - Always refuses pool roots, boot pool datasets, the system dataset, `ix-apps` / configured Apps dataset, hidden datasets, held snapshots, snapshots with external clones, and datasets with anything `pool.dataset.attachments` lists (shares, iSCSI/NVMe-oF, snapshot, replication, cloud sync, rsync and cloud backup tasks, running VMs and apps, Incus or container disks), disabled SMB/NFS shares or disabled snapshot/replication tasks, iSCSI extents, NVMe-oF namespaces or Incus disks on a zvol being deleted, or a disk of any VM or a host path of any app, running or stopped, naming every consumer; a failed lookup refuses
   - With `recursive: true`, refuses when, at any listed level, the children's used space (plus the unused part of their reservations) does not add up to `usedbychildren`, since `pool.dataset.query` hides TrueNAS-internal descendants (names containing `/.system`, `/ix-applications`, `/ix-apps`, `/.ix-virt` or `.truenas_containers`) that the delete would also destroy
 
 ### Share Management
