@@ -317,6 +317,10 @@
     "handler": "handleQueryGroups"
   },
   {
+    "name": "query_iscsi_extents",
+    "handler": "handleQueryISCSIExtents"
+  },
+  {
     "name": "query_jobs",
     "handler": "handleQueryJobs"
   },

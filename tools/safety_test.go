@@ -739,20 +739,23 @@ func TestDeleteBootEnvironmentDryRunAgainstFakeTrueNAS(t *testing.T) {
 			t.Fatalf("delete_boot_environment(%s): want a ReplyError, got %T %v", id, err, err)
 		}
 		body := reply.Reply
-		var preview struct {
-			Status  string   `json:"status"`
-			Blocked []string `json:"blocked"`
+		var env struct {
+			Status  string `json:"status"`
+			Preview struct {
+				Status  string   `json:"status"`
+				Blocked []string `json:"blocked"`
+			} `json:"preview"`
 		}
-		if err := json.Unmarshal([]byte(body), &preview); err != nil {
+		if err := json.Unmarshal([]byte(body), &env); err != nil {
 			t.Fatalf("delete_boot_environment(%s) preview is not JSON: %v\n%s", id, err, body)
 		}
 		found := false
-		for _, b := range preview.Blocked {
+		for _, b := range env.Preview.Blocked {
 			if strings.Contains(b, want) {
 				found = true
 			}
 		}
-		if preview.Status != "blocked" || !found || !strings.Contains(body, `"deletion_allowed": false`) || strings.Contains(body, "Delete boot environment") {
+		if env.Status != "blocked" || env.Preview.Status != "blocked" || !found || !strings.Contains(body, `"deletion_allowed": false`) || strings.Contains(body, "Delete boot environment") {
 			t.Errorf("delete_boot_environment(%s) preview:\n%s", id, body)
 		}
 	}

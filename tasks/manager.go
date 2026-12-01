@@ -264,6 +264,23 @@ func (m *Manager) Get(taskID string) (*Task, error) {
 	return m.store.Get(taskID)
 }
 
+// GetFresh retrieves a task by ID, refreshing a non-terminal job task from
+// TrueNAS first so callers see the current job state instead of waiting for
+// the next background poll interval.
+func (m *Manager) GetFresh(ctx context.Context, taskID string) (*Task, error) {
+	task, err := m.store.Get(taskID)
+	if err != nil {
+		return nil, err
+	}
+	if !task.Status.Terminal() && task.OperationType == OperationTypeJob && task.JobID != nil && m.client != nil {
+		m.poller.refreshOne(ctx, task)
+		if fresh, err := m.store.Get(taskID); err == nil {
+			return fresh, nil
+		}
+	}
+	return task, nil
+}
+
 // List returns tasks with pagination
 func (m *Manager) List(cursor string, limit int) ([]*Task, string, error) {
 	return m.store.List(cursor, limit)

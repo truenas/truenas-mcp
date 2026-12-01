@@ -189,16 +189,47 @@ func TestConfirmTokenBoundToToolAndArguments(t *testing.T) {
 	}
 }
 
-// dry_run=true previews only and issues no token.
-func TestConfirmTokenDryRunIssuesNoToken(t *testing.T) {
+// dry_run=true returns the full preview plus a confirmation_token (same shape
+// as the default preview path), never executes, and the issued token can
+// confirm a subsequent call with dry_run omitted or false.
+func TestConfirmTokenDryRunReturnsPreviewAndToken(t *testing.T) {
 	r := NewRegistry(nil, nil)
-	stubHandlers(r)
+	seen := stubHandlers(r)
 	out, err := r.CallTool(t.Context(), "delete_app", map[string]interface{}{"app_name": "plex", "dry_run": true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out, "confirmation_token") {
-		t.Errorf("dry run issued a token:\n%s", out)
+	reply := decode(t, out)
+	if reply["status"] != "confirmation_required" || reply["executed"] != false || reply["dry_run"] != true {
+		t.Fatalf("dry_run reply = %v", reply)
+	}
+	if _, ok := reply["preview"]; !ok {
+		t.Fatalf("dry_run reply missing preview: %s", out)
+	}
+	tok, _ := reply["confirmation_token"].(string)
+	if tok == "" {
+		t.Fatalf("dry_run reply missing confirmation_token:\n%s", out)
+	}
+	// Passing dry_run=true together with the token still only previews and
+	// does not consume the token or execute.
+	out2, err := r.CallTool(t.Context(), "delete_app", map[string]interface{}{"app_name": "plex", "dry_run": true, "confirmation_token": tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decode(t, out2)["executed"] != false {
+		t.Fatalf("dry_run=true with token executed: %s", out2)
+	}
+	for _, call := range seen["delete_app"] {
+		if dry, _ := call["dry_run"].(bool); !dry {
+			t.Fatalf("dry_run=true ran a non-dry call: %v", call)
+		}
+	}
+	// Calling again without dry_run and with the token from dry_run=true executes.
+	if _, err := r.CallTool(t.Context(), "delete_app", map[string]interface{}{"app_name": "plex", "confirmation_token": tok}); err != nil {
+		t.Fatalf("confirm with token from dry_run=true failed: %v", err)
+	}
+	if realCalls(seen["delete_app"]) != 1 {
+		t.Errorf("real calls = %d, want 1", realCalls(seen["delete_app"]))
 	}
 }
 

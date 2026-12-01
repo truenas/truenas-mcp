@@ -584,11 +584,11 @@ func TestRollbackSnapshotNewestConfirmFlow(t *testing.T) {
 func TestRollbackSnapshotDryRun(t *testing.T) {
 	f := newSnapDestroyFake()
 	r, fake := f.registry(t)
-	resp := callTool(t, r, "rollback_snapshot", map[string]interface{}{"snapshot": "tank/data@s1", "allow_destroy_newer": true, "dry_run": true})
+	resp := dryRunOf(t, r, "rollback_snapshot", map[string]interface{}{"snapshot": "tank/data@s1", "allow_destroy_newer": true})
 	if n := len(fake.called("pool.snapshot.rollback")); n != 0 {
 		t.Fatalf("dry run sent pool.snapshot.rollback %d time(s)", n)
 	}
-	if _, ok := resp["confirmation_token"]; ok || resp["dry_run"] != true || resp["executed"] != false {
+	if resp["dry_run"] != true || resp["executed"] != false {
 		t.Errorf("dry run flags = %v", resp)
 	}
 	cur := resp["current_state"].(map[string]interface{})
@@ -975,11 +975,11 @@ func TestDeleteSnapshotConfirmFlow(t *testing.T) {
 func TestDeleteSnapshotDryRun(t *testing.T) {
 	f := newSnapDestroyFake()
 	r, fake := f.registry(t)
-	resp := callTool(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2", "recursive": true, "dry_run": true})
+	resp := dryRunOf(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2", "recursive": true})
 	if n := len(fake.called("pool.snapshot.delete")); n != 0 {
 		t.Fatalf("dry run sent pool.snapshot.delete %d time(s)", n)
 	}
-	if _, ok := resp["confirmation_token"]; ok || resp["dry_run"] != true {
+	if resp["dry_run"] != true {
 		t.Errorf("dry run flags = %v", resp)
 	}
 	details := resp["planned_actions"].([]interface{})[0].(map[string]interface{})["details"].(map[string]interface{})
@@ -1160,7 +1160,7 @@ func TestDeleteSnapshotRetentionWarnings(t *testing.T) {
 		"datetime": map[string]interface{}{"$date": 1767225600000.0}, "source": "periodic_snapshot_task", "periodic_snapshot_task_id": 3.0,
 	}
 	r, _ := f.registry(t)
-	resp := callTool(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2", "recursive": true, "dry_run": true})
+	resp := dryRunOf(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2", "recursive": true})
 	w := previewText(t, resp["warnings"])
 	if !strings.Contains(w, "tank/data/child@s2 is managed by retention (periodic snapshot task 3, removal at 2026-01-01T00:00:00Z)") {
 		t.Errorf("warnings = %s", w)
@@ -1170,7 +1170,7 @@ func TestDeleteSnapshotRetentionWarnings(t *testing.T) {
 	}
 
 	f.failRet = true
-	resp = callTool(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2", "dry_run": true})
+	resp = dryRunOf(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2"})
 	if w := previewText(t, resp["warnings"]); !strings.Contains(w, "Could not check whether a periodic snapshot task's retention manages these snapshots") {
 		t.Errorf("warnings = %s", w)
 	}
@@ -1365,18 +1365,18 @@ func TestSnapshotDestroyToolsRefilterQueryResults(t *testing.T) {
 	f.addClone("tank/other@s2", "tank/restore", true, false)
 	r, fake := f.registry(t)
 
-	resp := callTool(t, r, "rollback_snapshot", map[string]interface{}{"snapshot": "tank/data@s3", "dry_run": true})
+	resp := dryRunOf(t, r, "rollback_snapshot", map[string]interface{}{"snapshot": "tank/data@s3"})
 	cur := resp["current_state"].(map[string]interface{})
 	if cur["newest"] != "tank/data@s3" || previewText(t, cur["newer_snapshots"]) != "[]" {
 		t.Errorf("rollback counted other datasets' snapshots: %v", cur)
 	}
 
-	resp = callTool(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2", "recursive": true, "dry_run": true})
+	resp = dryRunOf(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s2", "recursive": true})
 	details := resp["planned_actions"].([]interface{})[0].(map[string]interface{})["details"].(map[string]interface{})
 	if previewText(t, details["snapshots"]) != `["tank/data@s2","tank/data/child/grand@s2","tank/data/child@s2"]` || previewText(t, details["clones"]) != `[]` {
 		t.Errorf("recursive delete details = %v", details)
 	}
-	resp = callTool(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s1", "dry_run": true})
+	resp = dryRunOf(t, r, "delete_snapshot", map[string]interface{}{"snapshot": "tank/data@s1"})
 	details = resp["planned_actions"].([]interface{})[0].(map[string]interface{})["details"].(map[string]interface{})
 	if previewText(t, details["snapshots"]) != `["tank/data@s1"]` {
 		t.Errorf("single delete details = %v", details)

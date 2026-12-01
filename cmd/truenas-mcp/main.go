@@ -267,14 +267,19 @@ func main() {
 	}
 	defer client.Close()
 
-	// Authenticate with TrueNAS middleware
-	if err := client.Authenticate(context.Background()); err != nil {
+	// Authenticate with TrueNAS middleware (bounded so an unreachable or stalled
+	// server fails fast at startup instead of hanging).
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := client.Authenticate(startupCtx); err != nil {
+		startupCancel()
 		log.Fatalf("%s", startupAuthError(err))
 	}
 	log.Println("Successfully authenticated with TrueNAS middleware")
-	if err := client.RequireSupportedVersion(context.Background()); err != nil {
+	if err := client.RequireSupportedVersion(startupCtx); err != nil {
+		startupCancel()
 		log.Fatalf("%s", err)
 	}
+	startupCancel()
 
 	// Create task manager
 	taskConfig := tasks.PollerConfig{

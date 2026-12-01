@@ -316,7 +316,7 @@ func TestRunReplicationPullEstimateUnknown(t *testing.T) {
 	rf := &runFake{}
 	snaps := []map[string]interface{}{}
 	r, fake, _ := newRunRegistry(t, []interface{}{pullReplicationFixture()}, nil, nil, &snaps, rf)
-	resp := callTool(t, r, "run_replication", map[string]interface{}{"task_id": 2.0, "dry_run": true})
+	resp := dryRunOf(t, r, "run_replication", map[string]interface{}{"task_id": 2.0})
 	est := resp["current_state"].(map[string]interface{})["estimate"].(map[string]interface{})
 	if est["would_send"] != nil || !strings.Contains(est["reason"].(string), "remote system") {
 		t.Errorf("estimate = %v", est)
@@ -455,7 +455,7 @@ func TestCreateSnapshot(t *testing.T) {
 	snaps := []map[string]interface{}{snap("tank/other", "before-upgrade")}
 	r, fake, _ := newRunRegistry(t, nil, nil, datasets, &snaps, &runFake{})
 
-	resp := callTool(t, r, "create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "before-upgrade", "recursive": true, "dry_run": true})
+	resp := dryRunOf(t, r, "create_snapshot", map[string]interface{}{"dataset": "tank/data", "name": "before-upgrade", "recursive": true})
 	if resp["dry_run"] != true || resp["current_state"].(map[string]interface{})["datasets_to_capture"] != 2.0 {
 		t.Errorf("dry run = %v", resp)
 	}

@@ -155,6 +155,11 @@ const (
 	defaultPongWait     = 75 * time.Second
 )
 
+// dialTimeout bounds TCP connect, TLS handshake, and WebSocket upgrade so an
+// unreachable host fails fast instead of hanging on OS socket timeouts.
+// Package var so tests can shorten it.
+var dialTimeout = 10 * time.Second
+
 // maxRequestBytes is the largest JSON-RPC message the TrueNAS API accepts
 // on an authenticated connection (64 KiB). The middleware closes the
 // connection with code 1009 (message too big) on anything larger, without
@@ -389,6 +394,38 @@ func safeDial(ctx context.Context, d *websocket.Dialer, urlStr string) (conn *we
 	return wsDial(ctx, d, urlStr)
 }
 
+func isDialTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// effectiveDialTimeoutText describes the limit that bounds a connection
+// attempt: limit, or the caller's own deadline when that comes first, so a
+// timeout error names the limit that actually applied.
+func effectiveDialTimeoutText(ctx context.Context, limit time.Duration) string {
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem < limit {
+			if rem < 0 {
+				rem = 0
+			}
+			return fmt.Sprintf("%s, the caller's deadline", rem.Round(time.Millisecond))
+		}
+	}
+	return limit.String()
+}
+
+func isUnreachableDialError(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
 // connect establishes the WebSocket connection and starts the read loop.
 // Must be called with connMu held. ctx cancels the handshake.
 func (c *Client) connect(ctx context.Context) error {
@@ -401,8 +438,17 @@ func (c *Client) connect(ctx context.Context) error {
 		return err
 	}
 
+	timeoutText := effectiveDialTimeoutText(ctx, dialTimeout)
+	dialCtx, cancelDial := context.WithTimeout(ctx, dialTimeout)
+	defer cancelDial()
+
+	netDialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
 	wsDialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
+		NetDialContext:   netDialer.DialContext,
+		HandshakeTimeout: dialTimeout,
 		TLSClientConfig:  c.tlsConfig, // Always use TLS config (only wss:// allowed)
 		ReadBufferSize:   65536,       // 64KB read buffer to handle large messages
 		WriteBufferSize:  65536,       // 64KB write buffer to handle large messages
@@ -419,7 +465,7 @@ func (c *Client) connect(ctx context.Context) error {
 	}
 
 	log.Printf("Connecting to %s%s...", logURL(u), via)
-	conn, resp, err := safeDial(ctx, &wsDialer, u.String())
+	conn, resp, err := safeDial(dialCtx, &wsDialer, u.String())
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			if u.Path == apiPath {
@@ -435,7 +481,13 @@ func (c *Client) connect(ctx context.Context) error {
 		} else if proxy != nil {
 			if reason, ok := socksReplyFailure(err); ok {
 				err = socksReplyError(proxy, u, reason)
+			} else if isDialTimeout(err) || (dialCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil) {
+				err = fmt.Errorf("cannot reach host %s%s (timed out after %s): %w", u.Host, via, timeoutText, err)
 			}
+		} else if isDialTimeout(err) || (dialCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil) {
+			err = fmt.Errorf("cannot reach host %s (timed out after %s): %w", u.Host, timeoutText, err)
+		} else if isUnreachableDialError(err) {
+			err = fmt.Errorf("cannot reach host %s: %w", u.Host, err)
 		}
 		return &ConnectError{Err: err}
 	}

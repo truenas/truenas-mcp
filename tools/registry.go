@@ -520,8 +520,7 @@ func calculatePoolCapacity(pool map[string]interface{}) map[string]interface{} {
 		capacity["pool_name"] = name
 	}
 
-	// Sum of data vdev sizes, the fallback for pool.size and the legacy
-	// total_bytes when allocated/free are absent.
+	// Sum of data vdev sizes, the fallback for raw_size when pool.size is absent.
 	var topoSum int64
 	if topology, ok := pool["topology"].(map[string]interface{}); ok {
 		if data, ok := topology["data"].([]interface{}); ok {
@@ -536,9 +535,6 @@ func calculatePoolCapacity(pool map[string]interface{}) map[string]interface{} {
 			}
 		}
 	}
-	if topoSum > 0 {
-		capacity["total_bytes"] = topoSum
-	}
 
 	rawSize, hasRawSize := poolNonNegInt64(pool, "size")
 	if !hasRawSize && topoSum > 0 {
@@ -548,14 +544,12 @@ func calculatePoolCapacity(pool map[string]interface{}) map[string]interface{} {
 	alloc, hasAlloc := poolNonNegInt64(pool, "allocated")
 	if hasAlloc {
 		capacity["raw_allocated_bytes"] = alloc
-		capacity["used_bytes"] = alloc
 		capacity["raw_allocated"] = formatBytes(alloc)
 	}
 
 	free, hasFree := poolNonNegInt64(pool, "free")
 	if hasFree {
 		capacity["raw_free_bytes"] = free
-		capacity["available_bytes"] = free
 		capacity["raw_free"] = formatBytes(free)
 	}
 
@@ -566,10 +560,7 @@ func calculatePoolCapacity(pool map[string]interface{}) map[string]interface{} {
 			hasRawSize = true
 		}
 		if total > 0 {
-			capacity["total_bytes"] = total
-			utilPct := (float64(alloc) / float64(total)) * 100
-			capacity["raw_utilization_pct"] = utilPct
-			capacity["utilization_pct"] = utilPct
+			capacity["raw_utilization_pct"] = (float64(alloc) / float64(total)) * 100
 		}
 	}
 

@@ -27,8 +27,11 @@ func TestGetPoolCapacityDetailsLimitsFullRowQuery(t *testing.T) {
 	rows := []interface{}{row("tank", 1e9), row("tank/p", 1e8)}
 	// Insert children in reverse name order. The first `distinct` children
 	// have distinct used values; the rest all tie at 7 and straddle the
-	// limit. order_by is a single key, so which tied rows make the page
-	// follows collection order; the client then orders them by name.
+	// limit. order_by is [-used.parsed name -used.parsed]: used is the
+	// primary order under either middleware ordering rule and name breaks
+	// ties, and
+	// the tied rows that make the page are the lowest names, whatever the
+	// collection order.
 	for i := children - 1; i >= 0; i-- {
 		used := 7.0
 		if i < distinct {
@@ -79,8 +82,8 @@ func TestGetPoolCapacityDetailsLimitsFullRowQuery(t *testing.T) {
 			t.Errorf("full-row call %d: limit = %v, want %d; options=%v", i, c.options["limit"], defaultQueryLimit, c.options)
 		}
 		order, _ := c.options["order_by"].([]interface{})
-		if len(order) != 1 || order[0] != "-used.parsed" {
-			t.Errorf("full-row call %d: order_by = %v, want [-used.parsed]; options=%v", i, c.options["order_by"], c.options)
+		if fmt.Sprint(order) != "[-used.parsed name -used.parsed]" {
+			t.Errorf("full-row call %d: order_by = %v, want [-used.parsed name -used.parsed]; options=%v", i, c.options["order_by"], c.options)
 		}
 	}
 	if heavy != 1 {
@@ -99,9 +102,9 @@ func TestGetPoolCapacityDetailsLimitsFullRowQuery(t *testing.T) {
 		t.Errorf("dataset_count = %v, want %d; body=%s", tank["dataset_count"], defaultQueryLimit, out)
 	}
 
-	// Expected top-N: used desc. The tied rows on the page are the first
-	// ones in collection order (highest names, inserted in reverse),
-	// shown name asc.
+	// Expected top-N: used desc. The tied rows on the page are the lowest
+	// names (the name tie-breaker), not the first ones in collection order
+	// (highest names, inserted in reverse), shown name asc.
 	want := []string{"tank", "tank/p"}
 	for i := 0; i < distinct; i++ {
 		want = append(want, fmt.Sprintf("tank/p/c%03d", i))
@@ -110,8 +113,8 @@ func TestGetPoolCapacityDetailsLimitsFullRowQuery(t *testing.T) {
 	for i := distinct; i < children; i++ {
 		tied = append(tied, fmt.Sprintf("tank/p/c%03d", i))
 	}
-	tied = tied[len(tied)-(defaultQueryLimit-len(want)):]
 	sort.Strings(tied)
+	tied = tied[:defaultQueryLimit-len(want)]
 	want = append(want, tied...)
 
 	list, _ := tank["datasets"].([]interface{})

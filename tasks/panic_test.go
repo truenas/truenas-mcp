@@ -52,12 +52,13 @@ func TestPollerPanicMarksTaskFailedAndContinues(t *testing.T) {
 	}
 	var polled sync.Map
 	p := NewPoller(nil, store, PollerConfig{PollInterval: time.Hour})
-	p.pollTask = func(task *Task) {
+	p.pollTask = func(task *Task) bool {
 		polled.Store(task.TaskID, true)
 		if task.TaskID == "bad" {
 			var s []int
 			_ = s[3] // index out of range
 		}
+		return true
 	}
 
 	p.pollAllTasksSafely(context.Background()) // must not panic

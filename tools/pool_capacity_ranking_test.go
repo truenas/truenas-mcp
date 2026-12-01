@@ -62,8 +62,8 @@ func TestGetPoolCapacityDetailsTopNIsLargestByUsed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, order := range orders {
-		if fmt.Sprint(order) != "[-used.parsed]" {
-			t.Errorf("limited call %d: order_by = %v, want [-used.parsed] (later keys become the primary sort)", i, order)
+		if fmt.Sprint(order) != "[-used.parsed name -used.parsed]" {
+			t.Errorf("limited call %d: order_by = %v, want [-used.parsed name -used.parsed] (used stays primary whether the first or the last key is primary; name only breaks ties)", i, order)
 		}
 	}
 

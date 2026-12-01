@@ -111,15 +111,16 @@ var toolSafety = map[string]Safety{
 	"query_snapshots": {Access: Read},
 	// Creating a snapshot only adds data, but a recursive one covers every
 	// child dataset, so recursive=true needs confirmation (confirmWhen).
-	"create_snapshot":   {Access: Write},
-	"clone_snapshot":    {Access: Write},
-	"hold_snapshot":     {Access: Write, Idempotent: true},
-	"release_snapshot":  {Access: Destructive},
-	"rollback_snapshot": {Access: Destructive},
-	"delete_snapshot":   {Access: Destructive},
-	"query_shares":      {Access: Read},
-	"query_vms":         {Access: Read},
-	"get_vm_guest_ips":  {Access: Read},
+	"create_snapshot":     {Access: Write},
+	"clone_snapshot":      {Access: Write},
+	"hold_snapshot":       {Access: Write, Idempotent: true},
+	"release_snapshot":    {Access: Destructive},
+	"rollback_snapshot":   {Access: Destructive},
+	"delete_snapshot":     {Access: Destructive},
+	"query_shares":        {Access: Read},
+	"query_iscsi_extents": {Access: Read},
+	"query_vms":           {Access: Read},
+	"get_vm_guest_ips":    {Access: Read},
 	// Creating a VM allocates host RAM/CPUs and can create zvols or expose a
 	// display console; power operations can stop, reboot, or forcibly cut
 	// power to a running guest; device update/delete and VM delete can
@@ -496,19 +497,35 @@ func hasParam(tool Tool, name string) bool {
 }
 
 // callDestructive runs a destructive tool. dry_run=true (on a tool that
-// declares it) only previews. When the client supports form elicitation, a
-// call without a valid token (or, under --require-human-confirm, any call
-// that still needs confirmation) starts an elicitation prompt. A valid
-// confirmation_token executes the call once only when --require-human-confirm
-// is off. Under that flag, tokens are never issued or redeemed: a supplied
-// token is ignored and the call is either prompted or refused. With the flag
-// off, a rejected token on an elicitation-capable client re-prompts instead
-// of minting a new token. Clients without elicitation and with the flag off
-// keep the confirmation-token flow. legacyConfirm reports that the caller
-// sent the old confirm=true.
+// declares it) only previews: on token-flow clients it returns the same
+// confirmation_required preview and confirmation_token as the default preview
+// path (and never executes even if a token was also passed); in read-only
+// mode, under --require-human-confirm, or on elicitation-capable clients it
+// returns a plain preview without a prompt or token. When the client supports
+// form elicitation, a call without a valid token (or, under
+// --require-human-confirm, any call that still needs confirmation) starts an
+// elicitation prompt. A valid confirmation_token executes the call once only
+// when --require-human-confirm is off. Under that flag, tokens are never
+// issued or redeemed: a supplied token is ignored and the call is either
+// prompted or refused. With the flag off, a rejected token on an
+// elicitation-capable client re-prompts instead of minting a new token.
+// Clients without elicitation and with the flag off keep the
+// confirmation-token flow. legacyConfirm reports that the caller sent the old
+// confirm=true.
 func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, args map[string]interface{}, legacyConfirm bool) (string, error) {
+	explicitDryRun := false
 	if dryRun, _ := args["dry_run"].(bool); dryRun && hasParam(tool, "dry_run") {
-		return tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
+		explicitDryRun = true
+	}
+	sink := elicitFrom(ctx)
+	supportsForm := sink != nil && sink.e.SupportsForm
+	_, tokenSent := args["confirmation_token"]
+	if explicitDryRun && (r.readOnly || r.requireHumanConfirm || supportsForm) {
+		out, err := tool.Handler(ctx, r.client, withoutKeys(args, "confirmation_token"))
+		if err == nil && tokenSent {
+			out = withDryRunTokenNote(out, r.dryRunTokenNoteFor())
+		}
+		return out, err
 	}
 	argsHash, err := confirmationArgsHash(args)
 	if err != nil {
@@ -533,12 +550,19 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 		}
 	}
 	previewArgs := withoutKeys(args, "confirmation_token", "dry_run")
-	sink := elicitFrom(ctx)
+	// An explicit dry run never executes, however the request is put
+	// together: it is handled before an elicitation response or request
+	// state (from an earlier prompt) could be redeemed.
+	if explicitDryRun {
+		out, err := r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, nil, legacyConfirm, true)
+		if err == nil && tokenSent {
+			out = withDryRunTokenNote(out, r.dryRunTokenNoteFor())
+		}
+		return out, err
+	}
 	if sink != nil && (sink.e.HasResponse || sink.e.RequestState != "") {
 		return r.completeElicit(ctx, name, tool, previewArgs, argsHash, planHash, plan, sink)
 	}
-	supportsForm := sink != nil && sink.e.SupportsForm
-	_, tokenSent := args["confirmation_token"]
 
 	// --require-human-confirm: never issue a token and never redeem one.
 	// A supplied token is ignored. Form-capable clients get a prompt;
@@ -576,13 +600,57 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 		if supportsForm {
 			return r.startElicit(ctx, name, tool, previewArgs, argsHash, planHash, plan, sink, legacyConfirm, "")
 		}
-		return r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, rejected, legacyConfirm)
+		return r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, rejected, legacyConfirm, false)
 	}
 
 	if supportsForm {
 		return r.startElicit(ctx, name, tool, previewArgs, argsHash, planHash, plan, sink, legacyConfirm, "")
 	}
-	return r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, nil, legacyConfirm)
+	return r.confirmationRequired(ctx, name, tool, previewArgs, argsHash, planHash, nil, legacyConfirm, false)
+}
+
+// dryRunTokenNote explains that a confirmation_token sent together with
+// dry_run=true was ignored: it was neither checked nor consumed.
+const dryRunTokenNote = "the supplied confirmation_token was not used because dry_run was set: it was neither checked nor consumed, " +
+	"and nothing was executed"
+
+// dryRunTokenRedeemNote is added when tokens can be redeemed.
+const dryRunTokenRedeemNote = ". A token that is still valid can be redeemed later by repeating the call without dry_run"
+
+// dryRunTokenHumanConfirmNote replaces dryRunTokenRedeemNote under
+// --require-human-confirm, where tokens are never redeemed.
+const dryRunTokenHumanConfirmNote = ". Under --require-human-confirm confirmation tokens are never redeemed: " +
+	"the operation runs only after the user approves a prompt in an MCP client that supports form elicitation"
+
+// dryRunTokenReadOnlyNote replaces dryRunTokenRedeemNote under
+// --read-only, where the tool runs only as a dry run.
+const dryRunTokenReadOnlyNote = ". Under --read-only this tool runs only as a dry run, so no confirmation token is redeemed"
+
+// dryRunTokenNoteFor returns the note for this server's mode: only when
+// tokens can actually be redeemed does it say a valid token still works.
+func (r *Registry) dryRunTokenNoteFor() string {
+	if r.readOnly {
+		return dryRunTokenNote + dryRunTokenReadOnlyNote
+	}
+	if r.requireHumanConfirm {
+		return dryRunTokenNote + dryRunTokenHumanConfirmNote
+	}
+	return dryRunTokenNote + dryRunTokenRedeemNote
+}
+
+// withDryRunTokenNote adds note to a dry-run reply. A JSON object gets a
+// confirmation_token_note key; any other reply gets the note appended.
+func withDryRunTokenNote(out, note string) string {
+	dec := json.NewDecoder(strings.NewReader(out))
+	dec.UseNumber()
+	var obj map[string]interface{}
+	if err := dec.Decode(&obj); err == nil && obj != nil && !dec.More() {
+		obj["confirmation_token_note"] = note
+		if body, err := marshalJSON(obj); err == nil {
+			return body
+		}
+	}
+	return out + "\n\nNote: " + note + "."
 }
 
 // confirmationRequired runs the tool's dry-run preview and returns it with a
@@ -590,7 +658,7 @@ func (r *Registry) callDestructive(ctx context.Context, name string, tool Tool, 
 // reports the operation cannot proceed, is an error and issues no token. When
 // a presented token was rejected, the reply (with the fresh preview and
 // token) is an error that gives the reason.
-func (r *Registry) confirmationRequired(ctx context.Context, name string, tool Tool, args map[string]interface{}, argsHash, planHash [32]byte, rejected error, legacyConfirm bool) (string, error) {
+func (r *Registry) confirmationRequired(ctx context.Context, name string, tool Tool, args map[string]interface{}, argsHash, planHash [32]byte, rejected error, legacyConfirm, explicitDryRun bool) (string, error) {
 	reply := map[string]interface{}{
 		"status":   "confirmation_required",
 		"tool":     name,
@@ -653,9 +721,16 @@ func (r *Registry) confirmationRequired(ctx context.Context, name string, tool T
 	}
 	reply["confirmation_token"] = tok
 	reply["expires_in_seconds"] = int(confirmationTokenTTL / time.Second)
-	msg := fmt.Sprintf("%s is a destructive operation and was NOT executed. Show the user the preview, ask them to explicitly approve it, "+
-		"and only then call %s again with exactly the same arguments plus confirmation_token. The token is single use, "+
-		"expires in %d minutes and works only for these arguments; any change needs a new preview.", name, name, int(confirmationTokenTTL/time.Minute))
+	var msg string
+	if explicitDryRun {
+		msg = fmt.Sprintf("%s is a destructive operation and was NOT executed (dry_run=true). Show the user the preview, ask them to explicitly approve it, "+
+			"and only then call %s again with the same arguments (omitting dry_run or setting dry_run=false) plus confirmation_token. The token is single use, "+
+			"expires in %d minutes and works only for these arguments; any change needs a new preview.", name, name, int(confirmationTokenTTL/time.Minute))
+	} else {
+		msg = fmt.Sprintf("%s is a destructive operation and was NOT executed. Show the user the preview, ask them to explicitly approve it, "+
+			"and only then call %s again with exactly the same arguments plus confirmation_token. The token is single use, "+
+			"expires in %d minutes and works only for these arguments; any change needs a new preview.", name, name, int(confirmationTokenTTL/time.Minute))
+	}
 	if legacyConfirm {
 		msg = "confirm=true no longer executes destructive tools: they need the confirmation_token returned with a preview. " + msg
 	}

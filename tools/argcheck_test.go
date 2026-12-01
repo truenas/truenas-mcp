@@ -214,8 +214,8 @@ func TestGatedToolsAcceptTokenConfirmAndDryRun(t *testing.T) {
 			if err != nil {
 				t.Errorf("%s dry_run=true: %v", name, err)
 			}
-			if strings.Contains(out, "confirmation_required") {
-				t.Errorf("%s: dry_run=true was held for confirmation: %s", name, out)
+			if !strings.Contains(out, "confirmation_required") || !strings.Contains(out, "confirmation_token") {
+				t.Errorf("%s: dry_run=true should return preview and confirmation_token: %s", name, out)
 			}
 			if _, err := r.CallTool(t.Context(), name, with(map[string]interface{}{"dry_run": true, "confirm": true})); err != nil {
 				t.Errorf("%s dry_run+confirm: %v", name, err)

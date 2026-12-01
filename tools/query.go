@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -22,7 +23,7 @@ func (r *Registry) registerQueryTools() {
 	r.tools["query_datasets"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "query_datasets",
-			Description: "Query datasets with optional filtering and sorting. Returns simplified dataset information with capacity, encryption status, and usage details. Use 'limit' to control result size (default: 50, maximum: 1000), 'order_by' to sort by size, and 'encrypted_only' to filter.",
+			Description: "Query datasets with optional filtering, pagination, and sorting. Returns simplified dataset information with capacity, encryption status, creation time, clone origin (if cloned), and usage details. Defaults to limit=50 (maximum: 1000) and offset=0, and trims results to stay under the 100 KiB tool output limit. When not all matching datasets are returned, the response sets truncated=true along with returned_count, total_count, next_offset, and a hint on how to page or filter. Use 'order_by' to sort and 'pool' or 'encrypted_only' to filter.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -34,6 +35,12 @@ func (r *Registry) registerQueryTools() {
 						"type":        "integer",
 						"description": "Optional: Maximum number of datasets to return (default: 50, maximum: 1000)",
 						"minimum":     1,
+					},
+					"offset": map[string]interface{}{
+						"type":        "integer",
+						"description": "Optional: Number of matching datasets to skip for pagination (default: 0, maximum: 2147483647)",
+						"minimum":     0,
+						"maximum":     maxQueryOffset,
 					},
 					"order_by": map[string]interface{}{
 						"type":        "string",
@@ -54,7 +61,7 @@ func (r *Registry) registerQueryTools() {
 	r.tools["query_snapshots"] = Tool{
 		Definition: mcp.Tool{
 			Name:        "query_snapshots",
-			Description: "Query ZFS snapshots with optional filtering and sorting. Returns simplified snapshot information with creation info, sizes and dataset. Holds are included only with 'include_holds' or 'holds_only' (they cost an extra lookup per snapshot). 'include_retention' adds when each snapshot becomes eligible for automatic removal and what sets that date. Use 'limit' to control result size (default: 50, maximum: 1000), 'order_by' to sort.",
+			Description: "Query ZFS snapshots with optional filtering, pagination, and sorting. Returns simplified snapshot information with creation info, sizes and dataset. Holds are included only with 'include_holds' or 'holds_only' (they cost an extra lookup per snapshot). 'include_retention' adds when each snapshot becomes eligible for automatic removal and what sets that date. Defaults to limit=50 (maximum: 1000) and offset=0, and trims results to stay under the 100 KiB tool output limit (large whole-pool queries may return fewer than 'limit' rows). When not all matching snapshots are returned, the response sets truncated=true along with returned_count, total_count (when known), next_offset, and a hint on how to page or narrow with 'dataset' or 'pool'.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -70,6 +77,12 @@ func (r *Registry) registerQueryTools() {
 						"type":        "integer",
 						"description": "Optional: Maximum number of snapshots to return (default: 50, maximum: 1000)",
 						"minimum":     1,
+					},
+					"offset": map[string]interface{}{
+						"type":        "integer",
+						"description": "Optional: Number of matching snapshots to skip for pagination (default: 0, maximum: 2147483647)",
+						"minimum":     0,
+						"maximum":     maxQueryOffset,
 					},
 					"order_by": map[string]interface{}{
 						"type":        "string",
@@ -102,7 +115,7 @@ func (r *Registry) registerQueryTools() {
 var datasetQueryProperties = []interface{}{
 	"used", "available", "usedbysnapshots", "usedbydataset", "usedbychildren",
 	"compression", "compressratio", "dedup", "quota", "refquota",
-	"encryption", "keystatus",
+	"encryption", "keystatus", "creation", "origin",
 }
 
 // datasetTypeFilter is always sent with retrieve_children=false so
@@ -117,6 +130,11 @@ const (
 	// holds_only will page through when filtering for holds.
 	snapshotHoldsScanBudget = 1000
 )
+
+// maxQueryResponseBytes keeps serialized query_datasets and query_snapshots
+// responses safely below the server's 100 KiB global output cap so callers
+// receive valid JSON with explicit truncation metadata instead of a raw cut.
+var maxQueryResponseBytes = 90 * 1024
 
 // datasetChildrenCount returns how many names are direct children of name
 // (one path component under it). Used when retrieve_children is false.
@@ -150,6 +168,63 @@ func queryLimit(args map[string]interface{}) (limit int, capped bool) {
 	return int(l), false
 }
 
+// maxQueryOffset is the largest offset query_datasets and query_snapshots
+// accept. The input schema declares it as the maximum, so a larger offset
+// is rejected by argument validation instead of being clamped and echoed
+// back as a different value.
+const maxQueryOffset = math.MaxInt32
+
+// queryOffset returns the offset argument (0 when omitted). Argument
+// validation rejects negative, fractional and too-large values first; this
+// check repeats that for direct handler calls rather than clamping.
+func queryOffset(args map[string]interface{}) (int, error) {
+	v, present := args["offset"]
+	if !present || v == nil {
+		return 0, nil
+	}
+	o, ok := v.(float64)
+	if !ok || !(o >= 0) || o > maxQueryOffset || o != float64(int64(o)) {
+		return 0, fmt.Errorf("offset must be an integer between 0 and %d", maxQueryOffset)
+	}
+	return int(o), nil
+}
+
+// fitQueryResponse marshals the query response built from items, trimming
+// trailing items if needed so the serialized JSON stays within
+// maxQueryResponseBytes and remains valid JSON with explicit truncation fields.
+func fitQueryResponse(items []map[string]interface{}, build func(slice []map[string]interface{}, outputTrimmed bool) map[string]interface{}) (string, error) {
+	formatted, err := json.MarshalIndent(build(items, false), "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if len(formatted) <= maxQueryResponseBytes || len(items) == 0 {
+		return string(formatted), nil
+	}
+	lo, hi := 0, len(items)-1
+	var best []byte
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		b, err := json.MarshalIndent(build(items[:mid], true), "", "  ")
+		if err != nil {
+			return "", err
+		}
+		if len(b) <= maxQueryResponseBytes {
+			best = b
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best == nil {
+		b, err := json.MarshalIndent(build(items[:0], true), "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	return string(best), nil
+}
+
 // queryCount runs method(filters, {count: true}) and returns the integer
 // total when the middleware answers with a JSON number.
 func queryCount(ctx context.Context, client *truenas.Client, method string, filters []interface{}) (int, bool) {
@@ -164,6 +239,28 @@ func queryCount(ctx context.Context, client *truenas.Client, method string, filt
 	return int(n), true
 }
 
+// serverOrderWithTieBreak returns the order_by list for primary with
+// "name" (unique for datasets and snapshots) as the tie-breaker. The
+// middleware has had two ordering rules:
+//
+//   - 25.10 and 27.0 (do_order in middlewared/utils/filter_list.py) apply
+//     each key as its own stable sort in list order, so the LAST key is
+//     the primary order;
+//   - newer middleware (truenas_pyfilter apply_order) makes the FIRST key
+//     the primary order and uses later keys only to break ties.
+//
+// [primary, "name", primary] is correct under both: with successive sorts
+// the final primary pass wins and the earlier name pass breaks its ties,
+// and with first-key-primary the first primary wins and name breaks its
+// ties (the repeated primary is then a no-op). Rows that tie on the
+// primary key (many datasets share a used value, many snapshots share a
+// name across datasets) keep the same order between pages, so offset
+// paging is stable. Sending only ["name", primary] or [primary, "name"]
+// would page by name under one of the two rules.
+func serverOrderWithTieBreak(primary string) []string {
+	return []string{primary, "name", primary}
+}
+
 func datasetServerOrder(orderBy string) []string {
 	// On 25.10 and 27.0, used and available are flattened to the top
 	// level of each pool.dataset.query row. There is no properties
@@ -172,25 +269,25 @@ func datasetServerOrder(orderBy string) []string {
 	// properties.creation.parsed; see snapshotServerOrder.
 	switch orderBy {
 	case "available":
-		return []string{"-available.parsed"}
+		return serverOrderWithTieBreak("-available.parsed")
 	case "name":
 		return []string{"name"}
 	default:
-		return []string{"-used.parsed"}
+		return serverOrderWithTieBreak("-used.parsed")
 	}
 }
 
 func snapshotServerOrder(orderBy string) []string {
 	switch orderBy {
 	case "dataset":
-		return []string{"dataset"}
+		return serverOrderWithTieBreak("dataset")
 	case "created":
 		// createtxg is a string and is not zero-padded, so lexical
 		// -createtxg mis-orders values such as "9" and "10". Creation
 		// time lives under properties.creation.parsed as a number.
-		return []string{"-properties.creation.parsed"}
+		return serverOrderWithTieBreak("-properties.creation.parsed")
 	default:
-		return []string{"-snapshot_name"}
+		return serverOrderWithTieBreak("-snapshot_name")
 	}
 }
 
@@ -256,6 +353,10 @@ func handleQueryDatasets(ctx context.Context, client *truenas.Client, args map[s
 		orderBy = order
 	}
 	limit, capped := queryLimit(args)
+	offset, err := queryOffset(args)
+	if err != nil {
+		return "", err
+	}
 	encryptedOnly, _ := args["encrypted_only"].(bool)
 
 	heavyFilters := filters
@@ -271,6 +372,9 @@ func handleQueryDatasets(ctx context.Context, client *truenas.Client, args map[s
 		},
 		"limit":    limit,
 		"order_by": datasetServerOrder(orderBy),
+	}
+	if offset > 0 {
+		options["offset"] = offset
 	}
 
 	result, err := client.Call(ctx, "pool.dataset.query", heavyFilters, options)
@@ -319,27 +423,49 @@ func handleQueryDatasets(ctx context.Context, client *truenas.Client, args map[s
 		simplified = simplified[:limit]
 	}
 
-	response := map[string]interface{}{
-		"datasets":       simplified,
-		"dataset_count":  len(simplified),
-		"total_datasets": total,
-	}
-	if pool, ok := args["pool"].(string); ok && pool != "" {
-		response["pool_filter"] = pool
-	}
-	if len(simplified) < total {
-		response["note"] = fmt.Sprintf("Showing %d of %d datasets (limited)", len(simplified), total)
-	}
-	if capped {
-		response["note"] = joinNote(response["note"], "limit was capped to 1000")
-	}
-
-	formatted, err := json.MarshalIndent(response, "", "  ")
-	if err != nil {
-		return "", err
-	}
-
-	return string(formatted), nil
+	poolFilter, _ := args["pool"].(string)
+	return fitQueryResponse(simplified, func(slice []map[string]interface{}, outputTrimmed bool) map[string]interface{} {
+		returned := len(slice)
+		truncated := outputTrimmed || offset+returned < total
+		response := map[string]interface{}{
+			"datasets":       slice,
+			"dataset_count":  returned,
+			"returned_count": returned,
+			"total_datasets": total,
+			"total_count":    total,
+			"limit":          limit,
+			"offset":         offset,
+			"truncated":      truncated,
+		}
+		if poolFilter != "" {
+			response["pool_filter"] = poolFilter
+		}
+		if truncated {
+			nextOffset := offset + returned
+			if nextOffset < total {
+				response["next_offset"] = nextOffset
+			}
+			if outputTrimmed {
+				suggestLimit := returned
+				if suggestLimit < 1 {
+					suggestLimit = 10
+				}
+				response["truncation_reason"] = "output_size_limit"
+				response["hint"] = fmt.Sprintf("Output trimmed to stay under the response size limit (%d of %d datasets returned). Pass offset=%d with a smaller limit (e.g. %d) to fetch the next page, or filter by pool or encrypted_only to narrow results.", returned, total, nextOffset, suggestLimit)
+				response["note"] = fmt.Sprintf("Showing %d of %d datasets (trimmed to fit output size limit)", returned, total)
+			} else {
+				response["truncation_reason"] = "limit"
+				response["hint"] = fmt.Sprintf("Pass offset=%d with limit=%d to fetch the next page, or filter by pool or encrypted_only to narrow results.", nextOffset, limit)
+				response["note"] = fmt.Sprintf("Showing %d of %d datasets (limited)", returned, total)
+			}
+		} else if returned < total {
+			response["note"] = fmt.Sprintf("Showing %d of %d datasets (offset %d)", returned, total, offset)
+		}
+		if capped {
+			response["note"] = joinNote(response["note"], "limit was capped to 1000")
+		}
+		return response
+	})
 }
 
 // simplifyDataset extracts the most relevant fields from a raw dataset object
@@ -435,6 +561,21 @@ func simplifyDataset(ds map[string]interface{}) map[string]interface{} {
 		}
 	}
 
+	// Creation time (from ZFS creation property, if returned by TrueNAS)
+	if created, ts := snapshotCreated(ds); ts > 0 {
+		summary["created"] = created
+		summary["created_timestamp"] = ts
+	} else if raw, ok := getValue(ds["creation"]).(string); ok && raw != "" && raw != "-" {
+		summary["created"] = raw
+	}
+
+	// Clone origin (only present on cloned datasets)
+	if origin, ok := getParsed(ds["origin"]).(string); ok && origin != "" && origin != "-" {
+		summary["origin"] = origin
+	} else if origin, ok := getValue(ds["origin"]).(string); ok && origin != "" && origin != "-" {
+		summary["origin"] = origin
+	}
+
 	// Children count (useful for understanding hierarchy)
 	if children, ok := ds["children"].([]interface{}); ok {
 		summary["children_count"] = len(children)
@@ -511,30 +652,37 @@ func handleQuerySnapshots(ctx context.Context, client *truenas.Client, args map[
 		orderBy = order
 	}
 	limit, capped := queryLimit(args)
+	offset, err := queryOffset(args)
+	if err != nil {
+		return "", err
+	}
 
 	var (
 		simplified     []map[string]interface{}
 		totalSnapshots int
 		totalKnown     = true
-		note           string
+		budgetHit      bool
+		scanned        int
+		baseNote       string
 	)
 
 	if holdsOnly {
-		var budgetHit bool
-		var scanned int
 		var err error
-		simplified, totalSnapshots, totalKnown, budgetHit, scanned, err = queryHeldSnapshots(ctx, client, filters, extra, orderBy, limit)
+		simplified, totalSnapshots, totalKnown, budgetHit, scanned, err = queryHeldSnapshots(ctx, client, filters, extra, orderBy, limit, offset)
 		if err != nil {
 			return "", err
 		}
 		if budgetHit {
-			note = fmt.Sprintf("Stopped after scanning %d snapshots; more snapshots with holds may exist. Narrow the query with a pool or dataset filter", scanned)
+			baseNote = fmt.Sprintf("Stopped after scanning %d snapshots; more snapshots with holds may exist. Narrow the query with a pool or dataset filter", scanned)
 		} else if !totalKnown && len(simplified) == limit {
-			note = fmt.Sprintf("Showing %d snapshots with holds (limited)", len(simplified))
+			baseNote = fmt.Sprintf("Showing %d snapshots with holds (limited)", len(simplified))
 		}
 	} else {
 		options["limit"] = limit
 		options["order_by"] = snapshotServerOrder(orderBy)
+		if offset > 0 {
+			options["offset"] = offset
+		}
 
 		result, err := client.Call(ctx, "pool.snapshot.query", filters, options)
 		if err != nil {
@@ -554,12 +702,12 @@ func handleQuerySnapshots(ctx context.Context, client *truenas.Client, args map[
 		sortSnapshots(simplified, orderBy)
 
 		totalSnapshots = len(simplified)
-		if len(snapshots) >= limit {
+		if offset > 0 || len(snapshots) >= limit {
 			if n, ok := queryCount(ctx, client, "pool.snapshot.query", filters); ok {
 				totalSnapshots = n
 			} else {
 				totalKnown = false
-				note = "Snapshot total is unknown; the count query failed"
+				baseNote = "Snapshot total is unknown; the count query failed"
 			}
 		}
 		if len(simplified) > limit {
@@ -567,52 +715,86 @@ func handleQuerySnapshots(ctx context.Context, client *truenas.Client, args map[
 		}
 	}
 
-	// Add metadata wrapper
-	response := map[string]interface{}{
-		"snapshots":          simplified,
-		"snapshot_count":     len(simplified),
-		"holds_included":     wantHolds,
-		"retention_included": wantRetention,
-	}
-	if totalKnown {
-		response["total_snapshots"] = totalSnapshots
-	} else if note == "" {
-		note = "Snapshot total is unknown; the count query failed"
-	}
-	if dataset, ok := args["dataset"].(string); ok && dataset != "" {
-		response["dataset_filter"] = dataset
-	}
-	if pool, ok := args["pool"].(string); ok && pool != "" {
-		response["pool_filter"] = pool
-	}
-	if holdsOnly {
-		response["holds_filter"] = "only snapshots with holds"
-	}
-	if totalKnown && len(simplified) < totalSnapshots {
-		note = joinNote(note, fmt.Sprintf("Showing %d of %d snapshots (limited)", len(simplified), totalSnapshots))
-	}
-	if capped {
-		note = joinNote(note, "limit was capped to 1000")
-	}
-	if note != "" {
-		response["note"] = note
-	}
+	datasetFilter, _ := args["dataset"].(string)
+	poolFilter, _ := args["pool"].(string)
 
-	formatted, err := json.MarshalIndent(response, "", "  ")
-	if err != nil {
-		return "", err
-	}
-
-	return string(formatted), nil
+	return fitQueryResponse(simplified, func(slice []map[string]interface{}, outputTrimmed bool) map[string]interface{} {
+		returned := len(slice)
+		truncated := outputTrimmed || budgetHit || (totalKnown && offset+returned < totalSnapshots) || (!totalKnown && returned == limit)
+		response := map[string]interface{}{
+			"snapshots":          slice,
+			"snapshot_count":     returned,
+			"returned_count":     returned,
+			"holds_included":     wantHolds,
+			"retention_included": wantRetention,
+			"limit":              limit,
+			"offset":             offset,
+			"truncated":          truncated,
+		}
+		note := baseNote
+		if totalKnown {
+			response["total_snapshots"] = totalSnapshots
+			response["total_count"] = totalSnapshots
+		} else if note == "" {
+			note = "Snapshot total is unknown; the count query failed"
+		}
+		if datasetFilter != "" {
+			response["dataset_filter"] = datasetFilter
+		}
+		if poolFilter != "" {
+			response["pool_filter"] = poolFilter
+		}
+		if holdsOnly {
+			response["holds_filter"] = "only snapshots with holds"
+		}
+		if truncated {
+			nextOffset := offset + returned
+			if outputTrimmed {
+				suggestLimit := returned
+				if suggestLimit < 1 {
+					suggestLimit = 10
+				}
+				response["truncation_reason"] = "output_size_limit"
+				response["next_offset"] = nextOffset
+				if totalKnown {
+					response["hint"] = fmt.Sprintf("Output trimmed to stay under the response size limit (%d of %d snapshots returned). Pass offset=%d with a smaller limit (e.g. %d) to fetch the next page, or filter by dataset or pool to narrow results.", returned, totalSnapshots, nextOffset, suggestLimit)
+					note = joinNote(note, fmt.Sprintf("Showing %d of %d snapshots (trimmed to fit output size limit)", returned, totalSnapshots))
+				} else {
+					response["hint"] = fmt.Sprintf("Output trimmed to stay under the response size limit (%d snapshots returned). Pass offset=%d with a smaller limit (e.g. %d) to fetch the next page, or filter by dataset or pool to narrow results.", returned, nextOffset, suggestLimit)
+					note = joinNote(note, fmt.Sprintf("Showing %d snapshots (trimmed to fit output size limit)", returned))
+				}
+			} else if budgetHit {
+				response["truncation_reason"] = "scan_budget"
+				response["hint"] = fmt.Sprintf("Stopped after scanning %d snapshots for holds; narrow the query with a dataset or pool filter.", scanned)
+			} else {
+				response["truncation_reason"] = "limit"
+				response["next_offset"] = nextOffset
+				response["hint"] = fmt.Sprintf("Pass offset=%d with limit=%d to fetch the next page, or filter by dataset or pool to narrow results.", nextOffset, limit)
+				if totalKnown && returned < totalSnapshots {
+					note = joinNote(note, fmt.Sprintf("Showing %d of %d snapshots (limited)", returned, totalSnapshots))
+				}
+			}
+		} else if totalKnown && returned < totalSnapshots {
+			note = joinNote(note, fmt.Sprintf("Showing %d of %d snapshots (offset %d)", returned, totalSnapshots, offset))
+		}
+		if capped {
+			note = joinNote(note, "limit was capped to 1000")
+		}
+		if note != "" {
+			response["note"] = note
+		}
+		return response
+	})
 }
 
 // queryHeldSnapshots pages through pool.snapshot.query with a server-side
 // limit and order, keeping snapshots that have holds, up to
 // snapshotHoldsScanBudget rows.
-func queryHeldSnapshots(ctx context.Context, client *truenas.Client, filters []interface{}, extra map[string]interface{}, orderBy string, limit int) (rows []map[string]interface{}, total int, known, budgetHit bool, scanned int, err error) {
+func queryHeldSnapshots(ctx context.Context, client *truenas.Client, filters []interface{}, extra map[string]interface{}, orderBy string, limit, startOffset int) (rows []map[string]interface{}, total int, known, budgetHit bool, scanned int, err error) {
 	held := make([]map[string]interface{}, 0)
-	offset := 0
+	scanOffset := 0
 	exhausted := false
+	need := startOffset + limit
 	for scanned < snapshotHoldsScanBudget {
 		remaining := snapshotHoldsScanBudget - scanned
 		pageSize := limit
@@ -627,8 +809,8 @@ func queryHeldSnapshots(ctx context.Context, client *truenas.Client, filters []i
 			"limit":    pageSize,
 			"order_by": snapshotServerOrder(orderBy),
 		}
-		if offset > 0 {
-			options["offset"] = offset
+		if scanOffset > 0 {
+			options["offset"] = scanOffset
 		}
 		result, callErr := client.Call(ctx, "pool.snapshot.query", filters, options)
 		if callErr != nil {
@@ -643,7 +825,7 @@ func queryHeldSnapshots(ctx context.Context, client *truenas.Client, filters []i
 			break
 		}
 		scanned += len(page)
-		offset += len(page)
+		scanOffset += len(page)
 		for _, snap := range page {
 			summary := simplifySnapshot(snap)
 			if holdsCount, ok := summary["holds_count"].(int); ok && holdsCount > 0 {
@@ -654,7 +836,7 @@ func queryHeldSnapshots(ctx context.Context, client *truenas.Client, filters []i
 			exhausted = true
 			break
 		}
-		if len(held) >= limit {
+		if len(held) >= need {
 			break
 		}
 	}
@@ -662,8 +844,13 @@ func queryHeldSnapshots(ctx context.Context, client *truenas.Client, filters []i
 	sortSnapshots(held, orderBy)
 	total = len(held)
 	known = exhausted
-	if len(held) > limit {
-		held = held[:limit]
+	if startOffset >= len(held) {
+		held = []map[string]interface{}{}
+	} else {
+		held = held[startOffset:]
+		if len(held) > limit {
+			held = held[:limit]
+		}
 	}
 	return held, total, known, budgetHit, scanned, nil
 }
@@ -792,58 +979,51 @@ func parseSnapshotDate(name string) string {
 	return "" // No date found
 }
 
-// sortSnapshots sorts a slice of simplified snapshots by the specified field
+// sortSnapshots sorts a slice of simplified snapshots by the specified
+// field. Ties are broken by the full snapshot name (dataset@snapshot),
+// ascending, the same tie-breaker snapshotServerOrder sends, so the order is
+// deterministic.
 func sortSnapshots(snapshots []map[string]interface{}, orderBy string) {
-	sort.Slice(snapshots, func(i, j int) bool {
+	fullName := func(snap map[string]interface{}) string {
+		ds, _ := snap["dataset"].(string)
+		name, _ := snap["snapshot_name"].(string)
+		return ds + "@" + name
+	}
+	sort.SliceStable(snapshots, func(i, j int) bool {
+		si, sj := snapshots[i], snapshots[j]
 		switch orderBy {
-		case "name":
-			// Sort by snapshot_name descending (newest automatic snapshots first)
-			iName, iOk := snapshots[i]["snapshot_name"].(string)
-			jName, jOk := snapshots[j]["snapshot_name"].(string)
-			if iOk && jOk {
-				return iName > jName // Descending
-			}
-			return false
 		case "dataset":
-			// Sort by dataset path alphabetically ascending
-			iDataset, iOk := snapshots[i]["dataset"].(string)
-			jDataset, jOk := snapshots[j]["dataset"].(string)
-			if iOk && jOk {
+			// Dataset path ascending.
+			iDataset, _ := si["dataset"].(string)
+			jDataset, _ := sj["dataset"].(string)
+			if iDataset != jDataset {
 				return iDataset < jDataset
 			}
-			return false
 		case "created":
 			// Newest first: creation property timestamp, then the date
-			// parsed from the name, then the name. Snapshots with a
-			// timestamp sort before those without.
-			iTS, iTSOk := snapshots[i]["created_timestamp"].(int64)
-			jTS, jTSOk := snapshots[j]["created_timestamp"].(int64)
+			// parsed from the name. Snapshots with a timestamp sort
+			// before those without.
+			iTS, iTSOk := si["created_timestamp"].(int64)
+			jTS, jTSOk := sj["created_timestamp"].(int64)
 			if iTSOk && jTSOk && iTS != jTS {
 				return iTS > jTS
 			}
 			if iTSOk != jTSOk {
 				return iTSOk
 			}
-			iCreated, iOk := snapshots[i]["created_date"].(string)
-			jCreated, jOk := snapshots[j]["created_date"].(string)
-			if iOk && jOk {
+			iCreated, _ := si["created_date"].(string)
+			jCreated, _ := sj["created_date"].(string)
+			if iCreated != jCreated {
 				return iCreated > jCreated
 			}
-			// Fallback to name comparison
-			iName, iOk := snapshots[i]["snapshot_name"].(string)
-			jName, jOk := snapshots[j]["snapshot_name"].(string)
-			if iOk && jOk {
-				return iName > jName
-			}
-			return false
 		default:
-			// Default to name descending
-			iName, iOk := snapshots[i]["snapshot_name"].(string)
-			jName, jOk := snapshots[j]["snapshot_name"].(string)
-			if iOk && jOk {
+			// Snapshot name descending (newest automatic snapshots first).
+			iName, _ := si["snapshot_name"].(string)
+			jName, _ := sj["snapshot_name"].(string)
+			if iName != jName {
 				return iName > jName
 			}
-			return false
 		}
+		return fullName(si) < fullName(sj)
 	})
 }

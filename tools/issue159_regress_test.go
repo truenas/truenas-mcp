@@ -128,7 +128,13 @@ func TestQuerySnapshotsFilteredQueriesCarryServerLimit(t *testing.T) {
 					t.Errorf("list call %d: missing order_by; options=%v", i, options)
 					continue
 				}
+				// [primary, name, primary]: the primary key wins whether
+				// the middleware treats the first or the last key as
+				// primary, and name breaks ties.
 				got, _ := order[0].(string)
+				if len(order) != 3 || order[1] != "name" || order[2] != got {
+					t.Errorf("list call %d: order_by = %v, want [<primary> name <primary>] so ties are stable", i, order)
+				}
 				if err := checkSnapshotServerOrder(tc.want, got); err != nil {
 					t.Errorf("list call %d: %v; options=%v", i, err, options)
 				}
@@ -187,7 +193,7 @@ func TestQuerySnapshotsCreatedOrderDoesNotUseLexicalCreatetxg(t *testing.T) {
 			return 3.0, nil, true
 		}
 		if raw, ok := options["order_by"].([]interface{}); ok && len(raw) > 0 {
-			listOrder, _ = raw[0].(string)
+			listOrder, _ = raw[len(raw)-1].(string)
 		}
 		return applyQueryPage(snaps, options), nil, true
 	}}
@@ -357,8 +363,8 @@ func TestQueryDatasetsPushesServerLimit(t *testing.T) {
 					t.Errorf("heavy call %d: limit = %v, want 2; options=%v", i, options["limit"], options)
 				}
 				order, _ := options["order_by"].([]interface{})
-				if len(order) == 0 || order[0] != tc.wantKey {
-					t.Errorf("heavy call %d: order_by = %v, want [%s]; options=%v", i, options["order_by"], tc.wantKey, options)
+				if fmt.Sprint(order) != fmt.Sprintf("[%s name %s]", tc.wantKey, tc.wantKey) {
+					t.Errorf("heavy call %d: order_by = %v, want [%s name %s]; options=%v", i, options["order_by"], tc.wantKey, tc.wantKey, options)
 				}
 			}
 			resp := decode(t, out)
@@ -405,9 +411,33 @@ func TestQueryDatasetsPushesServerLimit(t *testing.T) {
 // keys sort as equal, so an invalid order_by is a no-op and limit returns
 // insertion order. String fields (including createtxg) sort lexically;
 // numbers sort numerically.
+// fakeOrderFirstKeyPrimary switches applyQueryPage from the 25.10/27.0
+// order_by rule (do_order: each key is its own stable sort in list order,
+// so the last key is primary) to the newer truenas_pyfilter apply_order
+// rule (the first key is primary, later keys only break ties).
+var fakeOrderFirstKeyPrimary bool
+
 func applyQueryPage(rows []interface{}, options map[string]interface{}) interface{} {
 	sorted := append([]interface{}{}, rows...)
-	if raw, ok := options["order_by"].([]interface{}); ok {
+	if raw, ok := options["order_by"].([]interface{}); ok && fakeOrderFirstKeyPrimary {
+		sort.SliceStable(sorted, func(i, j int) bool {
+			for _, k := range raw {
+				key, _ := k.(string)
+				desc := strings.HasPrefix(key, "-")
+				if desc {
+					key = key[1:]
+				}
+				cmp := compareQueryValues(lookupDotted(sorted[i], key), lookupDotted(sorted[j], key))
+				if cmp != 0 {
+					if desc {
+						return cmp > 0
+					}
+					return cmp < 0
+				}
+			}
+			return false
+		})
+	} else if raw, ok := options["order_by"].([]interface{}); ok {
 		for _, k := range raw {
 			key, _ := k.(string)
 			desc := strings.HasPrefix(key, "-")

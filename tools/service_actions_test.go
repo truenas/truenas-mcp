@@ -245,12 +245,9 @@ func TestControlServiceStartAndStop(t *testing.T) {
 func TestControlServiceDryRun(t *testing.T) {
 	f := newSvcActionFake()
 	r, fake := f.registry(t, false)
-	resp := callTool(t, r, "control_service", mergeArgs(ctl("cifs", "STOP"), map[string]interface{}{"dry_run": true}))
+	resp := dryRunOf(t, r, "control_service", ctl("cifs", "STOP"))
 	if n := len(fake.called("service.control")); n != 0 {
 		t.Fatalf("dry run sent service.control %d time(s)", n)
-	}
-	if _, ok := resp["confirmation_token"]; ok {
-		t.Error("dry run issued a token")
 	}
 	if resp["dry_run"] != true || resp["executed"] != false {
 		t.Errorf("dry run flags = %v", resp)
@@ -407,29 +404,29 @@ func TestControlServiceClientWarnings(t *testing.T) {
 	} {
 		f.set(name, "state", "RUNNING")
 		for _, action := range []string{"STOP", "RESTART"} {
-			resp := callTool(t, r, "control_service", mergeArgs(ctl(name, action), map[string]interface{}{"dry_run": true}))
+			resp := dryRunOf(t, r, "control_service", ctl(name, action))
 			if w := previewText(t, resp["warnings"]); !strings.Contains(w, want) {
 				t.Errorf("%s %s: warnings = %s, want %q", name, action, w, want)
 			}
 		}
 		f.set(name, "state", "STOPPED")
-		resp := callTool(t, r, "control_service", mergeArgs(ctl(name, "START"), map[string]interface{}{"dry_run": true}))
+		resp := dryRunOf(t, r, "control_service", ctl(name, "START"))
 		if w := previewText(t, resp["warnings"]); strings.Contains(w, want) {
 			t.Errorf("%s START warns about clients: %s", name, w)
 		}
 	}
 	f.set("ups", "state", "RUNNING")
-	resp := callTool(t, r, "control_service", mergeArgs(ctl("ups", "RELOAD"), map[string]interface{}{"dry_run": true}))
+	resp := dryRunOf(t, r, "control_service", ctl("ups", "RELOAD"))
 	w := previewText(t, resp["warnings"])
 	if !strings.Contains(w, "cannot reload: TrueNAS restarts it instead") || !strings.Contains(w, "NUT clients") {
 		t.Errorf("ups RELOAD warnings = %s", w)
 	}
 	f.set("cifs", "state", "RUNNING")
-	resp = callTool(t, r, "control_service", mergeArgs(ctl("cifs", "RELOAD"), map[string]interface{}{"dry_run": true}))
+	resp = dryRunOf(t, r, "control_service", ctl("cifs", "RELOAD"))
 	if w := previewText(t, resp["warnings"]); strings.Contains(w, "SMB clients") || strings.Contains(w, "cannot reload") {
 		t.Errorf("cifs RELOAD warnings = %s", w)
 	}
-	resp = callTool(t, r, "control_service", mergeArgs(ctl("ftp", "RESTART"), map[string]interface{}{"dry_run": true}))
+	resp = dryRunOf(t, r, "control_service", ctl("ftp", "RESTART"))
 	if w := previewText(t, resp["warnings"]); !strings.Contains(w, "UNKNOWN") {
 		t.Errorf("ftp UNKNOWN warnings = %s", w)
 	}

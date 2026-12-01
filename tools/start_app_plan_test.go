@@ -50,11 +50,17 @@ func startAppRegistryWithQuery(t *testing.T, queryResult interface{}) (*Registry
 func startAppPreview(t *testing.T, out string) (details json.RawMessage, actions []map[string]interface{}) {
 	t.Helper()
 	var preview struct {
+		Preview        json.RawMessage          `json:"preview"`
 		PlannedActions []map[string]interface{} `json:"planned_actions"`
 		Blocked        []string                 `json:"blocked"`
 	}
 	if err := json.Unmarshal([]byte(out), &preview); err != nil {
 		t.Fatalf("preview is not JSON: %v\n%s", err, out)
+	}
+	if len(preview.PlannedActions) == 0 && len(preview.Preview) > 0 {
+		if err := json.Unmarshal(preview.Preview, &preview); err != nil {
+			t.Fatalf("nested preview is not JSON: %v\n%s", err, out)
+		}
 	}
 	if len(preview.PlannedActions) == 0 {
 		t.Fatalf("preview has no planned_actions: %s", out)
