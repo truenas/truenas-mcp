@@ -1,9 +1,15 @@
 # TrueNAS MCP Server
 
-> **⚠️ Early Access**
-> This project is in early access. Destructive operations require explicit confirmation, but tools, arguments and outputs may still change between releases. Review each confirmation carefully and use caution in production environments.
+> [!IMPORTANT]
+> **This project has been superseded by the official TrueNAS MCP: https://github.com/truenas/mcp**
+>
+> This repository was an early-access release of a TrueNAS MCP server. It has been replaced by the official TrueNAS MCP, and all users should switch to it.
+>
+> This repository is being archived (read-only) and will receive no further updates, fixes, or releases. Issues and pull requests are no longer accepted here.
 
-An [MCP](https://modelcontextprotocol.io) server for TrueNAS. It runs on your computer, connects to the TrueNAS API, and lets an AI assistant such as Claude query and manage the system in plain language.
+The information below is kept for anyone still running the early-access version. New users should start with the [official TrueNAS MCP](https://github.com/truenas/mcp) instead.
+
+This early-access project is an [MCP](https://modelcontextprotocol.io) server for TrueNAS. It runs on your computer, connects to the TrueNAS API, and lets an AI assistant such as Claude query and manage the system in plain language.
 
 ## Features
 
@@ -28,7 +34,7 @@ You need TrueNAS 25.10 or later.
 
 ### 1. Get the binary
 
-Download the archive for your platform from the [Releases page](https://github.com/truenas/truenas-mcp/releases): macOS (Apple Silicon or Intel), Linux (x86-64 or ARM64) or Windows (x86-64 or ARM64). Put the binary on your `PATH` as `truenas-mcp`:
+Existing releases remain available. Download the archive for your platform from the [Releases page](https://github.com/truenas/truenas-mcp/releases): macOS (Apple Silicon or Intel), Linux (x86-64 or ARM64) or Windows (x86-64 or ARM64). Put the binary on your `PATH` as `truenas-mcp`:
 
 ```bash
 # Use arm64 instead of amd64 on ARM machines.
@@ -129,7 +135,7 @@ Expiry, `--rotate` and revoking the key are covered in [Setup](docs/configuratio
 
 ## Development
 
-`make lint` runs the linters and `make test` runs the tests with the race detector.
+This repository is archived and no longer maintained. To build or test an existing checkout, `make lint` runs the linters and `make test` runs the tests with the race detector. For current development, see the [official TrueNAS MCP](https://github.com/truenas/mcp).
 
 ## License
 
